@@ -26,7 +26,7 @@ function priorityUpdate() {
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
-client.on('ready', async () => {
+client.on('clientReady', async () => {
   let channel = await client.channels.fetch(CHANNEL_ID)
   console.log(`Logged in as ${client.user.tag}!`);
   commands.ready(channel)

@@ -1,6 +1,6 @@
 
 const { ObsManager } = require('./obs.cjs');
-const { REST, Routes, Interaction, Channel, Message, EmbedBuilder, ActionRowBuilder, ButtonBuilder, StringSelectMenuBuilder, SelectMenuInteraction, SlashCommandBuilder } = require('discord.js');
+const { REST, Routes, Interaction, Channel, Message, EmbedBuilder, ActionRowBuilder, ButtonBuilder, StringSelectMenuBuilder, StringSelectMenuInteraction, SlashCommandBuilder } = require('discord.js');
 
 const commands = [
   new SlashCommandBuilder()
@@ -224,7 +224,7 @@ module.exports.CommandManager = class {
 
 
   /**
-   * @param {SelectMenuInteraction} interaction
+   * @param {StringSelectMenuInteraction} interaction
    */
   async #select(interaction) {
     switch (interaction.customId) {
@@ -349,7 +349,7 @@ module.exports.CommandManager = class {
             break;
           case "status":
         default:
-          interaction.reply({content: "Creating new status box...", fetchReply: false});
+          interaction.reply("Creating new status box...");
           this.#newStatusBox();  
       }
     }  
@@ -367,7 +367,7 @@ module.exports.CommandManager = class {
       this.#command(interaction);
     } else if (interaction.isButton()) {
       this.#button(interaction)
-    } else if (interaction.isSelectMenu()) {
+    } else if (interaction.isStringSelectMenu()) {
       this.#select(interaction)
     }
   }
@@ -395,7 +395,7 @@ module.exports.CommandManager = class {
     const CLIENT_ID = nconf.get('discord_bot_client_id')
     const GUILD_ID = nconf.get('control_server_id')
   
-    const rest = new REST({ version: '9' }).setToken(BOT_TOKEN);
+    const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
 
     this.obs = obsManager;
     this.srs = srsManager;
