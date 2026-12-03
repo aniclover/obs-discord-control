@@ -4,6 +4,7 @@
   "description": "",
   "main": "app.js",
   "scripts": {
+    "start": "node app.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "author": "James Kao",
@@ -15,5 +16,8 @@
     "nconf": "^0.13.0",
     "nconf-yaml": "^1.0.2",
     "obs-websocket-js": "^5.0.8"
+  },
+  "engines": {
+    "node": ">=26"
   }
 }
