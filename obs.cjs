@@ -30,6 +30,7 @@ module.exports.ObsManager = class {
   #priorityUpdateTimeout = null
   #lastPriorityUpdateTS = 0
   #ttTransitionDirection = "none"
+  #transitionAdvanceEnabled = true
 
   async fetchSceneList() {
     if (!this.isConnected) return;
@@ -159,7 +160,9 @@ module.exports.ObsManager = class {
     // Delay by tansitionVisualDelaySecs before triggering OBS transition
     setTimeout( () => {
       this.obs.call('TriggerStudioModeTransition');
-      this.ttAdvance();
+      if (this.#transitionAdvanceEnabled) {
+        this.ttAdvance();
+      }
     }, this.transitionVisualDelaySecs*1000)
   }
 
@@ -235,7 +238,8 @@ module.exports.ObsManager = class {
     }
 
     if (programSource.dB < MUTE_DB) {
-      console.log(`Crossfade requested, but source ${programSource.sourceName} is already softer than mute threshold of ${this.MUTE_DB}. Ignoring...`)
+      console.log(`Crossfade requested, but source ${programSource.sourceName} is already softer than mute threshold of ${MUTE_DB}. Ignoring...`)
+      return;
     }
 
     // Preview source always nudges up
@@ -328,6 +332,8 @@ module.exports.ObsManager = class {
     this.obsAddress = nconf.get('obs_hub_ws_address')
 
     this.#ttTransitionDirection = nconf.get('tt_transition_direction')
+    // Defaults to true when unset, preserving the original behavior
+    this.#transitionAdvanceEnabled = nconf.get('transition_advance_enabled') !== false
     this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, RECONNECT_INTERVAL_MS)
     
     // this.obs.on('ConnectionOpened', () => { this.#onOBSConnected() })
