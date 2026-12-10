@@ -1,7 +1,7 @@
 // The restore path of hub-check.cjs, against a stub that keeps the level state in memory.
 const test = require('node:test')
 const assert = require('node:assert')
-const { snapshotLevels, restoreLevels, levelMismatches, restoreSceneItems, meterWindow, envNumber, isLevel } = require('./hub-check.cjs')
+const { snapshotLevels, restoreLevels, levelMismatches, restoreSceneItems, meterWindow, envNumber, isLevel, restoreState } = require('./hub-check.cjs')
 
 function fakeObs(initial) {
   const state = new Map(Object.entries(initial).map(([name, level]) => [name, { ...level }]))
@@ -154,4 +154,68 @@ test('a -62 dBFS leak counts as a level, so the -inf step fails on it', () => {
   assert.strictEqual(isLevel(10 ** (-62 / 20)), true)
   assert.strictEqual(isLevel(10 ** (-69.9 / 20)), true)
   assert.strictEqual(isLevel(10 ** (-70.1 / 20)), false)
+})
+
+test('after a throw between the two transitions the scenes are swapped back and the RTMP All items restored', async () => {
+  // State as the check leaves it when it throws after the first transition: scenes swapped, the old
+  // program at -inf, the new one at the target.
+  const obs = fakeObs({
+    'REC 1': { mul: 0, db: -100, muted: false },
+    'REC 2': { mul: 10 ** (-12.5 / 20), db: -12.5, muted: false }
+  })
+  const originals = {
+    programScene: 'Scene A', previewScene: 'Scene B',
+    programSource: 'REC 1', previewSource: 'REC 2'
+  }
+  const levels = await snapshotLevels(obs, ['REC 1', 'REC 2'])
+  const manager = {
+    programSceneName: 'Scene B',
+    previewSceneName: 'Scene A',
+    programSources: [{ sourceName: 'REC 2' }],
+    previewSources: [{ sourceName: 'REC 1' }],
+    obs: {
+      state: obs.state,
+      async call(name, args) {
+        obs.calls.push({ name, ...args })
+        if (name !== 'TriggerStudioModeTransition') return obs.call(name, args)
+        const programSceneName = this.manager.programSceneName
+        this.manager.programSceneName = this.manager.previewSceneName
+        this.manager.previewSceneName = programSceneName
+        const programSources = this.manager.programSources
+        this.manager.programSources = this.manager.previewSources
+        this.manager.previewSources = programSources
+        return {}
+      }
+    }
+  }
+  manager.obs.manager = manager
+
+  const client = {
+    calls: [],
+    async call(name, args) {
+      client.calls.push({ name, ...args })
+      return {}
+    }
+  }
+  const sceneItems = [
+    { sceneItemId: 10, sceneItemEnabled: false },
+    { sceneItemId: 11, sceneItemEnabled: true }
+  ]
+
+  const steps = await restoreState({ manager, originals, levels, media: null, sceneItems, client })
+
+  assert.deepStrictEqual(steps.map((step) => step.ok), [true, true, true])
+  assert.deepStrictEqual(steps.map((step) => step.name), [
+    'original program and preview scenes restored',
+    'faders and mutes restored',
+    '"RTMP All" scene items restored'
+  ])
+  assert.strictEqual(manager.programSceneName, 'Scene A')
+  assert.strictEqual(manager.previewSceneName, 'Scene B')
+  assert.deepStrictEqual(client.calls, [
+    { name: 'SetSceneItemEnabled', sceneName: 'RTMP All', sceneItemId: 10, sceneItemEnabled: false },
+    { name: 'SetSceneItemEnabled', sceneName: 'RTMP All', sceneItemId: 11, sceneItemEnabled: true }
+  ])
+  assert.strictEqual(manager.obs.state.get('REC 1').mul, 0)
+  assert.ok(Math.abs(manager.obs.state.get('REC 2').db - -12.5) < 0.05)
 })

@@ -212,6 +212,60 @@ async function ensurePlaying(manager, press, sourceName) {
   await sleep(1000)
 }
 
+// Every write the check made is undone here, one step at a time: the scene swap first, so the fader
+// writes below are the last word, then faders and mutes, media, and the "RTMP All" snapshot.
+async function restoreState({ manager, originals, levels, media, sceneItems, client }) {
+  const steps = []
+  const step = (name, ok, detail = '') => steps.push({ name, ok, detail })
+
+  if (originals) {
+    const restored = () => manager.programSceneName === originals.programScene
+      && manager.previewSceneName === originals.previewScene
+      && manager.programSources[0]?.sourceName === originals.programSource
+      && manager.previewSources[0]?.sourceName === originals.previewSource
+    try {
+      if (!restored()) {
+        await manager.obs.call('TriggerStudioModeTransition')
+        await waitFor(restored, SCENE_TIMEOUT_MS)
+      }
+      step('original program and preview scenes restored', restored(),
+        `program "${manager.programSceneName}", preview "${manager.previewSceneName}"`)
+    } catch (err) {
+      step('original program and preview scenes restored', false, err?.message ?? String(err))
+    }
+  }
+
+  if (levels) {
+    try {
+      const failures = await restoreLevels(manager.obs, levels)
+      const mismatches = levelMismatches(levels, await snapshotLevels(manager.obs, [...levels.keys()]))
+      const problems = [...failures, ...mismatches]
+      step('faders and mutes restored', problems.length === 0, problems.join('; '))
+    } catch (err) {
+      step('faders and mutes restored', false, err?.message ?? String(err))
+    }
+  }
+
+  if (media) {
+    try {
+      const failures = await restoreMedia(manager.obs, media)
+      step('media playback restored', failures.length === 0, failures.join('; '))
+    } catch (err) {
+      step('media playback restored', false, err?.message ?? String(err))
+    }
+  }
+
+  try {
+    const failures = sceneItems ? await restoreSceneItems(client, RTMP_ALL_SCENE, sceneItems) : []
+    step(`"${RTMP_ALL_SCENE}" scene items restored`, failures.length === 0,
+      failures.length > 0 ? failures.join('; ') : (sceneItems ? `${sceneItems.length} items` : `no "${RTMP_ALL_SCENE}" scene`))
+  } catch (err) {
+    step(`"${RTMP_ALL_SCENE}" scene items restored`, false, err?.message ?? String(err))
+  }
+
+  return steps
+}
+
 async function main() {
   const address = process.env.OBS_HUB_WS_ADDRESS
   if (!address) {
@@ -369,50 +423,19 @@ async function main() {
   } catch (err) {
     check('check ran without an exception', false, err?.message ?? String(err))
   } finally {
-    // Undo the scene swap first (without a crossfade), so the fader writes below are the last word.
-    if (originals) {
-      const restored = () => manager.programSceneName === originals.programScene
-        && manager.previewSceneName === originals.previewScene
-        && manager.programSources[0]?.sourceName === originals.programSource
-        && manager.previewSources[0]?.sourceName === originals.previewSource
-      try {
-        if (!restored()) {
-          await manager.obs.call('TriggerStudioModeTransition')
-          await waitFor(restored, SCENE_TIMEOUT_MS)
-        }
-        check('original program and preview scenes restored', restored(),
-          `program "${manager.programSceneName}", preview "${manager.previewSceneName}"`)
-      } catch (err) {
-        check('original program and preview scenes restored', false, err?.message ?? String(err))
-      }
-    }
-
-    if (levels) {
-      try {
-        const failures = await restoreLevels(manager.obs, levels)
-        const mismatches = levelMismatches(levels, await snapshotLevels(manager.obs, [...levels.keys()]))
-        const problems = [...failures, ...mismatches]
-        check('faders and mutes restored', problems.length === 0, problems.join('; '))
-      } catch (err) {
-        check('faders and mutes restored', false, err?.message ?? String(err))
-      }
-    }
-
-    if (media) {
-      try {
-        const failures = await restoreMedia(manager.obs, media)
-        check('media playback restored', failures.length === 0, failures.join('; '))
-      } catch (err) {
-        check('media playback restored', false, err?.message ?? String(err))
-      }
-    }
-
     try {
-      const failures = rtmpAll ? await restoreSceneItems(client, RTMP_ALL_SCENE, rtmpAll) : []
-      check(`"${RTMP_ALL_SCENE}" scene items restored`, failures.length === 0,
-        failures.length > 0 ? failures.join('; ') : (rtmpAll ? `${rtmpAll.length} items` : `no "${RTMP_ALL_SCENE}" scene`))
+      for (const step of await restoreState({
+        manager,
+        originals,
+        levels,
+        media,
+        sceneItems: rtmpAll,
+        client
+      })) {
+        check(step.name, step.ok, step.detail)
+      }
     } catch (err) {
-      check(`"${RTMP_ALL_SCENE}" scene items restored`, false, err?.message ?? String(err))
+      check('restore ran without an exception', false, err?.message ?? String(err))
     }
 
     try { await client.disconnect() } catch {}
@@ -435,7 +458,8 @@ module.exports = {
   restoreMedia,
   meterWindow,
   envNumber,
-  isLevel
+  isLevel,
+  restoreState
 }
 
 if (require.main === module) {

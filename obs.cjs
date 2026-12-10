@@ -17,7 +17,10 @@ const SILENT_DB = -100;
 // A source at or below the fade floor: its fader no longer says what level it should play at.
 const isAtFadeFloor = (source) => source.dB <= MUTE_DB;
 
-const fadeSteps = (fromDB, toDB) => Math.max(0, Math.round(Math.abs(toDB - fromDB) / NUDGE_DB));
+const fadeSteps = (fromDB, toDB) => {
+  const distanceDB = Math.abs(toDB - fromDB);
+  return Number.isFinite(distanceDB) ? Math.ceil(distanceDB / NUDGE_DB) : 0;
+};
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -278,13 +281,16 @@ module.exports.ObsManager = class {
       previewSource.dB = MUTE_DB
     }
 
-    const previewFades = !previewAtFloor || liftPreview
     const fadeMs = this.transitionCrossfadeDurationSecs * 1000
+    // The preview only moves up: one already at or above the target is left alone, as before #4.
+    const previewFades = (!previewAtFloor || liftPreview) && previewSource.dB < this.transitionTargetDB
+    // The program only moves down: one already at or below the floor gets the -inf write and no fade.
+    const programFades = programSource.dB > MUTE_DB
     const previewSteps = previewFades ? fadeSteps(previewSource.dB, this.transitionTargetDB) : 0
-    const programSteps = fadeSteps(programSource.dB, MUTE_DB)
+    const programSteps = programFades ? fadeSteps(programSource.dB, MUTE_DB) : 0
     console.log(`Crossfade: ${previewSteps} nudges of ${previewSource.sourceName}, ${programSteps} of ${programSource.sourceName}`)
-    if (previewFades && previewSteps === 0) {
-      console.log(`Crossfade: source ${previewSource.sourceName} is not below ${this.transitionTargetDB}`)
+    if (!previewFades) {
+      console.log(`Crossfade: source ${previewSource.sourceName} is at or above ${this.transitionTargetDB}`)
     }
 
     const fades = []
@@ -297,7 +303,8 @@ module.exports.ObsManager = class {
   }
 
   // One fade step per tick, and the next tick waits for OBS to answer. A tick that comes due while OBS is
-  // still answering is dropped, so two writes never overlap and a late answer cannot step past the target.
+  // still answering is dropped, so two writes never overlap. Callers pass one direction; every write is
+  // clamped to the target, so the last step lands on it and none goes past it.
   async #fadeSource(source, targetDB, durationMs) {
     const startDB = source.dB
     const steps = fadeSteps(startDB, targetDB)
@@ -307,9 +314,7 @@ module.exports.ObsManager = class {
     for (let step = 1; step <= steps; step++) {
       const tickStart = Date.now()
       const nextDB = startDB + step * stepDB
-      const valueDB = step === steps
-        ? targetDB
-        : (stepDB > 0 ? Math.min(nextDB, targetDB) : Math.max(nextDB, targetDB))
+      const valueDB = stepDB > 0 ? Math.min(nextDB, targetDB) : Math.max(nextDB, targetDB)
       await this.#changeDB(source.sourceName, valueDB)
       source.dB = valueDB
       const remainingMs = intervalMs - (Date.now() - tickStart)

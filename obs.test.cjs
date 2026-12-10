@@ -121,3 +121,60 @@ test('a slow OBS never overlaps two fade ticks or takes a fader past the target'
   const program = volumes(calls, 'REC 1')
   assert.ok(program.every((c) => c.inputVolumeMul === 0 || c.inputVolumeDb >= -80))
 })
+
+for (const programDB of [-79, -100, -Infinity]) {
+  test(`a program source at ${programDB} dB is never written above its starting level, even with a slow OBS`, async () => {
+    // Preview louder than the target: no preview fade to wait for, only the program's writes.
+    const { m, calls } = manager({ sourceName: 'REC 1', dB: programDB, muted: false }, { sourceName: 'REC 2', dB: -5, muted: false })
+    m.obs.call = async (name, args) => {
+      calls.push({ name, ...args })
+      if (name === 'SetInputVolume') await new Promise((resolve) => setTimeout(resolve, 40))
+    }
+    m.transitionTargetDB = -12.5
+    await m.transition()
+    await wait(600)
+
+    const program = volumes(calls, 'REC 1')
+    assert.ok(program.every((c) => c.inputVolumeMul === 0 || c.inputVolumeDb <= programDB), JSON.stringify(program))
+    assert.deepStrictEqual(program.at(-1), { name: 'SetInputVolume', inputName: 'REC 1', inputVolumeMul: 0 })
+    assert.strictEqual(program.filter((c) => c.inputVolumeMul === 0).length, 1)
+    if (!Number.isFinite(programDB)) assert.ok(program.every((c) => c.inputVolumeMul === 0))
+  })
+}
+
+test('a preview already louder than the target gets no fade writes', async () => {
+  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -5, muted: false })
+  m.transitionTargetDB = -12.5
+  await m.transition()
+  await wait(600)
+
+  assert.deepStrictEqual(volumes(calls, 'REC 2'), [])
+  assert.deepStrictEqual(volumes(calls, 'REC 1').at(-1), { name: 'SetInputVolume', inputName: 'REC 1', inputVolumeMul: 0 })
+})
+
+test('a target that is not on the 0.5 dB grid is the last write, never passed', async () => {
+  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
+  m.transitionTargetDB = -12.3
+  await m.transition()
+  await wait(600)
+
+  const preview = volumes(calls, 'REC 2').map((c) => c.inputVolumeDb)
+  assert.ok(preview.every((v) => v <= -12.3), `writes: ${preview.join(',')}`)
+  assert.strictEqual(preview.at(-1), -12.3)
+})
+
+test('fade writes are paced one per tick at the crossfade duration', async () => {
+  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -79.5, muted: false })
+  const stamps = []
+  m.obs.call = async (name, args) => {
+    calls.push({ name, ...args })
+    if (name === 'SetInputVolume' && args.inputName === 'REC 2') stamps.push(Date.now())
+  }
+  m.transitionTargetDB = -78
+  await m.transition()
+  await wait(600)
+
+  assert.strictEqual(stamps.length, 3)
+  const gaps = stamps.slice(1).map((stamp, i) => stamp - stamps[i])
+  assert.ok(gaps.every((gap) => gap >= 50), `gaps: ${gaps.join(',')}`)
+})
