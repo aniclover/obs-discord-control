@@ -6,7 +6,16 @@ const MIN_PRIORITY_UPDATE_INTERVAL_MS = 1000;
 
 const NUDGE_DB = 0.5;
 
+// The lowest level a fade steps through. Below it the fader goes to -inf.
 const MUTE_DB = -80;
+
+// OBS 33 (#4): mute no longer silences monitoring, and the stream hears the sources through monitoring.
+// A source is silent only with its fader at -inf, which the operator can see in the mixer. obs-websocket
+// reports -inf as -100 dB.
+const isSilent = (source) => source.dB <= MUTE_DB;
+
+// Target for a preview source that sits at -inf, so its fader no longer says what level it should play at.
+const DEFAULT_TARGET_DB = 0;
 
 module.exports.ObsManager = class {
   isConnected = false
@@ -64,20 +73,25 @@ module.exports.ObsManager = class {
   async setPreviewSourceVolume(dB) {
     if (!this.isConnected || this.previewSources.length < 1) return;
 
-    this.#changeDB(this.previewSources[0].sourceName, dB)
+    // Moving the fader of a silent preview source would put it on the stream: only the target changes.
+    if (!isSilent(this.previewSources[0])) {
+      this.#changeDB(this.previewSources[0].sourceName, dB)
+    }
     this.transitionTargetDB = dB;
   }
 
   async mutePreviewSource() {
     if (!this.isConnected || this.previewSources.length < 1) return;
 
-    this.#setMute(this.previewSources[0].sourceName, true)
+    this.#silence(this.previewSources[0].sourceName)
   }
 
   async unmutePreviewSource() {
     if (!this.isConnected || this.previewSources.length < 1) return;
 
-    this.#setMute(this.previewSources[0].sourceName, false)
+    const source = this.previewSources[0]
+    if (source.muted) await this.#setMute(source.sourceName, false)
+    if (isSilent(source)) await this.#changeDB(source.sourceName, this.transitionTargetDB)
   }
 
   async playPausePreviewSource() {
@@ -200,14 +214,14 @@ module.exports.ObsManager = class {
   async nudgePreviewSofter() {
     if (!this.isConnected) return;
 
-    this.#changeDeltaPreviewDB(-NUDGE_DB)
+    if (!isSilent(this.previewSources[0] ?? { dB: 0 })) this.#changeDeltaPreviewDB(-NUDGE_DB)
     this.transitionTargetDB -= NUDGE_DB
   }
 
   async nudgePreviewLouder() {
     if (!this.isConnected) return;
 
-    this.#changeDeltaPreviewDB(NUDGE_DB)
+    if (!isSilent(this.previewSources[0] ?? { dB: 0 })) this.#changeDeltaPreviewDB(NUDGE_DB)
     this.transitionTargetDB += NUDGE_DB
   }
 
@@ -226,10 +240,12 @@ module.exports.ObsManager = class {
     const programSource = this.programSources[0]
     const previewSource = this.previewSources[0]
 
-    if (previewSource.muted) {
+    // A silent (-inf) preview source starts its fade at MUTE_DB. OBS mute is cleared if someone set it:
+    // it silences nothing on the stream and only hides the source's meter.
+    if (isSilent(previewSource) || previewSource.muted) {
       await this.#changeDB(previewSource.sourceName, MUTE_DB)
       previewSource.dB = MUTE_DB
-      await this.#setMute(previewSource.sourceName, false)
+      if (previewSource.muted) await this.#setMute(previewSource.sourceName, false)
     }
 
     if (previewSource.dB > this.transitionTargetDB) {
@@ -272,9 +288,9 @@ module.exports.ObsManager = class {
         programDB -= NUDGE_DB;
         this.#changeDB(programSource.sourceName, programDB);
         if (--programNudgeIterations <= 0) {
-          await this.#setMute(programSource.sourceName, true)
-          await this.#changeDB(programSource.sourceName, 0)
           clearInterval(programInterval)
+          // The old program ends at -inf and stays there: muted at 0 dB it would still be heard (#4).
+          await this.#silence(programSource.sourceName)
         }
       }, programNudgeIntervalMs)
     }
@@ -312,6 +328,10 @@ module.exports.ObsManager = class {
   async #playSource(sourceName) {
     // console.log("#playSource: "+sourceName)
     await this.obs.call('TriggerMediaInputAction', { inputName: sourceName, mediaAction: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY"})
+  }
+
+  async #silence(sourceName) {
+    await this.obs.call('SetInputVolume', { inputName: sourceName, inputVolumeMul: 0 })
   }
 
   async #changeDB(sourceName, newDB) {
@@ -457,7 +477,7 @@ module.exports.ObsManager = class {
     this.previewSources = await this.#fetchSources(name);
 
     if (this.previewSources.length > 0 && this.previewSources[0]) {
-      this.transitionTargetDB = this.previewSources[0].dB;
+      this.transitionTargetDB = isSilent(this.previewSources[0]) ? DEFAULT_TARGET_DB : this.previewSources[0].dB;
     }
     this.#syncRtmpAll();
   }
@@ -497,7 +517,8 @@ module.exports.ObsManager = class {
   }
 
   #makeSourceStatus(s) {
-    return `${s.sourceName}\n${s.dB.toFixed(1)} dB\n${s.muted?"Muted":"Unmuted"}`
+    const level = isSilent(s) ? "-inf dB\nSilent" : `${s.dB.toFixed(1)} dB\nAudible`
+    return `${s.sourceName}\n${level}${s.muted?"\nOBS mute on (does not silence the stream)":""}`
   }
 
   #onOBSError(err) {

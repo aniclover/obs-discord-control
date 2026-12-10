@@ -1,0 +1,74 @@
+// #4: on OBS 33 the stream hears sources through monitoring, which follows the fader and ignores mute.
+const test = require('node:test')
+const assert = require('node:assert')
+const { ObsManager } = require('./obs.cjs')
+
+function manager(program, preview) {
+  const m = new ObsManager({ get: () => undefined }, null)
+  const calls = []
+  m.obs.connect = async () => { throw new Error('no OBS in tests') }
+  m.obs.call = async (name, args) => { calls.push({ name, ...args }) }
+  m.isConnected = true
+  m.programSources = program ? [program] : []
+  m.previewSources = preview ? [preview] : []
+  m.transitionCrossfadeDurationSecs = 0.2
+  m.transitionVisualDelaySecs = 0
+  return { m, calls }
+}
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+const volumes = (calls, inputName) => calls.filter((c) => c.name === 'SetInputVolume' && c.inputName === inputName)
+
+test('after a crossfade the old program is at -inf, never muted or reset to 0 dB', async () => {
+  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
+  m.transitionTargetDB = -12.5
+  await m.transition()
+  await wait(600)
+  const old = volumes(calls, 'REC 1')
+  assert.deepStrictEqual(old.at(-1), { name: 'SetInputVolume', inputName: 'REC 1', inputVolumeMul: 0 })
+  assert.ok(old.slice(0, -1).every((c) => c.inputVolumeDb < -10 && c.inputVolumeDb >= -80))
+  assert.deepStrictEqual(calls.filter((c) => c.name === 'SetInputMute'), [])
+  assert.deepStrictEqual(calls.filter((c) => c.name === 'SetInputAudioMonitorType'), [])
+})
+
+test('a preview source at -inf fades up from -80 dB to the target', async () => {
+  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
+  m.transitionTargetDB = -12.5
+  await m.transition()
+  await wait(600)
+  const next = volumes(calls, 'REC 2').map((c) => c.inputVolumeDb)
+  assert.strictEqual(next[0], -80)
+  assert.strictEqual(next.at(-1), -12.5)
+})
+
+test('a preview source someone muted in OBS is unmuted, since mute hides its meter and silences nothing', async () => {
+  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: true })
+  await m.transition()
+  await wait(600)
+  assert.deepStrictEqual(calls.filter((c) => c.name === 'SetInputMute'), [{ name: 'SetInputMute', inputName: 'REC 2', inputMuted: false }])
+})
+
+test('setting or nudging the volume of a preview source at -inf changes the target only', async () => {
+  const { m, calls } = manager(null, { sourceName: 'REC 2', dB: -100, muted: false })
+  await m.setPreviewSourceVolume(-12.5)
+  await m.nudgePreviewLouder()
+  await m.nudgePreviewSofter()
+  await m.nudgePreviewSofter()
+  assert.strictEqual(m.transitionTargetDB, -13)
+  assert.deepStrictEqual(calls, [])
+})
+
+test('an audible preview source still follows the volume setting', async () => {
+  const { m, calls } = manager(null, { sourceName: 'REC 2', dB: -20, muted: false })
+  await m.setPreviewSourceVolume(-12.5)
+  assert.deepStrictEqual(calls, [{ name: 'SetInputVolume', inputName: 'REC 2', inputVolumeDb: -12.5 }])
+})
+
+test('mute_preview sends the fader to -inf; unmute brings it to the target', async () => {
+  const { m, calls } = manager(null, { sourceName: 'REC 2', dB: -20, muted: false })
+  await m.mutePreviewSource()
+  assert.deepStrictEqual(calls, [{ name: 'SetInputVolume', inputName: 'REC 2', inputVolumeMul: 0 }])
+  m.previewSources[0].dB = -100
+  m.transitionTargetDB = -12.5
+  await m.unmutePreviewSource()
+  assert.deepStrictEqual(calls.at(-1), { name: 'SetInputVolume', inputName: 'REC 2', inputVolumeDb: -12.5 })
+})

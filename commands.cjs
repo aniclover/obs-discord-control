@@ -37,10 +37,10 @@ const commands = [
     .addSubcommand(subcommand =>
       subcommand
         .setName('mute_preview')
-        .setDescription('Set mute status of preview source')
+        .setDescription('Silence the preview source (fader to -inf) or bring it to the target volume')
         .addBooleanOption(option =>
           option.setName('muted')
-            .setDescription('True to mute, false to unmute')
+            .setDescription('True for -inf, false for the target volume')
             .setRequired(true)))
 ];
 
@@ -331,17 +331,17 @@ module.exports.CommandManager = class {
               interaction.reply("Requested target greater than 0 dB. Ignoring...");
             } else {
               this.obs.setPreviewSourceVolume(db_prev)
-              interaction.reply(`Preview source volume set to ${db_prev} dB`)
+              interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)`)
             }
             break;
           case "mute_preview":
             let muted = interaction.options.getBoolean('muted')
             if (muted) {
               this.obs.mutePreviewSource();
-              interaction.reply('Muted preview source')
+              interaction.reply('Preview source set to -inf')
             } else {
               this.obs.unmutePreviewSource();
-              interaction.reply("Unmuted preview source")
+              interaction.reply(`Preview source set to ${this.obs.transitionTargetDB} dB`)
             }
             break;
           case "reboot":
