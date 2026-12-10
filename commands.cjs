@@ -391,29 +391,32 @@ module.exports.CommandManager = class {
    * @param {ObsManager} obsManager
    */
   constructor(nconf, obsManager, srsManager) {
+    this.obs = obsManager;
+    this.srs = srsManager;
+
     const BOT_TOKEN = nconf.get('discord_bot_token')
     const CLIENT_ID = nconf.get('discord_bot_client_id')
     const GUILD_ID = nconf.get('control_server_id')
-  
-    const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
 
-    this.obs = obsManager;
-    this.srs = srsManager;
-  
-    (async () => {
-      try {
-        console.log('Started refreshing application (/) commands.');
-    
-        await rest.put(
-          Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
-          { body: commands },
-        );
-    
-        console.log('Successfully reloaded application (/) commands.');
-      } catch (error) {
-        console.error(error);
-      }
-    })();
+    // Without Discord settings (hub-check.cjs) the buttons still work; only the slash commands are unregistered.
+    if (BOT_TOKEN && CLIENT_ID && GUILD_ID) {
+      const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
+
+      (async () => {
+        try {
+          console.log('Started refreshing application (/) commands.');
+
+          await rest.put(
+            Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
+            { body: commands },
+          );
+
+          console.log('Successfully reloaded application (/) commands.');
+        } catch (error) {
+          console.error(error);
+        }
+      })();
+    }
 
     setInterval(() => { this.#updateStatusTick() }, STATUSBOX_UPDATE_INTERVAL_MS);
   }

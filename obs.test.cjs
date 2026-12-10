@@ -40,6 +40,25 @@ test('a preview source at -inf fades up from -80 dB to the target', async () => 
   assert.strictEqual(next.at(-1), -12.5)
 })
 
+for (const programDB of [-79.8, -80, -80.4, -90, -100]) {
+  test(`a program source at ${programDB} dB ends at -inf, since only -inf is silent`, async () => {
+    const { m, calls } = manager({ sourceName: 'REC 1', dB: programDB, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
+    m.transitionTargetDB = -12.5
+    await m.transition()
+    await wait(600)
+    assert.deepStrictEqual(volumes(calls, 'REC 1').at(-1), { name: 'SetInputVolume', inputName: 'REC 1', inputVolumeMul: 0 })
+  })
+}
+
+test('a preview source at -inf is not lifted when the target is below the fade floor', async () => {
+  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
+  m.transitionTargetDB = -85
+  await m.transition()
+  await wait(600)
+  assert.deepStrictEqual(volumes(calls, 'REC 2'), [])
+  assert.deepStrictEqual(volumes(calls, 'REC 1').at(-1), { name: 'SetInputVolume', inputName: 'REC 1', inputVolumeMul: 0 })
+})
+
 test('a preview source someone muted in OBS is unmuted, since mute hides its meter and silences nothing', async () => {
   const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: true })
   await m.transition()

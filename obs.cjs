@@ -6,20 +6,26 @@ const MIN_PRIORITY_UPDATE_INTERVAL_MS = 1000;
 
 const NUDGE_DB = 0.5;
 
-// The lowest level a fade steps through. Below it the fader goes to -inf.
+// The lowest level a fade steps through. From there the fader goes to -inf.
 const MUTE_DB = -80;
 
-// OBS 33 (#4): mute no longer silences monitoring, and the stream hears the sources through monitoring.
-// A source is silent only with its fader at -inf, which the operator can see in the mixer. obs-websocket
-// reports -inf as -100 dB.
-const isSilent = (source) => source.dB <= MUTE_DB;
+// OBS 33 (#4): mute does not silence monitoring and the stream hears the sources through their fader.
+// Only -inf is silent there; obs-websocket reports it as -100 dB. A fader at -80 dB still reaches Master
+// at about -62 dBFS.
+const SILENT_DB = -100;
 
-// Target for a preview source that sits at -inf, so its fader no longer says what level it should play at.
+// A source at or below the fade floor: its fader no longer says what level it should play at.
+const isAtFadeFloor = (source) => source.dB <= MUTE_DB;
+
+const isAtInf = (source) => source.dB <= SILENT_DB;
+
+// Target for a preview source at -inf, so its fader no longer says what level it should play at.
 const DEFAULT_TARGET_DB = 0;
 
 module.exports.ObsManager = class {
   isConnected = false
   obsAddress = null
+  obsPassword = null
   programSceneName = "unknown"
   previewSceneName = "unknown"
   programSceneIndex = -1
@@ -27,7 +33,7 @@ module.exports.ObsManager = class {
   programSources = []
   previewSources = []
   rtmpAllSources = []
-  rtmpAllMap = {}
+  rtmpAllMap = new Map()
   scenes = []
   transitionTargetDB = -10;
   transitionCrossfadeDurationSecs = 10;
@@ -73,25 +79,32 @@ module.exports.ObsManager = class {
   async setPreviewSourceVolume(dB) {
     if (!this.isConnected || this.previewSources.length < 1) return;
 
-    // Moving the fader of a silent preview source would put it on the stream: only the target changes.
-    if (!isSilent(this.previewSources[0])) {
-      this.#changeDB(this.previewSources[0].sourceName, dB)
-    }
+    const source = this.previewSources[0]
+    // Moving the fader of a source the bot left at the floor would put it on the stream: only the target changes.
+    if (!isAtFadeFloor(source)) await this.#changeDB(source.sourceName, dB)
     this.transitionTargetDB = dB;
   }
 
   async mutePreviewSource() {
     if (!this.isConnected || this.previewSources.length < 1) return;
 
-    this.#silence(this.previewSources[0].sourceName)
+    const source = this.previewSources[0]
+    await this.#silence(source.sourceName)
+    source.dB = SILENT_DB
   }
 
   async unmutePreviewSource() {
     if (!this.isConnected || this.previewSources.length < 1) return;
 
     const source = this.previewSources[0]
-    if (source.muted) await this.#setMute(source.sourceName, false)
-    if (isSilent(source)) await this.#changeDB(source.sourceName, this.transitionTargetDB)
+    if (source.muted) {
+      await this.#setMute(source.sourceName, false)
+      source.muted = false
+    }
+    if (isAtFadeFloor(source)) {
+      await this.#changeDB(source.sourceName, this.transitionTargetDB)
+      source.dB = this.transitionTargetDB
+    }
   }
 
   async playPausePreviewSource() {
@@ -214,14 +227,14 @@ module.exports.ObsManager = class {
   async nudgePreviewSofter() {
     if (!this.isConnected) return;
 
-    if (!isSilent(this.previewSources[0] ?? { dB: 0 })) this.#changeDeltaPreviewDB(-NUDGE_DB)
+    if (!isAtFadeFloor(this.previewSources[0] ?? { dB: 0 })) this.#changeDeltaPreviewDB(-NUDGE_DB)
     this.transitionTargetDB -= NUDGE_DB
   }
 
   async nudgePreviewLouder() {
     if (!this.isConnected) return;
 
-    if (!isSilent(this.previewSources[0] ?? { dB: 0 })) this.#changeDeltaPreviewDB(NUDGE_DB)
+    if (!isAtFadeFloor(this.previewSources[0] ?? { dB: 0 })) this.#changeDeltaPreviewDB(NUDGE_DB)
     this.transitionTargetDB += NUDGE_DB
   }
 
@@ -240,32 +253,33 @@ module.exports.ObsManager = class {
     const programSource = this.programSources[0]
     const previewSource = this.previewSources[0]
 
-    // A silent (-inf) preview source starts its fade at MUTE_DB. OBS mute is cleared if someone set it:
-    // it silences nothing on the stream and only hides the source's meter.
-    if (isSilent(previewSource) || previewSource.muted) {
+    // OBS mute silences nothing on the stream (#4) and only hides the meter: clear one someone set.
+    if (previewSource.muted) {
+      await this.#setMute(previewSource.sourceName, false)
+      previewSource.muted = false
+    }
+
+    // A preview source at -inf starts its fade at the floor, but only when the target is above the floor:
+    // lifting it otherwise would put it on the stream without a fade.
+    const liftPreview = isAtFadeFloor(previewSource) && this.transitionTargetDB > MUTE_DB
+    if (liftPreview) {
       await this.#changeDB(previewSource.sourceName, MUTE_DB)
       previewSource.dB = MUTE_DB
-      if (previewSource.muted) await this.#setMute(previewSource.sourceName, false)
     }
 
-    if (previewSource.dB > this.transitionTargetDB) {
-      console.log(`Crossfade requested, but source ${previewSource.sourceName} is already louder than ${this.transitionTargetDB}. Ignoring...`)
-      return;
+    let previewNudgeIterations = 0
+    if (liftPreview || !isAtFadeFloor(previewSource)) {
+      previewNudgeIterations = Math.max(0, Math.round((this.transitionTargetDB - previewSource.dB)/NUDGE_DB))
+    }
+    if (previewNudgeIterations === 0) {
+      console.log(`Crossfade: source ${previewSource.sourceName} is not below ${this.transitionTargetDB}`)
     }
 
-    if (programSource.dB < MUTE_DB) {
-      console.log(`Crossfade requested, but source ${programSource.sourceName} is already softer than mute threshold of ${MUTE_DB}. Ignoring...`)
-      return;
-    }
+    // The program sources always nudge down; at or below the floor they are silenced at once.
+    let programNudgeIterations = Math.max(0, Math.round((programSource.dB - MUTE_DB)/NUDGE_DB))
 
-    // Preview source always nudges up
-    let previewNudgeIterations = Math.round((this.transitionTargetDB - previewSource.dB)/NUDGE_DB)
-
-    // Program sources always nudges down
-    let programNudgeIterations = Math.round((programSource.dB - MUTE_DB)/NUDGE_DB)
-
-    const previewNudgeIntervalMs = (this.transitionCrossfadeDurationSecs*1000)/previewNudgeIterations;
-    const programNudgeIntervalMs = (this.transitionCrossfadeDurationSecs*1000)/programNudgeIterations;
+    const previewNudgeIntervalMs = previewNudgeIterations > 0 ? (this.transitionCrossfadeDurationSecs*1000)/previewNudgeIterations : 0;
+    const programNudgeIntervalMs = programNudgeIterations > 0 ? (this.transitionCrossfadeDurationSecs*1000)/programNudgeIterations : 0;
     console.log(`Crossfade: ${previewNudgeIterations} nudges of ${previewSource.sourceName}, ${programNudgeIterations} of ${programSource.sourceName}`)
 
     // Need separate copies of these to keep track consistently through updates coming back
@@ -276,9 +290,10 @@ module.exports.ObsManager = class {
     if (previewNudgeIterations > 0) {
       let previewInterval = setInterval( async () => {
         previewDB += NUDGE_DB;
-        this.#changeDB(previewSource.sourceName, previewDB)
+        await this.#changeDB(previewSource.sourceName, previewDB)
         if (--previewNudgeIterations <= 0) {
           clearInterval(previewInterval)
+          previewSource.dB = previewDB
         }
       }, previewNudgeIntervalMs)
     }
@@ -286,13 +301,16 @@ module.exports.ObsManager = class {
     if (programNudgeIterations > 0) {
       let programInterval = setInterval( async () => {
         programDB -= NUDGE_DB;
-        this.#changeDB(programSource.sourceName, programDB);
+        await this.#changeDB(programSource.sourceName, programDB);
         if (--programNudgeIterations <= 0) {
           clearInterval(programInterval)
           // The old program ends at -inf and stays there: muted at 0 dB it would still be heard (#4).
-          await this.#silence(programSource.sourceName)
+          await this.#silenceProgram(programSource)
         }
       }, programNudgeIntervalMs)
+    } else {
+      // A fader between the floor and -inf is not silent through monitoring: only -inf is (#4).
+      await this.#silenceProgram(programSource)
     }
   }
 
@@ -334,6 +352,11 @@ module.exports.ObsManager = class {
     await this.obs.call('SetInputVolume', { inputName: sourceName, inputVolumeMul: 0 })
   }
 
+  async #silenceProgram(source) {
+    await this.#silence(source.sourceName)
+    source.dB = SILENT_DB
+  }
+
   async #changeDB(sourceName, newDB) {
     await this.obs.call('SetInputVolume', { inputName: sourceName, inputVolumeDb: newDB })
   }
@@ -350,6 +373,7 @@ module.exports.ObsManager = class {
 
   constructor(nconf, priorityUpdateFunc) {
     this.obsAddress = nconf.get('obs_hub_ws_address')
+    this.obsPassword = nconf.get('obs_hub_ws_password')
 
     this.#ttTransitionDirection = nconf.get('tt_transition_direction')
     // Defaults to true when unset, preserving the original behavior
@@ -448,7 +472,7 @@ module.exports.ObsManager = class {
 
     let parsedAddress = this.obsAddress
 
-    this.obs.connect( parsedAddress )
+    this.obs.connect( parsedAddress, this.obsPassword )
       .then( () => {
         this.#onOBSConnected();
       })
@@ -477,7 +501,7 @@ module.exports.ObsManager = class {
     this.previewSources = await this.#fetchSources(name);
 
     if (this.previewSources.length > 0 && this.previewSources[0]) {
-      this.transitionTargetDB = isSilent(this.previewSources[0]) ? DEFAULT_TARGET_DB : this.previewSources[0].dB;
+      this.transitionTargetDB = isAtInf(this.previewSources[0]) ? DEFAULT_TARGET_DB : this.previewSources[0].dB;
     }
     this.#syncRtmpAll();
   }
@@ -517,7 +541,7 @@ module.exports.ObsManager = class {
   }
 
   #makeSourceStatus(s) {
-    const level = isSilent(s) ? "-inf dB\nSilent" : `${s.dB.toFixed(1)} dB\nAudible`
+    const level = isAtInf(s) ? "-inf dB\nSilent" : `${s.dB.toFixed(1)} dB\nAudible`
     return `${s.sourceName}\n${level}${s.muted?"\nOBS mute on (does not silence the stream)":""}`
   }
 
