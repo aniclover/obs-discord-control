@@ -37,10 +37,10 @@ const commands = [
     .addSubcommand(subcommand =>
       subcommand
         .setName('mute_preview')
-        .setDescription('Set mute status of preview source')
+        .setDescription('Silence the preview source (fader to -inf) or bring it to the target volume')
         .addBooleanOption(option =>
           option.setName('muted')
-            .setDescription('True to mute, false to unmute')
+            .setDescription('True for -inf, false for the target volume')
             .setRequired(true)))
 ];
 
@@ -331,19 +331,27 @@ module.exports.CommandManager = class {
               interaction.reply("Requested target greater than 0 dB. Ignoring...");
             } else {
               this.obs.setPreviewSourceVolume(db_prev)
-              interaction.reply(`Preview source volume set to ${db_prev} dB`)
+              interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)`)
             }
             break;
-          case "mute_preview":
-            let muted = interaction.options.getBoolean('muted')
+          case "mute_preview": {
+            const muted = interaction.options.getBoolean('muted')
             if (muted) {
-              this.obs.mutePreviewSource();
-              interaction.reply('Muted preview source')
+              const result = await this.obs.mutePreviewSource()
+              interaction.reply(result ? `Preview source ${result.sourceName} set to -inf` : 'No preview source')
             } else {
-              this.obs.unmutePreviewSource();
-              interaction.reply("Unmuted preview source")
+              const result = await this.obs.unmutePreviewSource()
+              if (!result) {
+                interaction.reply('No preview source')
+              } else {
+                const mute = result.muteCleared ? ' (OBS mute cleared)' : ''
+                interaction.reply(result.movedTo === null
+                  ? `Preview source ${result.sourceName} already at ${result.currentDB.toFixed(1)} dB${mute}`
+                  : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`)
+              }
             }
-            break;
+            break
+          };
           case "reboot":
             process.exit();
             break;
@@ -391,29 +399,32 @@ module.exports.CommandManager = class {
    * @param {ObsManager} obsManager
    */
   constructor(nconf, obsManager, srsManager) {
+    this.obs = obsManager;
+    this.srs = srsManager;
+
     const BOT_TOKEN = nconf.get('discord_bot_token')
     const CLIENT_ID = nconf.get('discord_bot_client_id')
     const GUILD_ID = nconf.get('control_server_id')
-  
-    const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
 
-    this.obs = obsManager;
-    this.srs = srsManager;
-  
-    (async () => {
-      try {
-        console.log('Started refreshing application (/) commands.');
-    
-        await rest.put(
-          Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
-          { body: commands },
-        );
-    
-        console.log('Successfully reloaded application (/) commands.');
-      } catch (error) {
-        console.error(error);
-      }
-    })();
+    // Without Discord settings (hub-check.cjs) the buttons still work; only the slash commands are unregistered.
+    if (BOT_TOKEN && CLIENT_ID && GUILD_ID) {
+      const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
+
+      (async () => {
+        try {
+          console.log('Started refreshing application (/) commands.');
+
+          await rest.put(
+            Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
+            { body: commands },
+          );
+
+          console.log('Successfully reloaded application (/) commands.');
+        } catch (error) {
+          console.error(error);
+        }
+      })();
+    }
 
     setInterval(() => { this.#updateStatusTick() }, STATUSBOX_UPDATE_INTERVAL_MS);
   }

@@ -10,3 +10,6 @@ tt_transition_direction: advance
 
 # Whether a transition also triggers the timetable advance (true | false). Defaults to true.
 transition_advance_enabled: true
+
+# obs-websocket password. Leave empty when OBS WebSocket authentication is off.
+obs_hub_ws_password: ""
