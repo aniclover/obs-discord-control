@@ -6,24 +6,34 @@
 // never starts a stream and never talks to Discord.
 'use strict'
 
-const { EventSubscription } = require('obs-websocket-js')
+const { default: OBSWebSocket, EventSubscription } = require('obs-websocket-js')
 const { ObsManager } = require('./obs.cjs')
 const { CommandManager } = require('./commands.cjs')
 
 // obs-websocket reports a fader at -inf as -100 dB.
 const SILENT_DB = -100
 
-// -60 dBFS: a meter above this carries a level.
-const LEVEL_MUL = 0.001
+// InputVolumeMeters gives [magnitude, peak, inputPeak] per channel. Index 1 is the peak after the fader,
+// which is what monitoring follows; index 2 is measured before the fader.
+const METER_INDEX = 1
+
+// -70 dBFS: a meter above this carries a level. A -80 dB fader reached Master at about -62 dBFS (#4).
+const LEVEL_DB = -70
+const LEVEL_MUL = 10 ** (LEVEL_DB / 20)
+const isLevel = (mul) => mul > LEVEL_MUL
 
 const CONNECT_TIMEOUT_MS = 30000
 const SCENE_TIMEOUT_MS = 8000
 const METER_WINDOW_MS = 5000
 const SETTLE_MS = 2000
 
-const number = (value, fallback) => (Number.isFinite(Number(value)) ? Number(value) : fallback)
-const CHECK_TARGET_DB = number(process.env.HUB_CHECK_TARGET_DB, -12.5)
-const CHECK_PROGRAM_DB = number(process.env.HUB_CHECK_PROGRAM_DB, -20)
+const envNumber = (value, fallback) => {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+const CHECK_TARGET_DB = envNumber(process.env.HUB_CHECK_TARGET_DB, -12.5)
+const CHECK_PROGRAM_DB = envNumber(process.env.HUB_CHECK_PROGRAM_DB, -20)
 const MASTER_INPUT = process.env.HUB_CHECK_MASTER || 'Master'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -43,7 +53,9 @@ async function meterWindow(obs, ms) {
   const peaks = new Map()
   const listener = (data) => {
     for (const input of data.inputs ?? []) {
-      const levels = (input.inputLevelsMul ?? []).flat().filter((v) => typeof v === 'number')
+      const levels = (input.inputLevelsMul ?? [])
+        .map((channel) => (Array.isArray(channel) ? channel[METER_INDEX] : undefined))
+        .filter((v) => typeof v === 'number')
       if (levels.length === 0) continue
       const peak = Math.max(...levels)
       peaks.set(input.inputName, Math.max(peaks.get(input.inputName) ?? 0, peak))
@@ -70,15 +82,21 @@ async function snapshotLevels(obs, names) {
 }
 
 async function restoreLevels(obs, snapshot) {
+  const failures = []
   for (const [name, level] of snapshot) {
-    // -inf has no dB: writing -100 dB puts the fader at 1e-5, which still reaches Master.
-    if (level.volumeMul === 0) {
-      await obs.call('SetInputVolume', { inputName: name, inputVolumeMul: 0 })
-    } else {
-      await obs.call('SetInputVolume', { inputName: name, inputVolumeDb: level.volumeDb })
+    try {
+      // -inf has no dB: writing -100 dB puts the fader at 1e-5, which still reaches Master.
+      if (level.volumeMul === 0) {
+        await obs.call('SetInputVolume', { inputName: name, inputVolumeMul: 0 })
+      } else {
+        await obs.call('SetInputVolume', { inputName: name, inputVolumeDb: level.volumeDb })
+      }
+      await obs.call('SetInputMute', { inputName: name, inputMuted: level.muted })
+    } catch (err) {
+      failures.push(`${name}: ${err?.message ?? err}`)
     }
-    await obs.call('SetInputMute', { inputName: name, inputMuted: level.muted })
   }
+  return failures
 }
 
 function levelMismatches(expected, current) {
@@ -124,24 +142,61 @@ const MEDIA_ACTION = {
 
 async function restoreMedia(obs, snapshot) {
   const expected = new Map()
+  const failures = []
   for (const [name, state] of snapshot) {
     const action = MEDIA_ACTION[state]
     if (!action) continue
-    const now = (await obs.call('GetMediaInputStatus', { inputName: name })).mediaState
-    if (now === state) continue
-    await obs.call('TriggerMediaInputAction', { inputName: name, mediaAction: action })
-    expected.set(name, state)
-  }
-  await sleep(1000)
-  const mismatches = []
-  for (const [name, state] of expected) {
-    const got = (await obs.call('GetMediaInputStatus', { inputName: name })).mediaState
-    const stopped = got === 'OBS_MEDIA_STATE_STOPPED' || got === 'OBS_MEDIA_STATE_ENDED'
-    if (got !== state && !(state === 'OBS_MEDIA_STATE_STOPPED' && stopped)) {
-      mismatches.push(`${name}: ${got}, expected ${state}`)
+    try {
+      const now = (await obs.call('GetMediaInputStatus', { inputName: name })).mediaState
+      if (now === state) continue
+      await obs.call('TriggerMediaInputAction', { inputName: name, mediaAction: action })
+      expected.set(name, state)
+    } catch (err) {
+      failures.push(`${name}: ${err?.message ?? err}`)
     }
   }
-  return mismatches
+  await sleep(1000)
+  for (const [name, state] of expected) {
+    try {
+      const got = (await obs.call('GetMediaInputStatus', { inputName: name })).mediaState
+      const stopped = got === 'OBS_MEDIA_STATE_STOPPED' || got === 'OBS_MEDIA_STATE_ENDED'
+      if (got !== state && !(state === 'OBS_MEDIA_STATE_STOPPED' && stopped)) {
+        failures.push(`${name}: ${got}, expected ${state}`)
+      }
+    } catch (err) {
+      failures.push(`${name}: ${err?.message ?? err}`)
+    }
+  }
+  return failures
+}
+
+// "RTMP All" is a projection the bot writes on connect and on every scene change; the snapshot is taken
+// before ObsManager exists and is restored last.
+const RTMP_ALL_SCENE = 'RTMP All'
+
+async function snapshotSceneItems(obs, sceneName) {
+  try {
+    const { sceneItems } = await obs.call('GetSceneItemList', { sceneName })
+    return sceneItems.map((item) => ({ sceneItemId: item.sceneItemId, sceneItemEnabled: item.sceneItemEnabled }))
+  } catch {
+    return null
+  }
+}
+
+async function restoreSceneItems(obs, sceneName, items) {
+  const failures = []
+  for (const item of items) {
+    try {
+      await obs.call('SetSceneItemEnabled', {
+        sceneName,
+        sceneItemId: item.sceneItemId,
+        sceneItemEnabled: item.sceneItemEnabled
+      })
+    } catch (err) {
+      failures.push(`${sceneName} item ${item.sceneItemId}: ${err?.message ?? err}`)
+    }
+  }
+  return failures
 }
 
 async function ensurePlaying(manager, press, sourceName) {
@@ -171,9 +226,23 @@ async function main() {
     return ok
   }
 
+  const password = process.env.OBS_HUB_WS_PASSWORD
+
+  // The "RTMP All" snapshot has to come before ObsManager: its first connect disables every item there.
+  const client = new OBSWebSocket()
+  let rtmpAll = null
+  try {
+    await client.connect(address, password)
+    rtmpAll = await snapshotSceneItems(client, RTMP_ALL_SCENE)
+  } catch (err) {
+    console.log(`FAIL  connected over obs-websocket  — ${err?.message ?? err}`)
+    console.log('RESULT: FAIL (0/1 steps)')
+    process.exit(1)
+  }
+
   const config = {
     obs_hub_ws_address: address,
-    obs_hub_ws_password: process.env.OBS_HUB_WS_PASSWORD,
+    obs_hub_ws_password: password,
     tt_transition_direction: 'none',
     transition_advance_enabled: false
   }
@@ -202,6 +271,7 @@ async function main() {
     reply: async () => {}
   })
 
+  let originals = null
   let levels = null
   let media = null
 
@@ -214,7 +284,7 @@ async function main() {
       () => manager.isConnected && manager.programSources.length > 0 && manager.previewSources.length > 0,
       CONNECT_TIMEOUT_MS
     )
-    check('connected over obs-websocket', connected,
+    check('ObsManager loaded program and preview over obs-websocket', connected,
       `${address}, program "${manager.programSceneName}", preview "${manager.previewSceneName}"`)
     if (!connected) return
 
@@ -225,26 +295,30 @@ async function main() {
     const studio = await manager.obs.call('GetStudioModeEnabled')
     if (!check('OBS is in Studio Mode', studio.studioModeEnabled === true)) return
 
-    const programSource = manager.programSources[0]
-    const previewSource = manager.previewSources[0]
-    const names = [...new Set([programSource.sourceName, previewSource.sourceName])]
+    originals = {
+      programScene: manager.programSceneName,
+      previewScene: manager.previewSceneName,
+      programSource: manager.programSources[0].sourceName,
+      previewSource: manager.previewSources[0].sourceName
+    }
+    const names = [...new Set([originals.programSource, originals.previewSource])]
     levels = await snapshotLevels(manager.obs, names)
     media = await snapshotMedia(manager.obs, names)
 
     // The pass value asks for a program source that is audible, which needs its media playing and a fader
     // above the floor. Both are restored below.
-    await ensurePlaying(manager, press, programSource.sourceName)
-    const programVolume = await manager.obs.call('GetInputVolume', { inputName: programSource.sourceName })
+    await ensurePlaying(manager, press, originals.programSource)
+    const programVolume = await manager.obs.call('GetInputVolume', { inputName: originals.programSource })
     if (programVolume.inputVolumeMul === 0) {
-      await manager.obs.call('SetInputVolume', { inputName: programSource.sourceName, inputVolumeDb: CHECK_PROGRAM_DB })
+      await manager.obs.call('SetInputVolume', { inputName: originals.programSource, inputVolumeDb: CHECK_PROGRAM_DB })
       await sleep(SETTLE_MS)
     }
 
     let peaks = await meterWindow(manager.obs, METER_WINDOW_MS)
-    const programHeard = (peaks.get(programSource.sourceName) ?? 0) > LEVEL_MUL
-    const masterHeard = (peaks.get(MASTER_INPUT) ?? 0) > LEVEL_MUL
+    const programHeard = isLevel(peaks.get(originals.programSource) ?? 0)
+    const masterHeard = isLevel(peaks.get(MASTER_INPUT) ?? 0)
     check('program source is audible', programHeard,
-      `${programSource.sourceName}: ${dbLabel(peaks.get(programSource.sourceName) ?? 0)}`)
+      `${originals.programSource}: ${dbLabel(peaks.get(originals.programSource) ?? 0)}`)
     check(`${MASTER_INPUT} reads a level`, masterHeard,
       `${MASTER_INPUT}: ${dbLabel(peaks.get(MASTER_INPUT) ?? 0)}`)
     if (!programHeard || !masterHeard) return
@@ -256,75 +330,92 @@ async function main() {
     await press('transition')
     await sleep(settleMs)
     const swapped = await waitFor(
-      () => manager.programSources[0]?.sourceName === previewSource.sourceName
-        && manager.previewSources[0]?.sourceName === programSource.sourceName,
+      () => manager.programSources[0]?.sourceName === originals.previewSource
+        && manager.previewSources[0]?.sourceName === originals.programSource,
       SCENE_TIMEOUT_MS
     )
     check('full transition swapped program and preview', swapped,
       `program "${manager.programSceneName}", preview "${manager.previewSceneName}"`)
 
-    const outgoingVolume = await manager.obs.call('GetInputVolume', { inputName: programSource.sourceName })
+    const outgoingVolume = await manager.obs.call('GetInputVolume', { inputName: originals.programSource })
     check('outgoing source fader is -inf', outgoingVolume.inputVolumeDb <= SILENT_DB,
-      `${programSource.sourceName}: ${outgoingVolume.inputVolumeDb} dB, mul ${outgoingVolume.inputVolumeMul}`)
+      `${originals.programSource}: ${outgoingVolume.inputVolumeDb} dB, mul ${outgoingVolume.inputVolumeMul}`)
 
-    const outgoingMute = await manager.obs.call('GetInputMute', { inputName: programSource.sourceName })
+    const outgoingMute = await manager.obs.call('GetInputMute', { inputName: originals.programSource })
     check('outgoing OBS mute is off', outgoingMute.inputMuted === false,
-      `${programSource.sourceName}: inputMuted ${outgoingMute.inputMuted}`)
+      `${originals.programSource}: inputMuted ${outgoingMute.inputMuted}`)
 
-    await ensurePlaying(manager, press, previewSource.sourceName)
+    await ensurePlaying(manager, press, originals.previewSource)
     const mediaInputs = (await manager.obs.call('GetInputList')).inputs
       .filter((input) => input.inputKind === 'ffmpeg_source')
       .map((input) => input.inputName)
-      .filter((name) => name !== previewSource.sourceName && name !== MASTER_INPUT)
+      .filter((name) => name !== originals.previewSource && name !== MASTER_INPUT)
     peaks = await meterWindow(manager.obs, METER_WINDOW_MS)
-    const newProgramHeard = (peaks.get(previewSource.sourceName) ?? 0) > LEVEL_MUL
-    const talking = mediaInputs.filter((name) => (peaks.get(name) ?? 0) > LEVEL_MUL)
+    const newProgramHeard = isLevel(peaks.get(originals.previewSource) ?? 0)
+    const talking = mediaInputs.filter((name) => isLevel(peaks.get(name) ?? 0))
     check('new program source is heard', newProgramHeard,
-      `${previewSource.sourceName}: ${dbLabel(peaks.get(previewSource.sourceName) ?? 0)}`)
+      `${originals.previewSource}: ${dbLabel(peaks.get(originals.previewSource) ?? 0)}`)
     check(`${MASTER_INPUT} carries only the new program source`, talking.length === 0,
       talking.length > 0
         ? `also metered: ${talking.map((name) => `${name} ${dbLabel(peaks.get(name))}`).join(', ')}`
         : `${mediaInputs.length} other media sources silent`)
 
-    await manager.obs.call('SetInputVolume', { inputName: previewSource.sourceName, inputVolumeMul: 0 })
+    await manager.obs.call('SetInputVolume', { inputName: originals.previewSource, inputVolumeMul: 0 })
     await sleep(SETTLE_MS)
     peaks = await meterWindow(manager.obs, METER_WINDOW_MS)
-    check(`silenced ${previewSource.sourceName} ⇒ ${MASTER_INPUT} is -inf`,
-      (peaks.get(MASTER_INPUT) ?? 0) <= LEVEL_MUL,
+    check(`silenced ${originals.previewSource} ⇒ ${MASTER_INPUT} is -inf`,
+      !isLevel(peaks.get(MASTER_INPUT) ?? 0),
       `${MASTER_INPUT}: ${dbLabel(peaks.get(MASTER_INPUT) ?? 0)}`)
-
-    // Swap the original scenes back, so the fader restore does not leave the program on a silent source.
-    await setTarget(CHECK_TARGET_DB)
-    await press('transition')
-    await sleep(settleMs)
-    const back = await waitFor(
-      () => manager.programSources[0]?.sourceName === programSource.sourceName
-        && manager.previewSources[0]?.sourceName === previewSource.sourceName,
-      SCENE_TIMEOUT_MS
-    )
-    check('transitioned back to the original scenes', back,
-      `program "${manager.programSceneName}", preview "${manager.previewSceneName}"`)
   } catch (err) {
     check('check ran without an exception', false, err?.message ?? String(err))
   } finally {
+    // Undo the scene swap first (without a crossfade), so the fader writes below are the last word.
+    if (originals) {
+      const restored = () => manager.programSceneName === originals.programScene
+        && manager.previewSceneName === originals.previewScene
+        && manager.programSources[0]?.sourceName === originals.programSource
+        && manager.previewSources[0]?.sourceName === originals.previewSource
+      try {
+        if (!restored()) {
+          await manager.obs.call('TriggerStudioModeTransition')
+          await waitFor(restored, SCENE_TIMEOUT_MS)
+        }
+        check('original program and preview scenes restored', restored(),
+          `program "${manager.programSceneName}", preview "${manager.previewSceneName}"`)
+      } catch (err) {
+        check('original program and preview scenes restored', false, err?.message ?? String(err))
+      }
+    }
+
     if (levels) {
       try {
-        await restoreLevels(manager.obs, levels)
-        const current = await snapshotLevels(manager.obs, [...levels.keys()])
-        const mismatches = levelMismatches(levels, current)
-        check('faders and mutes restored', mismatches.length === 0, mismatches.join('; '))
+        const failures = await restoreLevels(manager.obs, levels)
+        const mismatches = levelMismatches(levels, await snapshotLevels(manager.obs, [...levels.keys()]))
+        const problems = [...failures, ...mismatches]
+        check('faders and mutes restored', problems.length === 0, problems.join('; '))
       } catch (err) {
         check('faders and mutes restored', false, err?.message ?? String(err))
       }
     }
+
     if (media) {
       try {
-        const mismatches = await restoreMedia(manager.obs, media)
-        check('media playback restored', mismatches.length === 0, mismatches.join('; '))
+        const failures = await restoreMedia(manager.obs, media)
+        check('media playback restored', failures.length === 0, failures.join('; '))
       } catch (err) {
         check('media playback restored', false, err?.message ?? String(err))
       }
     }
+
+    try {
+      const failures = rtmpAll ? await restoreSceneItems(client, RTMP_ALL_SCENE, rtmpAll) : []
+      check(`"${RTMP_ALL_SCENE}" scene items restored`, failures.length === 0,
+        failures.length > 0 ? failures.join('; ') : (rtmpAll ? `${rtmpAll.length} items` : `no "${RTMP_ALL_SCENE}" scene`))
+    } catch (err) {
+      check(`"${RTMP_ALL_SCENE}" scene items restored`, false, err?.message ?? String(err))
+    }
+
+    try { await client.disconnect() } catch {}
 
     const failed = checks.filter((ok) => !ok).length
     console.log(`RESULT: ${failed === 0 ? 'PASS' : 'FAIL'} (${checks.length - failed}/${checks.length} steps)`)
@@ -335,7 +426,17 @@ async function main() {
   }
 }
 
-module.exports = { snapshotLevels, restoreLevels, levelMismatches }
+module.exports = {
+  snapshotLevels,
+  restoreLevels,
+  levelMismatches,
+  snapshotSceneItems,
+  restoreSceneItems,
+  restoreMedia,
+  meterWindow,
+  envNumber,
+  isLevel
+}
 
 if (require.main === module) {
   main()

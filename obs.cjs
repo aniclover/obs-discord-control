@@ -17,6 +17,10 @@ const SILENT_DB = -100;
 // A source at or below the fade floor: its fader no longer says what level it should play at.
 const isAtFadeFloor = (source) => source.dB <= MUTE_DB;
 
+const fadeSteps = (fromDB, toDB) => Math.max(0, Math.round(Math.abs(toDB - fromDB) / NUDGE_DB));
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const isAtInf = (source) => source.dB <= SILENT_DB;
 
 // Target for a preview source at -inf, so its fader no longer says what level it should play at.
@@ -86,25 +90,31 @@ module.exports.ObsManager = class {
   }
 
   async mutePreviewSource() {
-    if (!this.isConnected || this.previewSources.length < 1) return;
+    if (!this.isConnected || this.previewSources.length < 1) return null;
 
     const source = this.previewSources[0]
     await this.#silence(source.sourceName)
     source.dB = SILENT_DB
+    return { sourceName: source.sourceName }
   }
 
   async unmutePreviewSource() {
-    if (!this.isConnected || this.previewSources.length < 1) return;
+    if (!this.isConnected || this.previewSources.length < 1) return null;
 
     const source = this.previewSources[0]
+    let muteCleared = false
     if (source.muted) {
       await this.#setMute(source.sourceName, false)
       source.muted = false
+      muteCleared = true
     }
+    let movedTo = null
     if (isAtFadeFloor(source)) {
       await this.#changeDB(source.sourceName, this.transitionTargetDB)
       source.dB = this.transitionTargetDB
+      movedTo = this.transitionTargetDB
     }
+    return { sourceName: source.sourceName, movedTo, currentDB: source.dB, muteCleared }
   }
 
   async playPausePreviewSource() {
@@ -261,56 +271,49 @@ module.exports.ObsManager = class {
 
     // A preview source at -inf starts its fade at the floor, but only when the target is above the floor:
     // lifting it otherwise would put it on the stream without a fade.
-    const liftPreview = isAtFadeFloor(previewSource) && this.transitionTargetDB > MUTE_DB
+    const previewAtFloor = isAtFadeFloor(previewSource)
+    const liftPreview = previewAtFloor && this.transitionTargetDB > MUTE_DB
     if (liftPreview) {
       await this.#changeDB(previewSource.sourceName, MUTE_DB)
       previewSource.dB = MUTE_DB
     }
 
-    let previewNudgeIterations = 0
-    if (liftPreview || !isAtFadeFloor(previewSource)) {
-      previewNudgeIterations = Math.max(0, Math.round((this.transitionTargetDB - previewSource.dB)/NUDGE_DB))
-    }
-    if (previewNudgeIterations === 0) {
+    const previewFades = !previewAtFloor || liftPreview
+    const fadeMs = this.transitionCrossfadeDurationSecs * 1000
+    const previewSteps = previewFades ? fadeSteps(previewSource.dB, this.transitionTargetDB) : 0
+    const programSteps = fadeSteps(programSource.dB, MUTE_DB)
+    console.log(`Crossfade: ${previewSteps} nudges of ${previewSource.sourceName}, ${programSteps} of ${programSource.sourceName}`)
+    if (previewFades && previewSteps === 0) {
       console.log(`Crossfade: source ${previewSource.sourceName} is not below ${this.transitionTargetDB}`)
     }
 
-    // The program sources always nudge down; at or below the floor they are silenced at once.
-    let programNudgeIterations = Math.max(0, Math.round((programSource.dB - MUTE_DB)/NUDGE_DB))
+    const fades = []
+    if (previewSteps > 0) fades.push(this.#fadeSource(previewSource, this.transitionTargetDB, fadeMs))
+    if (programSteps > 0) fades.push(this.#fadeSource(programSource, MUTE_DB, fadeMs))
+    await Promise.all(fades)
+    // The old program ends at -inf and stays there: muted at 0 dB it would still be heard (#4). A fader
+    // between the floor and -inf is not silent either, so it is silenced here too.
+    await this.#silenceProgram(programSource)
+  }
 
-    const previewNudgeIntervalMs = previewNudgeIterations > 0 ? (this.transitionCrossfadeDurationSecs*1000)/previewNudgeIterations : 0;
-    const programNudgeIntervalMs = programNudgeIterations > 0 ? (this.transitionCrossfadeDurationSecs*1000)/programNudgeIterations : 0;
-    console.log(`Crossfade: ${previewNudgeIterations} nudges of ${previewSource.sourceName}, ${programNudgeIterations} of ${programSource.sourceName}`)
-
-    // Need separate copies of these to keep track consistently through updates coming back
-    // from OBS as volume changes
-    let previewDB = previewSource.dB;
-    let programDB = programSource.dB;
-
-    if (previewNudgeIterations > 0) {
-      let previewInterval = setInterval( async () => {
-        previewDB += NUDGE_DB;
-        await this.#changeDB(previewSource.sourceName, previewDB)
-        if (--previewNudgeIterations <= 0) {
-          clearInterval(previewInterval)
-          previewSource.dB = previewDB
-        }
-      }, previewNudgeIntervalMs)
-    }
-
-    if (programNudgeIterations > 0) {
-      let programInterval = setInterval( async () => {
-        programDB -= NUDGE_DB;
-        await this.#changeDB(programSource.sourceName, programDB);
-        if (--programNudgeIterations <= 0) {
-          clearInterval(programInterval)
-          // The old program ends at -inf and stays there: muted at 0 dB it would still be heard (#4).
-          await this.#silenceProgram(programSource)
-        }
-      }, programNudgeIntervalMs)
-    } else {
-      // A fader between the floor and -inf is not silent through monitoring: only -inf is (#4).
-      await this.#silenceProgram(programSource)
+  // One fade step per tick, and the next tick waits for OBS to answer. A tick that comes due while OBS is
+  // still answering is dropped, so two writes never overlap and a late answer cannot step past the target.
+  async #fadeSource(source, targetDB, durationMs) {
+    const startDB = source.dB
+    const steps = fadeSteps(startDB, targetDB)
+    if (steps < 1) return
+    const stepDB = targetDB > startDB ? NUDGE_DB : -NUDGE_DB
+    const intervalMs = durationMs / steps
+    for (let step = 1; step <= steps; step++) {
+      const tickStart = Date.now()
+      const nextDB = startDB + step * stepDB
+      const valueDB = step === steps
+        ? targetDB
+        : (stepDB > 0 ? Math.min(nextDB, targetDB) : Math.max(nextDB, targetDB))
+      await this.#changeDB(source.sourceName, valueDB)
+      source.dB = valueDB
+      const remainingMs = intervalMs - (Date.now() - tickStart)
+      if (remainingMs > 0) await sleep(remainingMs)
     }
   }
 

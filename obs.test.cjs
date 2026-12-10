@@ -91,3 +91,33 @@ test('mute_preview sends the fader to -inf; unmute brings it to the target', asy
   await m.unmutePreviewSource()
   assert.deepStrictEqual(calls.at(-1), { name: 'SetInputVolume', inputName: 'REC 2', inputVolumeDb: -12.5 })
 })
+
+test('a slow OBS never overlaps two fade ticks or takes a fader past the target', async () => {
+  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
+  const inFlight = new Map()
+  const maxInFlight = new Map()
+  m.obs.call = async (name, args) => {
+    calls.push({ name, ...args })
+    if (name !== 'SetInputVolume') return
+    const current = (inFlight.get(args.inputName) ?? 0) + 1
+    inFlight.set(args.inputName, current)
+    maxInFlight.set(args.inputName, Math.max(maxInFlight.get(args.inputName) ?? 0, current))
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    inFlight.set(args.inputName, current - 1)
+  }
+  m.transitionTargetDB = -12.5
+  await m.transition()
+  // 136 preview writes (one lift + 135 steps) at 40 ms each.
+  await wait(7000)
+
+  assert.strictEqual(maxInFlight.get('REC 2'), 1)
+  assert.strictEqual(maxInFlight.get('REC 1'), 1)
+
+  const preview = volumes(calls, 'REC 2').map((c) => c.inputVolumeDb)
+  assert.strictEqual(preview.length, 136)
+  assert.strictEqual(Math.max(...preview), -12.5)
+  assert.strictEqual(preview.at(-1), -12.5)
+
+  const program = volumes(calls, 'REC 1')
+  assert.ok(program.every((c) => c.inputVolumeMul === 0 || c.inputVolumeDb >= -80))
+})

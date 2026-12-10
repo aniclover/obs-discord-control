@@ -1,7 +1,7 @@
 // The restore path of hub-check.cjs, against a stub that keeps the level state in memory.
 const test = require('node:test')
 const assert = require('node:assert')
-const { snapshotLevels, restoreLevels, levelMismatches } = require('./hub-check.cjs')
+const { snapshotLevels, restoreLevels, levelMismatches, restoreSceneItems, meterWindow, envNumber, isLevel } = require('./hub-check.cjs')
 
 function fakeObs(initial) {
   const state = new Map(Object.entries(initial).map(([name, level]) => [name, { ...level }]))
@@ -82,4 +82,76 @@ test('a restore OBS did not take is reported, not passed', async () => {
   const mismatches = levelMismatches(before, await snapshotLevels(obs, ['REC 1']))
   assert.strictEqual(mismatches.length, 1)
   assert.match(mismatches[0], /REC 1: fader -100 dB \/ mul 0\.00001, expected -100 dB \/ mul 0/)
+})
+
+test('one source that fails to restore does not skip the others', async () => {
+  const obs = fakeObs({
+    'REC 1': { mul: 0.316, db: -10, muted: false },
+    'REC 2': { mul: 0, db: -100, muted: true }
+  })
+  const before = await snapshotLevels(obs, ['REC 1', 'REC 2'])
+  const realCall = obs.call
+  obs.call = async (name, args) => {
+    if (name === 'SetInputVolume' && args.inputName === 'REC 1') throw new Error('OBS refused')
+    return realCall(name, args)
+  }
+
+  const failures = await restoreLevels(obs, before)
+
+  assert.strictEqual(failures.length, 1)
+  assert.match(failures[0], /REC 1: OBS refused/)
+  assert.strictEqual(obs.state.get('REC 2').mul, 0)
+  assert.strictEqual(obs.state.get('REC 2').muted, true)
+})
+
+test('one scene item that fails to restore does not skip the others', async () => {
+  const calls = []
+  const obs = {
+    async call(name, args) {
+      calls.push({ name, ...args })
+      if (name === 'SetSceneItemEnabled' && args.sceneItemId === 1) throw new Error('OBS refused')
+      return {}
+    }
+  }
+  const items = [
+    { sceneItemId: 1, sceneItemEnabled: true },
+    { sceneItemId: 2, sceneItemEnabled: false }
+  ]
+
+  const failures = await restoreSceneItems(obs, 'RTMP All', items)
+
+  assert.strictEqual(failures.length, 1)
+  assert.match(failures[0], /RTMP All item 1: OBS refused/)
+  assert.deepStrictEqual(calls.at(-1), { name: 'SetSceneItemEnabled', sceneName: 'RTMP All', sceneItemId: 2, sceneItemEnabled: false })
+})
+
+test('meters read the post-fader peak, not the pre-fader inputPeak', async () => {
+  const { EventEmitter } = require('node:events')
+  const obs = new EventEmitter()
+  setTimeout(() => obs.emit('InputVolumeMeters', {
+    inputs: [
+      { inputName: 'REC 2', inputLevelsMul: [[0, 0, 0.5], [0, 0, 0.5]] },
+      { inputName: 'Master', inputLevelsMul: [[0, 0.002, 0.5], [0, 0.002, 0.5]] }
+    ]
+  }), 5)
+
+  const peaks = await meterWindow(obs, 50)
+
+  assert.strictEqual(peaks.get('REC 2'), 0)
+  assert.strictEqual(peaks.get('Master'), 0.002)
+})
+
+test('an empty HUB_CHECK_TARGET_DB is not set, and is never 0 dB', () => {
+  assert.strictEqual(envNumber('', -12.5), -12.5)
+  assert.strictEqual(envNumber(undefined, -12.5), -12.5)
+  assert.strictEqual(envNumber('  ', -12.5), -12.5)
+  assert.strictEqual(envNumber('nope', -12.5), -12.5)
+  assert.strictEqual(envNumber('0', -12.5), 0)
+  assert.strictEqual(envNumber('-20', -12.5), -20)
+})
+
+test('a -62 dBFS leak counts as a level, so the -inf step fails on it', () => {
+  assert.strictEqual(isLevel(10 ** (-62 / 20)), true)
+  assert.strictEqual(isLevel(10 ** (-69.9 / 20)), true)
+  assert.strictEqual(isLevel(10 ** (-70.1 / 20)), false)
 })

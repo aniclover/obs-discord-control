@@ -334,16 +334,24 @@ module.exports.CommandManager = class {
               interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)`)
             }
             break;
-          case "mute_preview":
-            let muted = interaction.options.getBoolean('muted')
+          case "mute_preview": {
+            const muted = interaction.options.getBoolean('muted')
             if (muted) {
-              this.obs.mutePreviewSource();
-              interaction.reply('Preview source set to -inf')
+              const result = await this.obs.mutePreviewSource()
+              interaction.reply(result ? `Preview source ${result.sourceName} set to -inf` : 'No preview source')
             } else {
-              this.obs.unmutePreviewSource();
-              interaction.reply(`Preview source set to ${this.obs.transitionTargetDB} dB`)
+              const result = await this.obs.unmutePreviewSource()
+              if (!result) {
+                interaction.reply('No preview source')
+              } else {
+                const mute = result.muteCleared ? ' (OBS mute cleared)' : ''
+                interaction.reply(result.movedTo === null
+                  ? `Preview source ${result.sourceName} already at ${result.currentDB.toFixed(1)} dB${mute}`
+                  : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`)
+              }
             }
-            break;
+            break
+          };
           case "reboot":
             process.exit();
             break;
