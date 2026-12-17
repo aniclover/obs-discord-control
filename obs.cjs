@@ -4,6 +4,7 @@ const fs = require('fs')
 const BLUR_FILTER_NAME = 'Blur'
 const BLUR_FILTER_KIND = 'scale_filter'
 const RTMP_ALL_SCENE = 'RTMP All'
+const OBS_RESOURCE_NOT_FOUND = 600
 
 const RECONNECT_INTERVAL_MS = 5000
 
@@ -47,21 +48,17 @@ module.exports.ObsManager = class {
 
   /**
    * Media sources listed under "RTMP All". Read on every call so sources added
-   * or renamed mid-show are picked up.
+   * or renamed mid-show are picked up. A failure propagates: an empty list
+   * would let a switch claim success without touching any filter.
    */
   async #listBlurSources() {
-    try {
-      const resp = await this.obs.call('GetSceneItemList', {sceneName: RTMP_ALL_SCENE})
-      return [...new Set(resp.sceneItems.filter(s => s.inputKind === 'ffmpeg_source').map(s => s.sourceName))]
-    } catch (err) {
-      console.log('Could not list sources of '+RTMP_ALL_SCENE+': '+err)
-      return []
-    }
+    const resp = await this.obs.call('GetSceneItemList', {sceneName: RTMP_ALL_SCENE})
+    return [...new Set(resp.sceneItems.filter(s => s.inputKind === 'ffmpeg_source').map(s => s.sourceName))]
   }
 
-  #saveBlurState() {
+  #saveBlurState(on, scene) {
     try {
-      fs.writeFileSync(this.#blurStateFile, JSON.stringify({on: this.blurOn, scene: this.blurScene}))
+      fs.writeFileSync(this.#blurStateFile, JSON.stringify({on, scene}))
     } catch (err) {
       console.log('Could not save blur state: '+err)
     }
@@ -114,31 +111,48 @@ module.exports.ObsManager = class {
         .filter(s => s.inputKind === 'ffmpeg_source' && s.sceneItemEnabled !== false)
         .map(s => s.sourceName))
     } else {
-      // Off is recorded first: a crash half-way must not leave a saved "on".
-      this.blurOn = false
-      this.blurScene = null
-      this.#saveBlurState()
+      // Off is saved first: a crash half-way must not leave a saved "on".
+      // blurOn itself only changes once every filter is off, so the toggle
+      // target stays stable while the switch is in flight.
+      this.#saveBlurState(false, null)
     }
 
+    const results = await Promise.allSettled(listed.map(name =>
+      this.obs.call('SetSourceFilterEnabled', {
+        sourceName: name,
+        filterName: BLUR_FILTER_NAME,
+        filterEnabled: on && inProgram.has(name)
+      })))
     const missing = []
-    await Promise.all(listed.map(async name => {
-      try {
-        await this.obs.call('SetSourceFilterEnabled', {
-          sourceName: name,
-          filterName: BLUR_FILTER_NAME,
-          filterEnabled: on && inProgram.has(name)
-        })
-      } catch (err) {
-        console.log(`Blur filter missing or failed on ${name}: ${err}`)
-        missing.push(name)
+    let failure = null
+    results.forEach((r, i) => {
+      if (r.status === 'fulfilled') return
+      if (r.reason?.code === OBS_RESOURCE_NOT_FOUND) {
+        console.log(`No Blur filter on ${listed[i]}`)
+        missing.push(listed[i])
+      } else {
+        failure = failure ?? r.reason
       }
-    }))
+    })
 
-    if (on) {
-      this.blurOn = true
-      this.blurScene = scene
-      this.#saveBlurState()
+    if (failure) {
+      if (on) {
+        // Part-way ON: put everything back off, best effort, and do not report on.
+        await Promise.allSettled(listed.map(name =>
+          this.obs.call('SetSourceFilterEnabled', {sourceName: name, filterName: BLUR_FILTER_NAME, filterEnabled: false})))
+        this.blurOn = false
+        this.blurScene = null
+        this.#saveBlurState(false, null)
+      } else {
+        // Part-way OFF: some filters may still be on. Stay "on" so a press retries.
+        this.#saveBlurState(this.blurOn, this.blurScene)
+      }
+      throw failure
     }
+
+    this.blurOn = on
+    this.blurScene = on ? scene : null
+    this.#saveBlurState(this.blurOn, this.blurScene)
     this.#priorityUpdate()
     return {on: this.blurOn, missing}
   }
@@ -160,15 +174,7 @@ module.exports.ObsManager = class {
   /** On connect: all Blur filters off unless the saved state says on for the current program scene. */
   async reconcileBlur() {
     const saved = this.#loadBlurState()
-    try {
-      if (saved.on && saved.scene === this.programSceneName) {
-        await this.setBlur(true)
-      } else {
-        await this.setBlur(false)
-      }
-    } catch (err) {
-      console.log('Blur reconcile failed: '+err)
-    }
+    await this.setBlur(saved.on && saved.scene === this.programSceneName)
   }
 
   /**
@@ -721,7 +727,11 @@ module.exports.ObsManager = class {
     } catch (err) {
       console.log(err);
     }
-    await this.reconcileBlur();
+    try {
+      await this.reconcileBlur()
+    } catch (err) {
+      console.log('Blur reconcile failed; filters may be left on until the next connect or switch: '+err)
+    }
     this.#priorityUpdate();
   }
 

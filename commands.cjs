@@ -283,6 +283,7 @@ module.exports.CommandManager = class {
       await this.#post(text)
     } catch (err) {
       console.log('Blur failed: '+err)
+      await this.#post(`${this.#who(interaction)} tried to turn blur ${on === null ? 'on/off' : on ? 'on' : 'off'}, but the switch failed (blur is ${this.obs.blurOn ? 'on' : 'off'}): ${err.message}`).catch(() => {})
     }
   }
 

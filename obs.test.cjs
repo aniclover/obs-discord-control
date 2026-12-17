@@ -23,10 +23,14 @@ class FakeObs extends EventEmitter {
     this.filters = { 'RTMP 1': { Blur: false }, 'RTMP 2': { Blur: false }, 'REC 1': { Blur: false } }
     this.log = []
     this.delayMs = 0
+    this.failIf = null // (req, data) => true makes that call throw a non-"missing" OBS error
   }
   async call(req, data = {}) {
     this.log.push([req, data])
     if (this.delayMs) await new Promise(r => setTimeout(r, this.delayMs))
+    if (this.failIf && this.failIf(req, data)) {
+      throw Object.assign(new Error('500 request failed'), { code: 500 })
+    }
     switch (req) {
       case 'GetSceneItemList': return { sceneItems: this.scenes[data.sceneName] }
       case 'GetSceneList': return { scenes: Object.keys(this.scenes).map(sceneName => ({ sceneName })) }
@@ -40,7 +44,7 @@ class FakeObs extends EventEmitter {
         return {}
       case 'SetSourceFilterEnabled': {
         const f = this.filters[data.sourceName]
-        if (!f || !(data.filterName in f)) throw new Error('600 filter not found')
+        if (!f || !(data.filterName in f)) throw Object.assign(new Error('600 filter not found'), { code: 600 })
         f[data.filterName] = data.filterEnabled
         return {}
       }
@@ -178,4 +182,78 @@ test('state file: saved on for the current scene is restored; otherwise everythi
   c.fake.filters['RTMP 2'].Blur = true
   await c.m.reconcileBlur()
   assert.deepEqual(c.fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+})
+
+test('two presses while an OFF switch is in flight give one switch (stay off)', async () => {
+  const { m, fake } = setup()
+  await m.setBlur(true)
+  fake.delayMs = 5
+  const before = fake.count('SetSourceFilterEnabled')
+  // second press lands mid-switch, after the source list came back
+  const second = new Promise(r => setTimeout(r, 7)).then(() => m.toggleBlur())
+  await Promise.all([m.toggleBlur(), second])
+  assert.equal(fake.count('SetSourceFilterEnabled') - before, 3) // one pass over 3 sources
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+})
+
+test('a press after an ON switch completes toggles back off', async () => {
+  const { m, fake } = setup()
+  await m.toggleBlur()
+  await m.toggleBlur()
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+})
+
+test('OFF with a failing source list rejects, stays on, and can be retried', async () => {
+  const { m, fake, stateFile } = setup()
+  await m.setBlur(true)
+  fake.failIf = (req, d) => req === 'GetSceneItemList' && d.sceneName === 'RTMP All'
+  await assert.rejects(m.setBlur(false))
+  assert.equal(m.blurOn, true)
+  assert.equal(fake.enabled()['RTMP 1'], true)
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).on, true)
+  fake.failIf = null
+  await m.toggleBlur()
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+})
+
+test('transition-ended with a failing source list does not claim blur is off', async () => {
+  const { m, fake } = setup()
+  await m.setBlur(true)
+  fake.program = 'Scene B'
+  fake.failIf = (req, d) => req === 'GetSceneItemList' && d.sceneName === 'RTMP All'
+  fake.emit('SceneTransitionEnded', {})
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(m.blurOn, true)
+  assert.equal(fake.enabled()['RTMP 1'], true)
+})
+
+test('ON failing part-way rolls back: nothing left enabled, not reported on', async () => {
+  const { m, fake, stateFile } = setup()
+  fake.scenes['Scene A'].push(SRC('RTMP 2'), SRC('REC 1'))
+  fake.failIf = (req, d) => req === 'SetSourceFilterEnabled' && d.sourceName === 'REC 1' && d.filterEnabled
+  await assert.rejects(m.setBlur(true))
+  fake.failIf = null
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).on, false)
+})
+
+test('reconcile on connect with a failing source list rejects instead of reporting off', async () => {
+  const { m, fake } = setup()
+  fake.filters['RTMP 1'].Blur = true
+  fake.failIf = (req, d) => req === 'GetSceneItemList' && d.sceneName === 'RTMP All'
+  await assert.rejects(m.reconcileBlur())
+  assert.equal(fake.enabled()['RTMP 1'], true)
+})
+
+test('two presses while an ON switch is in flight (second lands mid-switch) give one switch', async () => {
+  const { m, fake } = setup()
+  fake.delayMs = 5
+  const second = new Promise(r => setTimeout(r, 7)).then(() => m.toggleBlur())
+  await Promise.all([m.toggleBlur(), second])
+  assert.equal(fake.count('SetSourceFilterEnabled'), 3)
+  assert.equal(m.blurOn, true)
 })
