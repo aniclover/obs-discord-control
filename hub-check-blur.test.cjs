@@ -109,3 +109,50 @@ test('a restore OBS did not take is reported as FAIL', async () => {
   assert.equal(result.passed, false)
   assert.ok(lines.some((l) => l.startsWith('FAIL  filters created by the check removed')))
 })
+
+// Fails the check part-way (the first screenshot after blur is on), then makes the cleanup read of
+// one source fail `reads` times.
+function failMidCheckThenRestoreReads(fake, source, reads) {
+  let restoring = false
+  let left = reads
+  fake.failIf = (req, d) => {
+    if (req === 'GetSourceScreenshot' && fake.filters['RTMP 1']?.Blur) { restoring = true; return true }
+    if (restoring && req === 'GetSourceFilterList' && d.sourceName === source && left > 0) { left--; return true }
+    return false
+  }
+}
+
+test('part-way check, then a transient cleanup read failure on one source: retried, fully restored', async () => {
+  const fake = fresh()
+  failMidCheckThenRestoreReads(fake, 'RTMP 1', 2)
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false) // the check itself failed part-way
+  assert.ok(noFilters(fake), JSON.stringify(fake.filters))
+  assert.ok(lines.some((l) => l.startsWith('PASS  filters created by the check removed')), lines.join('\n'))
+})
+
+test('part-way check, then a permanent cleanup read failure: other sources still restored, the stuck one is a FAIL', async () => {
+  const fake = fresh()
+  failMidCheckThenRestoreReads(fake, 'RTMP 1', Infinity)
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  assert.deepEqual(fake.filters['RTMP 2'], {})
+  assert.deepEqual(fake.filters['REC 1'], {})
+  assert.ok(lines.some((l) => l.startsWith('FAIL  filters restored on RTMP 1')), lines.join('\n'))
+  assert.ok(!lines.some((l) => l.startsWith('FAIL  filters restored on RTMP 2')))
+  assert.match(lines.at(-1), /^RESULT: FAIL/)
+})
+
+test('an unrelated filter that appears during the check is not removed', async () => {
+  const fake = fresh()
+  const call = fake.call.bind(fake)
+  fake.call = async (req, data) => {
+    const out = await call(req, data)
+    if (req === 'CreateSourceFilter' && data.sourceName === 'RTMP 1') fake.filters['RTMP 1'].Color = true // another operator
+    return out
+  }
+  const { result, lines } = await run(fake)
+  assert.equal(fake.filters['RTMP 1'].Color, true)
+  assert.equal(fake.filters['RTMP 1'].Blur, undefined)
+  assert.equal(result.passed, true, lines.join('\n'))
+})

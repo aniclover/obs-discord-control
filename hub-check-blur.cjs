@@ -139,21 +139,6 @@ async function snapshotFilters(client, sources) {
   return snapshot
 }
 
-function filterMismatches(expected, current) {
-  const out = []
-  for (const [source, want] of expected) {
-    const got = current.get(source) ?? new Map()
-    for (const [filter, enabled] of want) {
-      if (!got.has(filter)) out.push(`${source}: filter "${filter}" missing`)
-      else if (got.get(filter) !== enabled) out.push(`${source}: filter "${filter}" enabled=${got.get(filter)}, expected ${enabled}`)
-    }
-    for (const filter of got.keys()) {
-      if (!want.has(filter)) out.push(`${source}: extra filter "${filter}"`)
-    }
-  }
-  return out
-}
-
 function enabledBlurSources(snapshot) {
   return [...snapshot].filter(([, filters]) => filters.get(BLUR_FILTER_NAME) === true).map(([name]) => name).sort()
 }
@@ -191,43 +176,80 @@ async function dskBlurProblems(client, dskScenes) {
   return problems
 }
 
-// Undo everything: remove the filters setup created, put every recorded filter's enabled flag back, then
-// put the program and preview scenes back. Keeps going when one write fails; verifies by reading back.
+const RETRIES = 3
+const RETRY_MS = 200
+async function retry(fn) {
+  let last
+  for (let i = 0; i < RETRIES; i++) {
+    try { return await fn() } catch (err) { last = err; await sleep(RETRY_MS) }
+  }
+  throw last
+}
+
+// Restore one source: the only filter this check touches is "Blur", so that is the only one restored.
+// Recorded without Blur: remove it (the check created it). Recorded with Blur: put its enabled flag back.
+// Reads and writes are retried; when the read keeps failing the write is still attempted blind.
+// Returns a problem string, or null when the source is verified restored.
+async function restoreSource(client, source, recordedFilters) {
+  const want = recordedFilters.get(source)?.get(BLUR_FILTER_NAME) // undefined | boolean
+  const write = async (current) => {
+    if (want === undefined) {
+      if (current !== 'absent') await retry(() => client.call('RemoveSourceFilter', { sourceName: source, filterName: BLUR_FILTER_NAME }))
+    } else if (current !== want) {
+      await retry(() => client.call('SetSourceFilterEnabled', { sourceName: source, filterName: BLUR_FILTER_NAME, filterEnabled: want }))
+    }
+  }
+  const readBlur = async () => {
+    const { filters } = await retry(() => client.call('GetSourceFilterList', { sourceName: source }))
+    const blur = filters.find((f) => f.filterName === BLUR_FILTER_NAME)
+    return blur ? blur.filterEnabled : 'absent'
+  }
+  const problems = []
+  let current
+  try {
+    current = await readBlur()
+  } catch (err) {
+    problems.push(`read failed: ${err?.message ?? err}`)
+  }
+  try {
+    await write(current) // current undefined (unread): write blind
+  } catch (err) {
+    problems.push(`write failed: ${err?.message ?? err}`)
+  }
+  try {
+    const after = await readBlur()
+    const ok = want === undefined ? after === 'absent' : after === want
+    if (!ok) problems.push(`Blur is ${after}, expected ${want === undefined ? 'absent' : want}`)
+  } catch (err) {
+    problems.push(`not verified: ${err?.message ?? err}`)
+  }
+  // A failed first read is fine if the blind write and the verifying read both worked.
+  const verified = problems.every((p) => p.startsWith('read failed'))
+  return verified ? null : problems.join('; ')
+}
+
+// Undo everything: restore the Blur filter of every source one by one (a failure on one never skips the
+// others), then put the program and preview scenes back.
 async function restoreState(client, { recorded, sources, reportedCreated }) {
   const steps = []
   const step = (name, ok, detail = '') => steps.push({ name, ok, detail })
-  const failures = []
-  const attempt = async (label, fn) => {
-    try { await fn() } catch (err) { failures.push(`${label}: ${err?.message ?? err}`) }
-  }
 
   if (recorded?.filters) {
-    let removed = []
-    try {
-      const now = await snapshotFilters(client, sources)
-      // Created = what setup reported plus anything it left that was not recorded (a setup that died half-way).
-      for (const [source, filters] of now) {
-        for (const filter of filters.keys()) {
-          if (!recorded.filters.get(source)?.has(filter)) {
-            await attempt(`remove ${source}/${filter}`, () => client.call('RemoveSourceFilter', { sourceName: source, filterName: filter }))
-            removed.push(`${source}/${filter}`)
-          }
-        }
+    const failed = []
+    for (const source of sources) {
+      let problem
+      try {
+        problem = await restoreSource(client, source, recorded.filters)
+      } catch (err) {
+        problem = err?.message ?? String(err)
       }
-      for (const [source, filters] of recorded.filters) {
-        for (const [filter, enabled] of filters) {
-          if (now.get(source)?.get(filter) === enabled) continue
-          await attempt(`restore ${source}/${filter}`, () => client.call('SetSourceFilterEnabled', { sourceName: source, filterName: filter, filterEnabled: enabled }))
-        }
+      if (problem) {
+        failed.push(source)
+        step(`filters restored on ${source}`, false, problem)
       }
-      const mismatches = filterMismatches(recorded.filters, await snapshotFilters(client, sources))
-      const unreported = removed.filter((r) => !reportedCreated.includes(r.split('/')[0]))
-      step('filters created by the check removed, recorded filters restored',
-        failures.length === 0 && mismatches.length === 0,
-        [...failures, ...mismatches].join('; ') || `${removed.length} removed${unreported.length ? ` (${unreported.length} not reported by setup)` : ''}`)
-    } catch (err) {
-      step('filters created by the check removed, recorded filters restored', false, err?.message ?? String(err))
     }
+    step('filters created by the check removed, recorded filters restored', failed.length === 0,
+      failed.length ? `left unrestored: ${failed.join(', ')}` : `${sources.length} sources (setup reported ${reportedCreated.length} created)`)
   }
 
   if (recorded?.scenes) {
@@ -373,7 +395,7 @@ async function main() {
   setTimeout(() => process.exit(process.exitCode), 5000).unref()
 }
 
-module.exports = { runCheck, decodePng, sharpness, snapshotFilters, filterMismatches, restoreState, findDskScenes }
+module.exports = { runCheck, decodePng, sharpness, snapshotFilters, restoreState, findDskScenes }
 
 if (require.main === module) {
   main()
