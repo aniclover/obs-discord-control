@@ -1,59 +1,10 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { ObsManager } = require('./obs.cjs')
-
-const SRC = (name) => ({ sourceName: name, inputKind: 'ffmpeg_source', sceneItemId: 1, sceneItemEnabled: true,
-  sceneItemTransform: { boundsType: 'OBS_BOUNDS_STRETCH' } })
-
-/** Fake OBS client: scenes with items, per-source filters, stream status, events. */
-class FakeObs extends EventEmitter {
-  constructor() {
-    super()
-    this.scenes = {
-      'RTMP All': [SRC('RTMP 1'), SRC('RTMP 2'), SRC('REC 1')],
-      'Scene A': [SRC('RTMP 1'), { sourceName: 'Header', inputKind: 'image_source', sceneItemEnabled: true }],
-      'Scene B': [SRC('RTMP 2')],
-    }
-    this.program = 'Scene A'
-    this.streaming = false
-    this.filters = { 'RTMP 1': { Blur: false }, 'RTMP 2': { Blur: false }, 'REC 1': { Blur: false } }
-    this.log = []
-    this.delayMs = 0
-    this.failIf = null // (req, data) => true makes that call throw a non-"missing" OBS error
-  }
-  async call(req, data = {}) {
-    this.log.push([req, data])
-    if (this.delayMs) await new Promise(r => setTimeout(r, this.delayMs))
-    if (this.failIf && this.failIf(req, data)) {
-      throw Object.assign(new Error('500 request failed'), { code: 500 })
-    }
-    switch (req) {
-      case 'GetSceneItemList': return { sceneItems: this.scenes[data.sceneName] }
-      case 'GetSceneList': return { scenes: Object.keys(this.scenes).map(sceneName => ({ sceneName })) }
-      case 'GetCurrentProgramScene': return { currentProgramSceneName: this.program }
-      case 'GetStreamStatus': return { outputActive: this.streaming }
-      case 'GetSourceFilterList':
-        return { filters: Object.keys(this.filters[data.sourceName] || {}).map(filterName => ({ filterName })) }
-      case 'CreateSourceFilter':
-        this.filters[data.sourceName] ??= {}
-        this.filters[data.sourceName][data.filterName] = true
-        return {}
-      case 'SetSourceFilterEnabled': {
-        const f = this.filters[data.sourceName]
-        if (!f || !(data.filterName in f)) throw Object.assign(new Error('600 filter not found'), { code: 600 })
-        f[data.filterName] = data.filterEnabled
-        return {}
-      }
-      default: return {}
-    }
-  }
-  count(req) { return this.log.filter(([r]) => r === req).length }
-  enabled() { return Object.fromEntries(Object.entries(this.filters).map(([k, v]) => [k, v.Blur])) }
-}
+const { FakeObs, SRC } = require('./fake-obs.cjs')
 
 function setup(cfg = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blur-test-'))
