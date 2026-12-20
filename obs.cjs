@@ -108,7 +108,7 @@ module.exports.ObsManager = class {
     if (on) {
       const resp = await this.obs.call('GetSceneItemList', {sceneName: scene})
       inProgram = new Set(resp.sceneItems
-        .filter(s => s.inputKind === 'ffmpeg_source' && s.sceneItemEnabled !== false)
+        .filter(s => s.inputKind === 'ffmpeg_source')
         .map(s => s.sourceName))
     } else {
       // Off is saved first: a crash half-way must not leave a saved "on".

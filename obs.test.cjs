@@ -25,6 +25,13 @@ test('setBlur(true) enables the filter only on the program scene media sources',
   assert.deepEqual(r.missing, [])
 })
 
+test('setBlur(true) also enables the filter on a hidden media source in the program scene', async () => {
+  const { m, fake } = setup()
+  fake.scenes['Scene A'].push({ ...SRC('REC 1'), sceneItemId: 2, sceneItemEnabled: false })
+  await m.setBlur(true)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': true })
+})
+
 test('setBlur(false) disables the filter on all sources', async () => {
   const { m, fake } = setup()
   fake.filters['RTMP 2'].Blur = true
