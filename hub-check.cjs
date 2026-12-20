@@ -357,6 +357,11 @@ async function main({
     const studio = await manager.obs.call('GetStudioModeEnabled')
     if (!check('OBS is in Studio Mode', studio.studioModeEnabled === true)) return
 
+    // With one scene on both sides the transition has nothing to swap, and the "new program source is
+    // heard" step would hear the source the check just faded out (#17). Refuse before writing anything.
+    if (!check('precondition: program and preview are different scenes', manager.programSceneName !== manager.previewSceneName,
+      `program "${manager.programSceneName}" and preview "${manager.previewSceneName}" are the same scene; choose a preview scene with a different media source and run again`)) return
+
     originals = {
       programScene: manager.programSceneName,
       previewScene: manager.previewSceneName,
