@@ -20,6 +20,19 @@ const commands = [
         .setDescription('List scenes'))
     .addSubcommand(subcommand =>
       subcommand
+        .setName('blur')
+        .setDescription('Blur the program picture on or off')
+        .addStringOption(option =>
+          option.setName('state')
+            .setDescription('on or off')
+            .setRequired(true)
+            .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' })))
+    .addSubcommand(subcommand =>
+      subcommand
+        .setName('blur_setup')
+        .setDescription('Create the Blur filter on each media source that lacks it (not while streaming)'))
+    .addSubcommand(subcommand =>
+      subcommand
         .setName('target_volume')
         .setDescription('Set transition target volume')
         .addNumberOption(option =>
@@ -37,10 +50,10 @@ const commands = [
     .addSubcommand(subcommand =>
       subcommand
         .setName('mute_preview')
-        .setDescription('Set mute status of preview source')
+        .setDescription('Silence the preview source (fader to -inf) or bring it to the target volume')
         .addBooleanOption(option =>
           option.setName('muted')
-            .setDescription('True to mute, false to unmute')
+            .setDescription('True for -inf, false for the target volume')
             .setRequired(true)))
 ];
 
@@ -117,7 +130,11 @@ const sceneButtonActionRow = new ActionRowBuilder()
       new ButtonBuilder()
       .setCustomId('ttAdvance')
       .setEmoji('➡️')
-      .setStyle('Danger')
+      .setStyle('Danger'),
+    new ButtonBuilder()
+      .setCustomId('blur')
+      .setLabel('Blur')
+      .setStyle('Secondary')
   )
 
 
@@ -213,7 +230,7 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'}\`` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
@@ -244,10 +261,64 @@ module.exports.CommandManager = class {
   }
 
 
+  #who(interaction) {
+    return interaction.member?.displayName ?? interaction.user?.globalName ?? interaction.user?.username ?? 'someone'
+  }
+
+  /** Post a line in the control channel without pinging anyone. */
+  #post(text) {
+    return this.channel.send({ content: text, allowedMentions: { parse: [] } })
+  }
+
+  /**
+   * Shared by the Blur button (on === null: toggle) and /obs blur.
+   * Posts who did it in the control channel.
+   */
+  async #blur(interaction, on) {
+    try {
+      const result = on === null ? await this.obs.toggleBlur() : await this.obs.setBlur(on)
+      let text = `${this.#who(interaction)} turned blur ${result.on ? 'on' : 'off'}.`
+      if (result.missing.length > 0) {
+        text += ` No Blur filter on: ${result.missing.join(', ')} (run /obs blur_setup).`
+      }
+      await this.#post(text)
+    } catch (err) {
+      console.log('Blur failed: '+err)
+      await this.#post(`${this.#who(interaction)} tried to turn blur ${on === null ? 'on/off' : on ? 'on' : 'off'}, but the switch failed (blur is ${this.obs.blurOn ? 'on' : 'off'}): ${err.message}`).catch(() => {})
+    }
+  }
+
+  /**
+   * @param {Interaction} interaction
+   */
+  async #blurSetup(interaction) {
+    await interaction.deferReply();
+    let text;
+    try {
+      const r = await this.obs.blurSetup();
+      if (r.refused) {
+        text = r.refused;
+      } else {
+        text = `Blur filter created on: ${r.created.length ? r.created.join(', ') : 'none (all sources already had it)'}.`;
+        if (r.noBounds.length > 0) {
+          text += `\nScene items without a bounding box (blur would shrink these, not smear them):\n`
+            + r.noBounds.map(i => `- ${i.scene} / ${i.source}`).join('\n');
+        } else {
+          text += '\nEvery scene item of these sources has a bounding box.';
+        }
+      }
+    } catch (err) {
+      text = 'blur_setup failed: '+err;
+    }
+    await interaction.editReply({ content: text.slice(0, 1900), allowedMentions: { parse: [] } });
+  }
+
   /**
    * @param {ButtonInteraction} interaction
    */
   async #button(interaction) {
+    // A button that did nothing says why, to the presser only.
+    let notice = null
     switch (interaction.customId) {
       case "upScene":
         this.obs.prevPreviewScene();
@@ -256,13 +327,13 @@ module.exports.CommandManager = class {
         this.obs.nextPreviewScene();
         break;
       case "transition":
-        this.obs.transition();
+        notice = (await this.obs.transition())?.notice ?? null;
         break;
       case "progLouder":
-        this.obs.nudgeProgramLouder();
+        notice = await this.obs.nudgeProgramLouder();
         break;
       case "progSofter":
-        this.obs.nudgeProgramSofter();
+        notice = await this.obs.nudgeProgramSofter();
         break;
       case "prevLouder":
         this.obs.nudgePreviewLouder();
@@ -291,6 +362,9 @@ module.exports.CommandManager = class {
       case "ttRetract":
         this.obs.ttRetract();
         break;
+      case "blur":
+        this.#blur(interaction, null);
+        break;
       default:
         console.log("Button click id: "+interaction.customId)
     }
@@ -300,6 +374,14 @@ module.exports.CommandManager = class {
       await interaction.deferUpdate();
     } catch (err) {
       // Expect an error because content is null, so do nothing
+    }
+
+    if (notice) {
+      try {
+        await interaction.followUp({ content: notice, ephemeral: true });
+      } catch (err) {
+        console.log('Button notice failed: '+err)
+      }
     }
   }
 
@@ -317,6 +399,13 @@ module.exports.CommandManager = class {
           })
           interaction.reply(content);
           break;
+        case "blur":
+          await interaction.reply({ content: "Blur: "+interaction.options.getString('state'), ephemeral: true });
+          this.#blur(interaction, interaction.options.getString('state') === 'on');
+          break;
+        case "blur_setup":
+          this.#blurSetup(interaction);
+          break;
         case "target_volume":
           let db_target = interaction.options.getNumber('db')
           if (db_target > 0) {
@@ -332,19 +421,27 @@ module.exports.CommandManager = class {
               interaction.reply("Requested target greater than 0 dB. Ignoring...");
             } else {
               this.obs.setPreviewSourceVolume(db_prev)
-              interaction.reply(`Preview source volume set to ${db_prev} dB`)
+              interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)`)
             }
             break;
-          case "mute_preview":
-            let muted = interaction.options.getBoolean('muted')
+          case "mute_preview": {
+            const muted = interaction.options.getBoolean('muted')
             if (muted) {
-              this.obs.mutePreviewSource();
-              interaction.reply('Muted preview source')
+              const result = await this.obs.mutePreviewSource()
+              interaction.reply(result ? `Preview source ${result.sourceName} set to -inf` : 'No preview source')
             } else {
-              this.obs.unmutePreviewSource();
-              interaction.reply("Unmuted preview source")
+              const result = await this.obs.unmutePreviewSource()
+              if (!result) {
+                interaction.reply('No preview source')
+              } else {
+                const mute = result.muteCleared ? ' (OBS mute cleared)' : ''
+                interaction.reply(result.movedTo === null
+                  ? `Preview source ${result.sourceName} already at ${result.currentDB.toFixed(1)} dB${mute}`
+                  : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`)
+              }
             }
-            break;
+            break
+          };
           case "reboot":
             process.exit();
             break;
@@ -393,29 +490,32 @@ module.exports.CommandManager = class {
    * @param {{rest?: {put: Function}, statusIntervalMs?: number}} [options] test seams; defaults match production
    */
   constructor(nconf, obsManager, srsManager, options = {}) {
+    this.obs = obsManager;
+    this.srs = srsManager;
+
     const BOT_TOKEN = nconf.get('discord_bot_token')
     const CLIENT_ID = nconf.get('discord_bot_client_id')
     const GUILD_ID = nconf.get('control_server_id')
-  
-    const rest = options.rest ?? new REST({ version: '10' }).setToken(BOT_TOKEN);
 
-    this.obs = obsManager;
-    this.srs = srsManager;
-  
-    (async () => {
-      try {
-        console.log('Started refreshing application (/) commands.');
-    
-        await rest.put(
-          Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
-          { body: commands },
-        );
-    
-        console.log('Successfully reloaded application (/) commands.');
-      } catch (error) {
-        console.error(error);
-      }
-    })();
+    // Without Discord settings (hub-check.cjs) the buttons still work; only the slash commands are unregistered.
+    if (BOT_TOKEN && CLIENT_ID && GUILD_ID) {
+      const rest = options.rest ?? new REST({ version: '10' }).setToken(BOT_TOKEN);
+
+      (async () => {
+        try {
+          console.log('Started refreshing application (/) commands.');
+
+          await rest.put(
+            Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
+            { body: commands },
+          );
+
+          console.log('Successfully reloaded application (/) commands.');
+        } catch (error) {
+          console.error(error);
+        }
+      })();
+    }
 
     this.#statusInterval = setInterval(() => { this.#updateStatusTick() }, options.statusIntervalMs ?? STATUSBOX_UPDATE_INTERVAL_MS);
   }

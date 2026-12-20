@@ -1,5 +1,8 @@
 const { describe, it, beforeEach, afterEach, mock } = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
 const { Routes } = require('discord.js')
 const { CommandManager } = require('../commands.cjs')
 const { ObsManager } = require('../obs.cjs')
@@ -12,10 +15,10 @@ const NCONF = fakeNconf({ discord_bot_token: 'synthetic-token', discord_bot_clie
 
 /** Every ObsManager method that CommandManager may call. */
 const OBS_METHODS = [
-  'prevPreviewScene', 'nextPreviewScene', 'transition', 'nudgeProgramLouder', 'nudgeProgramSofter',
-  'nudgePreviewLouder', 'nudgePreviewSofter', 'playPausePreviewSource', 'reloadPreviewSource',
+  'prevPreviewScene', 'nextPreviewScene',
+  'nudgeProgramLouder', 'nudgeProgramSofter', 'nudgePreviewLouder', 'nudgePreviewSofter', 'playPausePreviewSource', 'reloadPreviewSource',
   'retransformPreviewSource', 'playPauseProgramSource', 'reloadProgramSource', 'ttAdvance', 'ttRetract',
-  'setPreviewSourceVolume', 'mutePreviewSource', 'unmutePreviewSource',
+  'setPreviewSourceVolume',
 ]
 
 /** Stub ObsManager: records which method was called with what, and exposes the state the status box reads. */
@@ -29,15 +32,26 @@ function stubObs() {
     transitionVisualDelaySecs: 5,
     previewSceneName: 'Scene B',
     programSceneName: 'Scene A',
-    previewSources: [{ status: 'stream-b\n-12.0 dB\nUnmuted' }],
-    programSources: [{ status: 'stream-a\n-6.0 dB\nUnmuted' }],
+    previewSources: [{ status: 'RTMP 2\n-12.0 dB\nAudible' }],
+    programSources: [{ status: 'RTMP 1\n-6.0 dB\nAudible' }],
+    blurOn: false,
+    blurResult: { on: true, missing: [] },
+    muteResult: { sourceName: 'RTMP 2' },
+    unmuteResult: { sourceName: 'RTMP 2', movedTo: -12.5, currentDB: -12.5, muteCleared: false },
+    blurSetupResult: { created: ['RTMP 1'], noBounds: [] },
     scenesToReturn: [{ sceneName: 'Scene A' }, { sceneName: 'Scene B' }],
     async fetchSceneList() {
       calls.push(['fetchSceneList'])
       return this.scenesToReturn
     },
   }
-  for (const name of OBS_METHODS) obs[name] = (...args) => { calls.push([name, ...args]) }
+  obs.toggleBlur = async () => { calls.push(['toggleBlur']); return obs.blurResult }
+  obs.setBlur = async (on) => { calls.push(['setBlur', on]); return obs.blurResult }
+  obs.blurSetup = async () => { calls.push(['blurSetup']); return obs.blurSetupResult }
+  obs.mutePreviewSource = async () => { calls.push(['mutePreviewSource']); return obs.muteResult }
+  obs.unmutePreviewSource = async () => { calls.push(['unmutePreviewSource']); return obs.unmuteResult }
+  obs.transition = async () => { calls.push(['transition']); return obs.transitionResult ?? { ignored: false } }
+  for (const name of OBS_METHODS) obs[name] = (...args) => { calls.push([name, ...args]); return obs.notices?.[name] }
   return obs
 }
 
@@ -61,7 +75,7 @@ describe('CommandManager with discord.js stubbed', () => {
   beforeEach(() => {
     quietConsole()
     obs = stubObs()
-    srs = { streamListMsg: '[live/stream-a](https://example.invalid/x)\n' }
+    srs = { streamListMsg: '[live/RTMP 1](https://example.invalid/x)\n' }
     rest = new FakeRest()
     channel = new FakeChannel()
   })
@@ -83,7 +97,7 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.equal(init.body.length, 1)
       const def = init.body[0].toJSON()
       assert.equal(def.name, 'obs')
-      assert.deepEqual(def.options.map((o) => o.name), ['reboot', 'status', 'list_scenes', 'target_volume', 'preview_volume', 'mute_preview'])
+      assert.deepEqual(def.options.map((o) => o.name), ['reboot', 'status', 'list_scenes', 'blur', 'blur_setup', 'target_volume', 'preview_volume', 'mute_preview'])
     })
 
     it('survives command registration failing', async () => {
@@ -109,7 +123,7 @@ describe('CommandManager with discord.js stubbed', () => {
       await readyManager()
       const [sent] = channel.of('send')
       assert.deepEqual(sent.args[0].components.map((row) => componentIds({ components: [row] })), [
-        ['upScene', 'downScene', 'ttRetract', 'ttAdvance'],
+        ['upScene', 'downScene', 'ttRetract', 'ttAdvance', 'blur'],
         ['selectPreviewDB'],
         ['prevPlayPause', 'prevReload', 'prevRetransform', 'prevSofter', 'prevLouder'],
         ['selectProgramDB'],
@@ -123,7 +137,7 @@ describe('CommandManager with discord.js stubbed', () => {
     it('priorityUpdate() edits the message with current OBS and SRS state', async () => {
       await readyManager()
       obs.previewSceneName = 'Scene C'
-      obs.previewSources = [{ status: 'stream-c\n-20.0 dB\nMuted' }]
+      obs.previewSources = [{ status: 'REC 1\n-20.0 dB\nSilent' }]
       obs.isConnected = false
       srs.streamListMsg = 'None'
       const message = channel.lastMessage
@@ -136,8 +150,9 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.equal(fields['RTMP Server'], 'None')
       assert.match(fields['OBS Hub'], /Connected: `false`/)
       assert.match(fields['OBS Hub'], /Transition Target Volume: `-10 dB`/)
-      assert.equal(fields['Preview Scene'], 'Scene C\n`stream-c\n-20.0 dB\nMuted`')
-      assert.equal(fields['Program Scene'], 'Scene A\n`stream-a\n-6.0 dB\nUnmuted`')
+      assert.match(fields['OBS Hub'], /Blur: `off`/)
+      assert.equal(fields['Preview Scene'], 'Scene C\n`REC 1\n-20.0 dB\nSilent`')
+      assert.equal(fields['Program Scene'], 'Scene A\n`RTMP 1\n-6.0 dB\nAudible`')
     })
 
     it('shows N/A instead of sources while a scene is "RTMP All"', async () => {
@@ -191,6 +206,7 @@ describe('CommandManager with discord.js stubbed', () => {
       transition: 'transition',
       progSofter: 'nudgeProgramSofter',
       progLouder: 'nudgeProgramLouder',
+      blur: 'toggleBlur',
     }
 
     it('the table covers every button on the status box', async () => {
@@ -210,6 +226,38 @@ describe('CommandManager with discord.js stubbed', () => {
         assert.equal(click.of('reply').length, 0)
       })
     }
+
+    it('the Blur button toggles blur and posts who pressed it', async () => {
+      await readyManager()
+      const sends = channel.of('send').length
+      manager.interact(buttonInteraction('blur'))
+      await waitFor(() => channel.of('send').length === sends + 1, { message: 'blur post' })
+      assert.equal(channel.of('send').at(-1).args[0].content, 'Synthetic User turned blur on.')
+    })
+
+    it('a failing blur switch is reported in the channel', async () => {
+      await readyManager()
+      obs.toggleBlur = async () => { throw new Error('synthetic OBS failure') }
+      const sends = channel.of('send').length
+      manager.interact(buttonInteraction('blur'))
+      await waitFor(() => channel.of('send').length === sends + 1, { message: 'failure post' })
+      assert.match(channel.of('send').at(-1).args[0].content, /tried to turn blur on\/off, but the switch failed \(blur is off\): synthetic OBS failure/)
+    })
+
+    it('a button that did nothing tells the presser why, privately', async () => {
+      await readyManager()
+      obs.transitionResult = { ignored: true, notice: 'A transition is already running.' }
+      const click = buttonInteraction('transition')
+      manager.interact(click)
+      await waitFor(() => click.of('followUp').length === 1, { message: 'follow-up' })
+      assert.deepEqual(click.of('followUp')[0].args[0], { content: 'A transition is already running.', ephemeral: true })
+
+      obs.notices = { nudgeProgramSofter: 'Program source is already at -inf.' }
+      const soft = buttonInteraction('progSofter')
+      manager.interact(soft)
+      await waitFor(() => soft.of('followUp').length === 1, { message: 'nudge follow-up' })
+      assert.equal(soft.of('followUp')[0].args[0].content, 'Program source is already at -inf.')
+    })
 
     it('an unknown button does not touch OBS but is still acknowledged', async () => {
       await readyManager()
@@ -284,7 +332,7 @@ describe('CommandManager with discord.js stubbed', () => {
       manager.interact(cmd)
       await settle()
       assert.deepEqual(obs.calls, [['setPreviewSourceVolume', -7.5]])
-      assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Preview source volume set to -7.5 dB'])
+      assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Preview volume -7.5 dB (a preview source at -inf stays there until the transition)'])
     })
 
     it('preview_volume above 0 dB is refused', async () => {
@@ -296,16 +344,62 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Requested target greater than 0 dB. Ignoring...'])
     })
 
-    it('mute_preview true mutes, false unmutes', async () => {
+    it('mute_preview true silences the preview source (fader to -inf) and says which one', async () => {
       await readyManager()
+      const cmd = slashInteraction('mute_preview', { muted: true })
+      manager.interact(cmd)
+      await settle()
+      assert.deepEqual(obs.calls, [['mutePreviewSource']])
+      assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Preview source RTMP 2 set to -inf'])
+    })
+
+    it('mute_preview false brings the preview source to the target and says where it went', async () => {
+      await readyManager()
+      const cmd = slashInteraction('mute_preview', { muted: false })
+      manager.interact(cmd)
+      await settle()
+      assert.deepEqual(obs.calls, [['unmutePreviewSource']])
+      assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Preview source RTMP 2 set to -12.5 dB'])
+    })
+
+    it('mute_preview says so when there is no preview source', async () => {
+      await readyManager()
+      obs.muteResult = null
+      obs.unmuteResult = null
       const mute = slashInteraction('mute_preview', { muted: true })
       const unmute = slashInteraction('mute_preview', { muted: false })
       manager.interact(mute)
       manager.interact(unmute)
       await settle()
-      assert.deepEqual(obs.calls, [['mutePreviewSource'], ['unmutePreviewSource']])
-      assert.deepEqual(mute.of('reply').map((c) => c.args[0]), ['Muted preview source'])
-      assert.deepEqual(unmute.of('reply').map((c) => c.args[0]), ['Unmuted preview source'])
+      assert.deepEqual(mute.of('reply').map((c) => c.args[0]), ['No preview source'])
+      assert.deepEqual(unmute.of('reply').map((c) => c.args[0]), ['No preview source'])
+    })
+
+    it('blur on / blur off call setBlur and post who did it in the control channel', async () => {
+      await readyManager()
+      const sends = channel.of('send').length
+      const on = slashInteraction('blur', { state: 'on' })
+      manager.interact(on)
+      await waitFor(() => channel.of('send').length === sends + 1, { message: 'blur post' })
+      assert.deepEqual(obs.calls, [['setBlur', true]])
+      assert.deepEqual(on.of('reply').map((c) => c.args[0]), [{ content: 'Blur: on', ephemeral: true }])
+      assert.deepEqual(channel.of('send').at(-1).args[0], { content: 'Synthetic User turned blur on.', allowedMentions: { parse: [] } })
+
+      obs.blurResult = { on: false, missing: ['REC 1'] }
+      manager.interact(slashInteraction('blur', { state: 'off' }))
+      await waitFor(() => channel.of('send').length === sends + 2, { message: 'blur off post' })
+      assert.deepEqual(obs.calls.at(-1), ['setBlur', false])
+      assert.match(channel.of('send').at(-1).args[0].content, /turned blur off\. No Blur filter on: REC 1/)
+    })
+
+    it('blur_setup replies with what was created', async () => {
+      await readyManager()
+      const cmd = slashInteraction('blur_setup')
+      manager.interact(cmd)
+      await waitFor(() => cmd.of('editReply').length === 1, { message: 'blur_setup reply' })
+      assert.equal(cmd.of('deferReply').length, 1)
+      assert.deepEqual(obs.calls, [['blurSetup']])
+      assert.match(cmd.of('editReply')[0].args[0].content, /Blur filter created on: RTMP 1\./)
     })
 
     it('list_scenes fetches the scene list from OBS and replies', async () => {
@@ -345,29 +439,42 @@ describe('CommandManager with discord.js stubbed', () => {
   })
 
   describe('end to end with a real ObsManager and a fake OBS', () => {
-    it('a button click becomes the right obs-websocket request', async () => {
+    it('button clicks become the right obs-websocket requests', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'commands-test-'))
       const fakeObs = new FakeObsServer()
       await fakeObs.start()
       const realObs = new ObsManager(
-        fakeNconf({ obs_hub_ws_address: fakeObs.url, tt_transition_direction: 'advance' }),
+        fakeNconf({ obs_hub_ws_address: fakeObs.url, tt_transition_direction: 'advance', blur_state_file: path.join(dir, 'blur.json') }),
         () => {}, { reconnectIntervalMs: 50 })
       try {
-        await waitFor(() => realObs.isConnected && realObs.previewSceneName === 'Scene B', { message: 'obs connected' })
+        await waitFor(() => realObs.isConnected && realObs.previewSources.length > 0 && realObs.programSources.length > 0, { message: 'obs connected' })
+        let seen = -1
+        await waitFor(async () => { // the on-connect sync has gone quiet
+          if (fakeObs.requests.length === seen) return true
+          seen = fakeObs.requests.length
+          await new Promise((r) => setTimeout(r, 60))
+        }, { message: 'connect sync to settle' })
         obs = realObs
         await readyManager()
         fakeObs.requests.length = 0
 
         manager.interact(buttonInteraction('prevSofter'))
         manager.interact(buttonInteraction('downScene'))
-        await waitFor(() => fakeObs.requestsOf('SetCurrentPreviewScene').length === 1 && fakeObs.requestsOf('SetInputVolume').length === 1)
+        manager.interact(buttonInteraction('blur'))
+        await waitFor(() => fakeObs.requestsOf('SetCurrentPreviewScene').length === 1
+          && fakeObs.requestsOf('SetInputVolume').length === 1
+          && fakeObs.requestsOf('SetSourceFilterEnabled').length >= 3, { message: 'requests' })
 
-        assert.deepEqual(fakeObs.requestsOf('SetInputVolume')[0].requestData, { inputName: 'stream-b', inputVolumeDb: -12.5 })
-        assert.deepEqual(fakeObs.requestsOf('SetCurrentPreviewScene')[0].requestData, { sceneName: 'Scene C' })
+        assert.deepEqual(fakeObs.requestsOf('SetInputVolume')[0].requestData, { inputName: 'RTMP 2', inputVolumeDb: -12.5 })
+        assert.deepEqual(fakeObs.requestsOf('SetCurrentPreviewScene')[0].requestData, { sceneName: 'DSK 1' })
+        // Blur on: enabled on the program scene's media source (RTMP 1) only
+        assert.deepEqual(fakeObs.obs.enabled(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false })
       } finally {
         manager?.close()
         manager = null
         realObs.close()
         await fakeObs.stop()
+        fs.rmSync(dir, { recursive: true, force: true })
       }
     })
   })

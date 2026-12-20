@@ -5,7 +5,7 @@ Discord bot that controls an OBS hub (via obs-websocket v5) and shows RTMP strea
 ## Commands
 
 - `npm ci`: install dependencies
-- `npm test`: run the tests (`node --test`, no network, no real OBS/SRS/Discord)
+- `npm test`: run all tests (root `*.test.cjs` and `test/**`; localhost only, no real OBS/SRS/Discord). `--test-force-exit` is needed because the root-level tests leave timers running
 - `npm start`: run the bot (needs a local `config.yaml`, see below)
 
 ## Files
@@ -15,7 +15,9 @@ Discord bot that controls an OBS hub (via obs-websocket v5) and shows RTMP strea
 - `srs.cjs`: `SrsManager`. Polls the SRS HTTP API for published RTMP streams.
 - `commands.cjs`: `CommandManager`. Registers the `/obs` slash command, owns the status box message, and maps slash commands, buttons and select menus to `ObsManager` calls.
 - `probe.cjs`: manual script that prints scene data from a local OBS; not used by the bot.
-- `test/`: `*.test.cjs` tests plus `test/fakes/` (fake obs-websocket server, fake SRS HTTP API, discord.js stubs). Fixtures are synthetic: no real names, tokens or ids.
+- `hub-check.cjs`, `hub-check-blur.cjs`: manual checks against a real OBS hub; not part of `npm test`.
+- `fake-obs.cjs`: the one fake OBS (scenes, audio inputs, filters, events). Unit tests inject it as the manager's client; `test/fakes/obs-server.cjs` serves the same model over a real obs-websocket v5 socket.
+- Tests: root-level `*.test.cjs` (unit tests with the injected `FakeObs`) and `test/*.test.cjs` (managers over the wire: fake OBS server, fake SRS HTTP API in `test/fakes/`, discord.js stubs). `npm test` runs both layouts. Fixtures are synthetic: no real names, tokens or ids.
 
 ## Rule: never print or commit `config.yaml`
 

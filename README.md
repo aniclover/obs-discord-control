@@ -1,2 +1,63 @@
 # obs-discord-control
 Discord bot for controlling OBS hubs for multi-performer festivals
+
+## Config
+
+Copy `config.yaml.template` to `config.yaml` and fill it in. `config.yaml` holds the Discord token and is never committed.
+
+## Hub check (`hub-check.cjs`)
+
+Runs the bot's own transition handlers against a real OBS and reads the audio result back over obs-websocket (issue #4). It needs the hub, so it is not part of `npm test`.
+
+Environment:
+
+- `OBS_HUB_WS_ADDRESS` (required) — obs-websocket URL, for example `ws://<obs-host>:4455`.
+- `OBS_HUB_WS_PASSWORD` — obs-websocket password. Omit it when OBS WebSocket authentication is off. Never commit one.
+- `HUB_CHECK_MASTER` — name of the OBS input that carries the stream mix. Default `Master`.
+- `HUB_CHECK_TARGET_DB` — transition target the check sets before the transition. Default `-12.5`. Empty means "not set" and falls back to the default; it never becomes 0 dB.
+- `HUB_CHECK_PROGRAM_DB` — level the check raises a program source to when its fader is at -inf. Default `-20`. Empty means "not set".
+
+```
+OBS_HUB_WS_ADDRESS=ws://<obs-host>:4455 OBS_HUB_WS_PASSWORD=... node hub-check.cjs
+```
+
+OBS must be in Studio Mode with a media source in both program and preview. The check plays media, moves faders and clears OBS mute. It records every fader, mute, media state and "RTMP All" scene item before touching it and restores them all at the end, one source at a time, keeping going when one restore fails. It never starts a stream and needs no Discord token.
+
+Meters: it reads the `InputVolumeMeters` event and takes index 1 of each channel's `[magnitude, peak, inputPeak]` — the peak after the fader, which is what monitoring follows. Index 2 is measured before the fader. A meter counts as a level above -70 dBFS; below that is silence. A -80 dB fader measured about -62 dBFS in the mix (#4), so that leak fails the silence steps.
+
+It prints one `PASS`/`FAIL` line per step and exits `1` if any step fails:
+
+1. connect over obs-websocket and take the "RTMP All" scene-item snapshot (before `ObsManager` exists, because it writes those items on connect);
+2. `ObsManager` loads program and preview;
+3. OBS is in Studio Mode;
+4. the program source is audible and `Master` reads a level;
+5. a full transition (the `transition` button) swaps program and preview;
+6. the outgoing source's fader is -inf (obs-websocket reports -100 dB) and its OBS mute is off;
+7. the new program source is heard and `Master` carries no other media source;
+8. silencing the new program source takes `Master` to -inf;
+9. the original program and preview scenes are restored with one studio transition, no crossfade;
+10. every fader and mute the check touched is restored;
+11. media playback is restored;
+12. the "RTMP All" scene items are restored to the step 1 snapshot.
+
+A restore that fails is printed as `FAIL` and the run exits `1`.
+
+## Blur
+
+One switch blurs the program picture: a `Blur` button on the status box's scene row, or `/obs blur state:on|off`. It enables a Scaling/Aspect Ratio filter named `Blur` on the media sources of the program scene (no transition, scene and keyers untouched) and disables it on every other source listed under `RTMP All`. Manual blur ends when a transition lands on another program scene.
+
+Run `/obs blur_setup` once (not while streaming) to create the disabled filter on each listed source. It replies with scene items that have no bounding box; there the filter would shrink the picture instead of smearing it.
+
+Tests: `npm test`.
+
+### Hub check (`hub-check-blur.cjs`)
+
+Drives `ObsManager`'s blur switch against a real OBS over obs-websocket and reads the result back, including a scene screenshot (issue #10). It needs the hub, so it is not part of `npm test`. No Discord token, no `config.yaml`, no stream, no recording.
+
+Environment: `OBS_HUB_WS_ADDRESS` (required, for example `ws://<obs-host>:4455`), `OBS_HUB_WS_PASSWORD` (optional). Optional tuning: `HUB_CHECK_DSK_SCENES` (comma list of downstream-keyer scenes; default every scene named `DSK ...`), `HUB_CHECK_BLUR_RATIO` (default `0.5`), `HUB_CHECK_RESTORE_TOLERANCE` (default `0.25`).
+
+```
+OBS_HUB_WS_ADDRESS=ws://<obs-host>:4455 OBS_HUB_WS_PASSWORD=... node hub-check-blur.cjs
+```
+
+Put a clip with visible detail in program. The check refuses while streaming or recording, records the program/preview scenes and every filter under `RTMP All`, runs setup, switches blur on and off (checking the filters, the scene name, the DSK scenes and a sharpness measure of the program scene: mean absolute neighbour difference), then removes the filters it created and restores everything it recorded, so the hub keeps no collection edit. One `PASS`/`FAIL` line per step; it ends with `RESULT: PASS (n/n steps)` and exits `0` only on a pass.

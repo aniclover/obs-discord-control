@@ -64,6 +64,18 @@ class FakeInteraction extends Recorder {
     this.record('reply', [content])
   }
 
+  async deferReply() {
+    this.record('deferReply', [])
+  }
+
+  async editReply(payload) {
+    this.record('editReply', [payload])
+  }
+
+  async followUp(payload) {
+    this.record('followUp', [payload])
+  }
+
   async deferUpdate() {
     this.record('deferUpdate', [])
     if (this.deferUpdateThrows) throw new Error('synthetic: interaction already acknowledged')
@@ -71,7 +83,7 @@ class FakeInteraction extends Recorder {
 }
 
 function buttonInteraction(customId) {
-  return new FakeInteraction('button', { customId })
+  return new FakeInteraction('button', { customId, member: { displayName: 'Synthetic User' } })
 }
 
 function selectInteraction(customId, values) {
@@ -82,10 +94,12 @@ function selectInteraction(customId, values) {
 function slashInteraction(subcommand, options = {}) {
   return new FakeInteraction('command', {
     commandName: 'obs',
+    member: { displayName: 'Synthetic User' },
     options: {
       getSubcommand: () => subcommand,
       getNumber: (name) => options[name],
       getBoolean: (name) => options[name],
+      getString: (name) => options[name],
     },
   })
 }
