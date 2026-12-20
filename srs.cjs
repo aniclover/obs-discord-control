@@ -70,13 +70,23 @@ module.exports.SrsManager = class {
     this.#priorityUpdateCallback()
   }
 
-  constructor(srsHost, priorityUpdateFunc) {
+  /**
+   * @param {string} srsHost
+   * @param {Function} priorityUpdateFunc
+   * @param {{pollIntervalMs?: number}} [options] test seam; defaults match production
+   */
+  constructor(srsHost, priorityUpdateFunc, options = {}) {
     this.srsHost = srsHost;
     this.#priorityUpdateCallback = priorityUpdateFunc
 
     this.#srsApiUrl = `http://${srsHost}/api/v1/streams/`
 
-    this.#rtmpInterval = setInterval( () => { this.#updateRtmpStreams() }, RTMP_STAT_UPDATE_INTERVAL_MS)
+    this.#rtmpInterval = setInterval( () => { this.#updateRtmpStreams() }, options.pollIntervalMs ?? RTMP_STAT_UPDATE_INTERVAL_MS)
+  }
+
+  /** Stops polling. Used by tests; the bot itself never calls it. */
+  close() {
+    clearInterval(this.#rtmpInterval)
   }
 
 }

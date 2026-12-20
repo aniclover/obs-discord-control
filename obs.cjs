@@ -31,6 +31,8 @@ module.exports.ObsManager = class {
   #lastPriorityUpdateTS = 0
   #ttTransitionDirection = "none"
   #transitionAdvanceEnabled = true
+  #reconnectIntervalMs = RECONNECT_INTERVAL_MS
+  #closed = false
 
   async fetchSceneList() {
     if (!this.isConnected) return;
@@ -328,13 +330,19 @@ module.exports.ObsManager = class {
     }
   }
 
-  constructor(nconf, priorityUpdateFunc) {
+  /**
+   * @param nconf
+   * @param {Function} priorityUpdateFunc
+   * @param {{reconnectIntervalMs?: number}} [options] test seam; defaults match production
+   */
+  constructor(nconf, priorityUpdateFunc, options = {}) {
+    this.#reconnectIntervalMs = options.reconnectIntervalMs ?? RECONNECT_INTERVAL_MS
     this.obsAddress = nconf.get('obs_hub_ws_address')
 
     this.#ttTransitionDirection = nconf.get('tt_transition_direction')
     // Defaults to true when unset, preserving the original behavior
     this.#transitionAdvanceEnabled = nconf.get('transition_advance_enabled') !== false
-    this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, RECONNECT_INTERVAL_MS)
+    this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, this.#reconnectIntervalMs)
     
     // this.obs.on('ConnectionOpened', () => { this.#onOBSConnected() })
     this.obs.on('ConnectionClosed', () => { this.#onOBSDisconnected() })
@@ -537,14 +545,23 @@ module.exports.ObsManager = class {
     this.#priorityUpdate();
   }
 
+  /** Stops reconnecting and disconnects. Used by tests; the bot itself never calls it. */
+  close() {
+    this.#closed = true
+    clearInterval(this.#reconnectInterval)
+    clearTimeout(this.#priorityUpdateTimeout)
+    this.#initOBS()
+  }
+
   async #onOBSDisconnected() {
     clearInterval(this.#reconnectInterval)
+    if (this.#closed) return
     if (this.isConnected == true) {
       this.isConnected = false
       this.previewSceneName = "unknown"
       this.programSceneName = "unknown"
       this.#priorityUpdate();
     }
-    this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, RECONNECT_INTERVAL_MS)
+    this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, this.#reconnectIntervalMs)
   }
 }
