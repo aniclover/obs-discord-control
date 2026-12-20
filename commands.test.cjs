@@ -60,3 +60,35 @@ test('/mute_preview true reports the -inf fader it set, or that there is no prev
   const withoutSource = manager(fakeObs({ mutePreviewSource: async () => null }))
   assert.strictEqual(await replyToMutePreview(withoutSource, true), 'No preview source')
 })
+
+async function press(commands, customId) {
+  const followUps = []
+  await new Promise((resolve) => {
+    commands.interact({
+      isCommand: () => false,
+      isButton: () => true,
+      isStringSelectMenu: () => false,
+      customId,
+      deferUpdate: async () => resolve(),
+      followUp: async (reply) => { followUps.push(reply) }
+    })
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  return followUps
+}
+
+test('#6 a transition press that is ignored tells the presser, privately', async () => {
+  const commands = manager(fakeObs({ transition: async () => ({ ignored: true, notice: 'A transition is already running.' }) }))
+  assert.deepStrictEqual(await press(commands, 'transition'), [{ content: 'A transition is already running.', ephemeral: true }])
+})
+
+test('#6 a transition press that starts says nothing', async () => {
+  const commands = manager(fakeObs({ transition: async () => ({ ignored: false }) }))
+  assert.deepStrictEqual(await press(commands, 'transition'), [])
+})
+
+test('#7 a program nudge that did not happen tells the presser, privately', async () => {
+  const commands = manager(fakeObs({ nudgeProgramSofter: async () => 'Program source is already at -inf.', nudgeProgramLouder: async () => null }))
+  assert.deepStrictEqual(await press(commands, 'progSofter'), [{ content: 'Program source is already at -inf.', ephemeral: true }])
+  assert.deepStrictEqual(await press(commands, 'progLouder'), [])
+})
