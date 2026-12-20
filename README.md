@@ -21,7 +21,7 @@ Environment:
 OBS_HUB_WS_ADDRESS=ws://<obs-host>:4455 OBS_HUB_WS_PASSWORD=... node hub-check.cjs
 ```
 
-OBS must be in Studio Mode with a media source in both program and preview. The check plays media, moves faders and clears OBS mute. It records every fader, mute, media state and "RTMP All" scene item before touching it and restores them all at the end, one source at a time, keeping going when one restore fails. It never starts a stream and needs no Discord token.
+OBS must be in Studio Mode with a media source in both program and preview, and program and preview must be different scenes: with the same scene on both sides the check refuses (`FAIL  precondition: ...`, exit `1`) before changing anything. The check plays media, moves faders and clears OBS mute. It records every fader, mute, media state and "RTMP All" scene item before touching it and restores them all at the end, one source at a time, keeping going when one restore fails. It never starts a stream and needs no Discord token.
 
 Meters: it reads the `InputVolumeMeters` event and takes index 1 of each channel's `[magnitude, peak, inputPeak]` — the peak after the fader, which is what monitoring follows. Index 2 is measured before the fader. A meter counts as a level above -70 dBFS; below that is silence. A -80 dB fader measured about -62 dBFS in the mix (#4), so that leak fails the silence steps.
 
@@ -41,9 +41,6 @@ It prints one `PASS`/`FAIL` line per step and exits `1` if any step fails:
 12. the "RTMP All" scene items are restored to the step 1 snapshot.
 
 A restore that fails is printed as `FAIL` and the run exits `1`.
-
-# obs-discord-control
-Discord bot for controlling OBS hubs for multi-performer festivals
 
 ## Blur
 
