@@ -1,5 +1,5 @@
-// `npm run dev:spark`: runs the bot on spark against the DEV Discord (dev bot token, dev control channel)
-// with the fake OBS and fake SRS from test/fakes (or a real hub that is already up, via --obs).
+// `npm run dev:spark`: runs the bot on spark with the prod config (the bot is a single instance that always runs
+// as prod), against the fake OBS and fake SRS from test/fakes (or a real hub that is already up, via --obs).
 //
 //   npm run dev:spark -- [config-path] [--obs <ws-url>] [--lock <path>] [--no-bot] [--james-ok]
 //
@@ -7,14 +7,12 @@
 // - The config is read from a path outside this worktree and is never printed, logged, copied or edited.
 //   obs_hub_ws_address and srs_server_host are overridden in memory with the fakes' addresses.
 // - One instance at a time on spark (lock file). Do not run while the bot is started on linux-azure.
-// - Dev Discord only: the prod-copy config is refused by name.
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
 const REPO_DIR = __dirname
-const DEFAULT_CONFIG = '/home/jkao/dev/unison-manager/secrets/obs-discord-control.dev.config.yaml'
-const PROD_COPY_NAME = 'obs-discord-control.config.yaml'
+const DEFAULT_CONFIG = '/home/jkao/dev/unison-manager/secrets/obs-discord-control.config.yaml'
 const DEFAULT_LOCK = path.join(os.tmpdir(), 'obs-discord-control-dev-spark.lock')
 const REMINDER = 'REMINDER: do not run while the bot is started on linux-azure (rehearsals or the show).'
 // The real hub may not be connected to from this date without James's OK (issue #2)
@@ -24,7 +22,7 @@ class UsageError extends Error {}
 class LockHeldError extends Error {}
 
 function parseArgs(argv) {
-  const opts = { config: process.env.OBS_DISCORD_CONTROL_DEV_CONFIG || DEFAULT_CONFIG, obs: null, lock: DEFAULT_LOCK, noBot: false, jamesOk: false }
+  const opts = { config: process.env.OBS_DISCORD_CONTROL_CONFIG || DEFAULT_CONFIG, obs: null, lock: DEFAULT_LOCK, noBot: false, jamesOk: false }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--obs' || arg === '--lock') {
@@ -48,12 +46,9 @@ function checkObsAllowed(opts, now = new Date()) {
   }
 }
 
-/** Refuses a config that is the prod copy, lives in a worktree, or is readable by others. Never reads it. */
+/** Refuses a config that lives in a worktree or is readable by others. Never reads it. */
 function checkConfigPath(configPath, repoDir = REPO_DIR) {
   const resolved = path.resolve(configPath)
-  if (path.basename(resolved) === PROD_COPY_NAME) {
-    throw new UsageError(`${PROD_COPY_NAME} is the prod copy; this runs on the dev Discord with a dev config`)
-  }
   const rel = path.relative(repoDir, resolved)
   if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
     throw new UsageError('the config must live outside the worktree')
@@ -185,7 +180,7 @@ async function main(argv = process.argv.slice(2)) {
   return null
 }
 
-module.exports = { parseArgs, checkObsAllowed, checkConfigPath, acquireLock, startFakes, loadConfig, UsageError, LockHeldError, REMINDER, DEFAULT_CONFIG, PROD_COPY_NAME, OBS_FREEZE }
+module.exports = { parseArgs, checkObsAllowed, checkConfigPath, acquireLock, startFakes, loadConfig, UsageError, LockHeldError, REMINDER, DEFAULT_CONFIG, OBS_FREEZE }
 
 if (require.main === module) {
   main().then((code) => { if (code !== null) process.exit(code) })

@@ -45,9 +45,9 @@ describe('dev:spark', () => {
   })
 
   describe('arguments', () => {
-    it('defaults to the dev config path (never the prod copy), the fake OBS and the shared lock', () => {
+    it('defaults to the config in the secrets directory, the fake OBS and the shared lock', () => {
       const opts = parseArgs([])
-      assert.match(opts.config, /obs-discord-control\.dev\.config\.yaml$/)
+      assert.equal(opts.config, '/home/jkao/dev/unison-manager/secrets/obs-discord-control.config.yaml')
       assert.equal(opts.obs, null)
       assert.equal(opts.noBot, false)
     })
@@ -78,12 +78,13 @@ describe('dev:spark', () => {
       assert.equal(checkConfigPath(file), file)
     })
 
-    it('refuses the prod copy by name', () => {
-      assert.throws(() => checkConfigPath(writeConfig('obs-discord-control.config.yaml')), /prod copy/)
+    it('accepts the secrets file name (the bot is one prod instance, so no name is refused)', () => {
+      const file = writeConfig('obs-discord-control.config.yaml')
+      assert.equal(checkConfigPath(file), file)
     })
 
     it('refuses a config inside the worktree', () => {
-      const inside = path.join(__dirname, '..', 'inside.dev.config.yaml')
+      const inside = path.join(__dirname, '..', 'inside.config.yaml')
       fs.writeFileSync(inside, 'x: 1\n', { mode: 0o600 })
       try {
         assert.throws(() => checkConfigPath(inside), /outside the worktree/)
