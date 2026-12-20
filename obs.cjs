@@ -364,30 +364,55 @@ module.exports.ObsManager = class {
     this.obs.call('SetSceneItemTransform', {sceneName: sceneName, sceneItemId: sceneItemId, sceneItemTransform: newProps });
   }
 
+  // True from the press until the crossfade has ended and the studio transition has been sent. A second
+  // press inside that window would start a second fade over the first (#6).
+  #transitionRunning = false
+
   async transition() {
     if (!this.isConnected) return;
+    if (this.#transitionRunning) {
+      return { ignored: true, notice: 'A transition is already running.' }
+    }
+    this.#transitionRunning = true
 
+    try {
+      if (this.previewSources.length > 0) {
+        let previewSource = this.previewSources[0];
+        // console.log("Transition to: ")
+        // console.log(previewSource)
 
-    if (this.previewSources.length > 0) {
-      let previewSource = this.previewSources[0];
-      // console.log("Transition to: ")
-      // console.log(previewSource)
-
-      if (previewSource.isLocal) {
-        this.#playSource(previewSource.sourceName);
+        if (previewSource.isLocal) {
+          await this.#playSource(previewSource.sourceName);
+        }
       }
+    } catch (err) {
+      console.log('Transition: could not start the preview source: '+err)
     }
 
     // Crossfade audio in NUDGE_DB increments to transitionTargetDB over transitionCrossfadeDurationSecs
-    this.#crossfadeTransitionToTarget();
+    const crossfade = this.#crossfadeTransitionToTarget();
 
     // Delay by tansitionVisualDelaySecs before triggering OBS transition
-    setTimeout( () => {
-      this.obs.call('TriggerStudioModeTransition');
-      if (this.#transitionAdvanceEnabled) {
-        this.ttAdvance();
+    const trigger = new Promise((resolve) => setTimeout(async () => {
+      try {
+        await this.obs.call('TriggerStudioModeTransition');
+        if (this.#transitionAdvanceEnabled) {
+          this.ttAdvance();
+        }
+      } catch (err) {
+        console.log('Transition: TriggerStudioModeTransition failed: '+err)
       }
-    }, this.transitionVisualDelaySecs*1000)
+      resolve()
+    }, this.transitionVisualDelaySecs*1000))
+
+    // However the fade ends, the next press is allowed again.
+    Promise.allSettled([crossfade, trigger]).then((results) => {
+      for (const r of results) {
+        if (r.status === 'rejected') console.log('Transition: crossfade failed: '+r.reason)
+      }
+      this.#transitionRunning = false
+    })
+    return { ignored: false }
   }
 
   async ttAdvance() {
@@ -409,16 +434,17 @@ module.exports.ObsManager = class {
     }
   }
 
+  // Returns a notice for the presser when nothing was written, null otherwise.
   async nudgeProgramSofter() {
-    if (!this.isConnected) return;
+    if (!this.isConnected) return null;
 
-    this.#changeDeltaProgramDB(-NUDGE_DB)
+    return this.#changeDeltaProgramDB(-NUDGE_DB)
   }
 
   async nudgeProgramLouder() {
-    if (!this.isConnected) return;
+    if (!this.isConnected) return null;
 
-    this.#changeDeltaProgramDB(NUDGE_DB)
+    return this.#changeDeltaProgramDB(NUDGE_DB)
   }
 
   async nudgePreviewSofter() {
@@ -519,12 +545,27 @@ module.exports.ObsManager = class {
     await this.obs.call("SetInputMute", { inputName: sourceName, inputMuted: isMuted })
   }
   
+  // obs-websocket takes nothing below -100 dB (#7). A program source at -inf cannot go softer; one that
+  // would pass the floor goes to -inf. The stored level only moves once OBS has accepted the write.
   async #changeDeltaProgramDB(deltaDB) {
-    if (this.programSources.length < 1) return;
+    if (this.programSources.length < 1) return null;
     let source = this.programSources[0];
-    source.dB += deltaDB;
+    if (deltaDB < 0 && isAtInf(source)) return 'Program source is already at -inf.'
+    const nextDB = source.dB + deltaDB;
 
-    await this.#changeDB(source.sourceName, source.dB)
+    try {
+      if (nextDB <= SILENT_DB) {
+        await this.#silence(source.sourceName)
+        source.dB = SILENT_DB
+      } else {
+        await this.#changeDB(source.sourceName, nextDB)
+        source.dB = nextDB
+      }
+    } catch (err) {
+      console.log('Program volume change failed: '+err)
+      return `OBS rejected the program volume change: ${err?.message ?? err}`
+    }
+    return null
   }
 
   async #changeDeltaPreviewDB(deltaDB) {

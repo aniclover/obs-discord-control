@@ -316,6 +316,8 @@ module.exports.CommandManager = class {
    * @param {ButtonInteraction} interaction
    */
   async #button(interaction) {
+    // A button that did nothing says why, to the presser only.
+    let notice = null
     switch (interaction.customId) {
       case "upScene":
         this.obs.prevPreviewScene();
@@ -324,13 +326,13 @@ module.exports.CommandManager = class {
         this.obs.nextPreviewScene();
         break;
       case "transition":
-        this.obs.transition();
+        notice = (await this.obs.transition())?.notice ?? null;
         break;
       case "progLouder":
-        this.obs.nudgeProgramLouder();
+        notice = await this.obs.nudgeProgramLouder();
         break;
       case "progSofter":
-        this.obs.nudgeProgramSofter();
+        notice = await this.obs.nudgeProgramSofter();
         break;
       case "prevLouder":
         this.obs.nudgePreviewLouder();
@@ -371,6 +373,14 @@ module.exports.CommandManager = class {
       await interaction.deferUpdate();
     } catch (err) {
       // Expect an error because content is null, so do nothing
+    }
+
+    if (notice) {
+      try {
+        await interaction.followUp({ content: notice, ephemeral: true });
+      } catch (err) {
+        console.log('Button notice failed: '+err)
+      }
     }
   }
 

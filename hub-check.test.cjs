@@ -275,6 +275,7 @@ test('main() calls restoreState with its snapshots after a step throws, and exit
   } finally {
     console.log = log
   }
+  for (let i = 0; i < 50 && exitCode === undefined; i++) await new Promise((r) => setTimeout(r, 10))
   assert.strictEqual(restores.length, 1)
   assert.strictEqual(restores[0].manager, manager)
   assert.deepStrictEqual([...restores[0].levels.keys()].sort(), ['REC 1', 'REC 2'])
