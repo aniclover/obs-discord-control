@@ -37,7 +37,7 @@ module.exports.SrsManager = class {
             }
           }
           streams = streams.sort(function (a,b) {
-            return a.app - b.app;
+            return a.app.localeCompare(b.app);
           });
 
           if (_.isEqual(streams, this.streams)) {

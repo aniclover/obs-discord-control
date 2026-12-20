@@ -394,8 +394,12 @@ module.exports.CommandManager = class {
         case "list_scenes":
           let content = "";
           let scenes = await this.obs.fetchSceneList()
+          if (!scenes) {
+            interaction.reply("OBS is not connected.");
+            break;
+          }
           scenes.map((scene) => {
-            content += scene.name+"\n"
+            content += scene.sceneName+"\n"
           })
           interaction.reply(content);
           break;
