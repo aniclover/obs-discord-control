@@ -7,6 +7,8 @@
 // - The config is read from a path outside this worktree and is never printed, logged, copied or edited.
 //   obs_hub_ws_address and srs_server_host are overridden in memory with the fakes' addresses.
 // - One instance at a time on spark (lock file). Do not run while the bot is started on linux-azure.
+const crypto = require('node:crypto')
+const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -46,19 +48,40 @@ function checkObsAllowed(opts, now = new Date()) {
   }
 }
 
-/** Refuses a config that lives in a worktree or is readable by others. Never reads it. */
-function checkConfigPath(configPath, repoDir = REPO_DIR) {
-  const resolved = path.resolve(configPath)
-  const rel = path.relative(repoDir, resolved)
-  if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
-    throw new UsageError('the config must live outside the worktree')
-  }
-  let stat
+/** Every worktree and checkout of this repo (main checkout plus linked worktrees), from `git worktree list`. */
+function repoCheckouts(repoDir) {
+  const dirs = new Set([fs.realpathSync(repoDir)])
   try {
-    stat = fs.statSync(resolved)
+    const out = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+    for (const line of out.split('\n')) {
+      if (line.startsWith('worktree ')) {
+        try { dirs.add(fs.realpathSync(line.slice('worktree '.length))) } catch { /* a pruned worktree */ }
+      }
+    }
+  } catch { /* no git: only this directory is known */ }
+  return [...dirs]
+}
+
+const isInside = (child, parent) => {
+  const rel = path.relative(parent, child)
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel))
+}
+
+/**
+ * Refuses a config that lives in any worktree/checkout of this repo (after following symlinks) or that is
+ * readable by others. Never reads it. Returns the real path.
+ */
+function checkConfigPath(configPath, repoDir = REPO_DIR) {
+  let resolved
+  try {
+    resolved = fs.realpathSync(configPath)
   } catch {
-    throw new UsageError(`config file not found: ${resolved}`)
+    throw new UsageError(`config file not found: ${path.resolve(configPath)}`)
   }
+  if (repoCheckouts(repoDir).some((dir) => isInside(resolved, dir))) {
+    throw new UsageError('the config must live outside the worktree (and outside any other checkout of this repo)')
+  }
+  const stat = fs.statSync(resolved)
   if (!stat.isFile()) throw new UsageError('the config path is not a file')
   if (stat.mode & 0o077) throw new UsageError('the config must be mode 600')
   return resolved
@@ -73,27 +96,87 @@ function pidAlive(pid) {
   }
 }
 
-/** Single-instance lock: exclusive create. A lock whose pid is gone is stale and is taken over. */
-function acquireLock(lockPath) {
-  for (let attempt = 0; attempt < 2; attempt++) {
+const readPid = (file) => {
+  const pid = parseInt(fs.readFileSync(file, 'utf8'), 10)
+  return Number.isInteger(pid) && pid > 0 ? pid : null
+}
+
+/** Exclusive takeover guard (mkdir is atomic). A guard left by a crashed process is cleared after 10 s. */
+function takeGuard(guard) {
+  for (let waited = 0; waited < 2000; waited += 20) {
     try {
-      const fd = fs.openSync(lockPath, 'wx', 0o600)
-      fs.writeSync(fd, String(process.pid))
-      fs.closeSync(fd)
-      let released = false
-      return () => {
-        if (released) return
-        released = true
-        try { fs.unlinkSync(lockPath) } catch { /* already gone */ }
-      }
+      fs.mkdirSync(guard)
+      return true
     } catch (err) {
       if (err.code !== 'EEXIST') throw err
-      const holder = parseInt(fs.readFileSync(lockPath, 'utf8'), 10)
-      if (holder && pidAlive(holder)) throw new LockHeldError(`dev:spark is already running (pid ${holder}, lock ${lockPath})`)
-      fs.unlinkSync(lockPath) // stale
+      try {
+        if (Date.now() - fs.statSync(guard).mtimeMs > 10000) fs.rmdirSync(guard)
+      } catch { /* released meanwhile */ }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
     }
   }
-  throw new LockHeldError(`could not take the lock ${lockPath}`)
+  return false
+}
+
+/**
+ * Single-instance lock. The pid is written to a private temp file that is hard-linked into place, so the lock
+ * either does not exist or already holds its pid (no empty window). EEXIST means held. A lock with no readable
+ * pid is treated as held. A lock whose pid is gone is stale and is removed under a takeover guard.
+ */
+function acquireLock(lockPath) {
+  const unique = `${process.pid}.${crypto.randomBytes(6).toString('hex')}`
+  const tmp = `${lockPath}.${unique}.tmp`
+  fs.writeFileSync(tmp, String(process.pid), { mode: 0o600 })
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        fs.linkSync(tmp, lockPath)
+        let released = false
+        return () => {
+          if (released) return
+          released = true
+          try {
+            if (readPid(lockPath) === process.pid) fs.unlinkSync(lockPath)
+          } catch { /* already gone */ }
+        }
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err
+      }
+      let holder
+      try {
+        holder = readPid(lockPath)
+      } catch (err) {
+        if (err.code === 'ENOENT') continue // released meanwhile: try again
+        throw err
+      }
+      if (holder === null) throw new LockHeldError(`dev:spark lock ${lockPath} has no readable pid; delete it if no instance is running`)
+      if (pidAlive(holder)) throw new LockHeldError(`dev:spark is already running (pid ${holder}, lock ${lockPath})`)
+
+      // Stale: take over under a guard, so only one racer may remove the stale lock. The lock file is only ever
+      // removed here after its pid is re-read as dead under the guard, and a present lock cannot be replaced
+      // by anyone else meanwhile, so a live lock is never deleted.
+      const guard = `${lockPath}.takeover`
+      if (!takeGuard(guard)) continue // someone else is taking over: look again
+      try {
+        let current
+        try {
+          current = readPid(lockPath)
+        } catch (err) {
+          if (err.code !== 'ENOENT') throw err
+          continue
+        }
+        if (current === null || pidAlive(current)) {
+          throw new LockHeldError(`dev:spark is already running (pid ${current ?? 'unknown'}, lock ${lockPath})`)
+        }
+        fs.unlinkSync(lockPath)
+      } finally {
+        fs.rmdirSync(guard)
+      }
+    }
+    throw new LockHeldError(`could not take the lock ${lockPath}`)
+  } finally {
+    fs.unlinkSync(tmp)
+  }
 }
 
 /** Starts the fakes and returns the address overrides plus a stop(). OBS is real when `obsUrl` is given. */
@@ -152,7 +235,13 @@ async function main(argv = process.argv.slice(2)) {
     return 3
   }
 
-  const fakes = await startFakes({ obsUrl: opts.obs })
+  let fakes
+  try {
+    fakes = await startFakes({ obsUrl: opts.obs })
+  } catch (err) {
+    release()
+    throw err
+  }
   const stop = async () => {
     release()
     await fakes.stop().catch(() => {})

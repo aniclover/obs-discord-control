@@ -4,7 +4,7 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { spawn } = require('node:child_process')
+const { spawn, execFileSync } = require('node:child_process')
 const nconf = require('nconf')
 const devSpark = require('../dev-spark.cjs')
 const { ObsManager } = require('../obs.cjs')
@@ -75,12 +75,12 @@ describe('dev:spark', () => {
   describe('config path rules', () => {
     it('accepts a mode-600 file outside the worktree', () => {
       const file = writeConfig()
-      assert.equal(checkConfigPath(file), file)
+      assert.equal(checkConfigPath(file), fs.realpathSync(file))
     })
 
     it('accepts the secrets file name (the bot is one prod instance, so no name is refused)', () => {
       const file = writeConfig('obs-discord-control.config.yaml')
-      assert.equal(checkConfigPath(file), file)
+      assert.equal(checkConfigPath(file), fs.realpathSync(file))
     })
 
     it('refuses a config inside the worktree', () => {
@@ -91,6 +91,41 @@ describe('dev:spark', () => {
       } finally {
         fs.rmSync(inside)
       }
+    })
+
+    it('refuses a symlink outside the worktree that points at a file inside it', () => {
+      const repo = path.join(dir, 'repo')
+      fs.mkdirSync(repo)
+      const target = path.join(repo, 'config.yaml')
+      fs.writeFileSync(target, 'x: 1\n', { mode: 0o600 })
+      const link = path.join(dir, 'link.yaml')
+      fs.symlinkSync(target, link)
+      assert.throws(() => checkConfigPath(link, repo), /outside the worktree/)
+    })
+
+    it('does not mistake a sibling directory with a ".." prefix for the worktree', () => {
+      const repo = path.join(dir, 'repo')
+      fs.mkdirSync(repo)
+      const file = path.join(dir, '..x', 'cfg.yaml')
+      fs.mkdirSync(path.dirname(file))
+      fs.writeFileSync(file, 'x: 1\n', { mode: 0o600 })
+      assert.equal(checkConfigPath(file, repo), fs.realpathSync(file))
+    })
+
+    it('refuses a config inside any other worktree or checkout of this repo', () => {
+      const git = (cwd, ...args) => execFileSync('git', args, { cwd, stdio: 'pipe', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } })
+      const main = path.join(dir, 'main-checkout')
+      fs.mkdirSync(main)
+      git(main, 'init', '-q', '-b', 'main')
+      git(main, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init')
+      const other = path.join(dir, 'other-worktree')
+      git(main, 'worktree', 'add', '-q', other, '-b', 'other')
+      const inMain = path.join(main, 'config.yaml')
+      const inOther = path.join(other, 'config.yaml')
+      for (const file of [inMain, inOther]) fs.writeFileSync(file, 'x: 1\n', { mode: 0o600 })
+      // "this" worktree is the main checkout, so the other one is only found through `git worktree list`
+      assert.throws(() => checkConfigPath(inOther, main), /outside the worktree/)
+      assert.throws(() => checkConfigPath(inMain, other), /outside the worktree/)
     })
 
     it('refuses a config readable by group or others, and a missing one', () => {
@@ -108,6 +143,52 @@ describe('dev:spark', () => {
       release()
       assert.equal(fs.existsSync(lock), false)
       acquireLock(lock)()
+    })
+
+    it('treats a lock with no readable pid as held, not stale (the empty window of a half-written lock)', () => {
+      const lock = path.join(dir, 'lock')
+      fs.writeFileSync(lock, '')
+      assert.throws(() => acquireLock(lock), LockHeldError)
+      assert.equal(fs.existsSync(lock), true)
+    })
+
+    it('never exposes a lock without its pid: the file appears complete or not at all', () => {
+      const lock = path.join(dir, 'lock')
+      const release = acquireLock(lock)
+      assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid))
+      assert.deepEqual(fs.readdirSync(dir), ['lock']) // no temp files left behind
+      release()
+    })
+
+    it('release does not delete a lock that another instance now holds', () => {
+      const lock = path.join(dir, 'lock')
+      const release = acquireLock(lock)
+      fs.writeFileSync(lock, String(process.ppid)) // someone else's pid (alive: our parent)
+      release()
+      assert.equal(fs.readFileSync(lock, 'utf8'), String(process.ppid))
+    })
+
+    it('racing starts on a stale lock: exactly one wins, in every round', async () => {
+      const lib = path.join(__dirname, '..', 'dev-spark.cjs')
+      const script = `const {acquireLock}=require(${JSON.stringify(lib)});` +
+        `const go=Number(process.argv[2]);while(Date.now()<go){}` +
+        `try{acquireLock(process.argv[1]);console.log('WON');setTimeout(()=>process.exit(0),400)}` +
+        `catch(e){console.log('HELD');process.exit(0)}`
+      for (let round = 0; round < 8; round++) {
+        const lock = path.join(dir, `race-${round}`)
+        fs.writeFileSync(lock, '2147483646') // stale: no such pid
+        const go = Date.now() + 400 // all children spin until the same instant
+        const children = Array.from({ length: 6 }, () => {
+          const child = spawn(process.execPath, ['-e', script, lock, String(go)], { stdio: ['ignore', 'pipe', 'inherit'] })
+          child.out = ''
+          child.stdout.on('data', (d) => { child.out += d })
+          child.done = new Promise((resolve) => child.on('exit', resolve))
+          return child
+        })
+        await Promise.all(children.map((c) => c.done))
+        const winners = children.filter((c) => c.out.includes('WON')).length
+        assert.equal(winners, 1, `round ${round}: ${winners} instances got the lock`)
+      }
     })
 
     it('takes over a lock whose process is gone', () => {
