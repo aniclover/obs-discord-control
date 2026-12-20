@@ -286,3 +286,62 @@ test('main() calls restoreState with its snapshots after a step throws, and exit
   assert.ok(lines.some((line) => /PASS  faders and mutes restored/.test(line)))
   assert.strictEqual(exitCode, 1)
 })
+
+test('#17 main() refuses when program and preview are the same scene, before it writes anything', async () => {
+  const managerCalls = []
+  const manager = {
+    isConnected: true,
+    programSceneName: 'Scene A',
+    previewSceneName: 'Scene A',
+    programSources: [{ sourceName: 'REC 1', dB: -10 }],
+    previewSources: [{ sourceName: 'REC 1', dB: -10 }],
+    transitionTargetDB: -12.5,
+    transitionCrossfadeDurationSecs: 0.1,
+    transitionVisualDelaySecs: 0,
+    obs: {
+      reidentify: async () => {},
+      async call(name, args) {
+        managerCalls.push({ name, ...args })
+        if (name === 'GetStudioModeEnabled') return { studioModeEnabled: true }
+        throw new Error(`unexpected call ${name}`)
+      }
+    }
+  }
+  const client = {
+    async connect() {},
+    async call(name) {
+      if (name === 'GetSceneItemList') return { sceneItems: [] }
+      return {}
+    },
+    async disconnect() {}
+  }
+  const restores = []
+  const lines = []
+  const log = console.log
+  console.log = (line) => lines.push(line)
+  let exitCode
+  try {
+    await main({
+      env: { OBS_HUB_WS_ADDRESS: 'ws://stub:4455' },
+      client,
+      createManager: () => manager,
+      restore: async (args) => { restores.push(args); return [] },
+      exit: (code) => { exitCode = code }
+    })
+  } finally {
+    console.log = log
+  }
+  for (let i = 0; i < 50 && exitCode === undefined; i++) await new Promise((r) => setTimeout(r, 10))
+  const refusal = lines.find((line) => /^FAIL  precondition/.test(line))
+  assert.ok(refusal, lines.join('\n'))
+  assert.match(refusal, /"Scene A"/)
+  assert.match(refusal, /preview scene with a different media source/)
+  assert.strictEqual(exitCode, 1)
+  // No write to OBS: only reads, and nothing the check would restore was ever recorded.
+  assert.deepStrictEqual(managerCalls.map((c) => c.name), ['GetStudioModeEnabled'])
+  assert.strictEqual(restores.length, 1)
+  assert.strictEqual(restores[0].originals, null)
+  assert.strictEqual(restores[0].levels, null)
+  assert.strictEqual(restores[0].media, null)
+  assert.ok(!lines.some((line) => /^PASS  (full transition|outgoing)/.test(line)))
+})
