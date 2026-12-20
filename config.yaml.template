@@ -10,3 +10,9 @@ tt_transition_direction: advance
 
 # Whether a transition also triggers the timetable advance (true | false). Defaults to true.
 transition_advance_enabled: true
+
+# Blur (optional). Size the built-in Scaling filter named "Blur" is created with by /obs blur_setup.
+blur_width: 96
+blur_height: 54
+# Where the on/off state is kept across restarts. Defaults to blur-state.json.
+# blur_state_file: blur-state.json
