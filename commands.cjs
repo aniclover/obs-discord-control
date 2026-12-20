@@ -24,9 +24,9 @@ const commands = [
         .setDescription('Blur the program picture on or off')
         .addStringOption(option =>
           option.setName('state')
-            .setDescription('on or off')
+            .setDescription('on or off holds until auto or the next scene; auto follows the copyright watch')
             .setRequired(true)
-            .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' })))
+            .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }, { name: 'auto', value: 'auto' })))
     .addSubcommand(subcommand =>
       subcommand
         .setName('blur_setup')
@@ -229,7 +229,7 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'}\`` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'} (${this.obs.blurSource})\`` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
@@ -270,20 +270,24 @@ module.exports.CommandManager = class {
   }
 
   /**
-   * Shared by the Blur button (on === null: toggle) and /obs blur.
+   * Shared by the Blur button (on === null: toggle) and /obs blur (on: true | false | 'auto').
    * Posts who did it in the control channel.
    */
   async #blur(interaction, on) {
     try {
-      const result = on === null ? await this.obs.toggleBlur() : await this.obs.setBlur(on)
-      let text = `${this.#who(interaction)} turned blur ${result.on ? 'on' : 'off'}.`
-      if (result.missing.length > 0) {
+      let result
+      if (on === 'auto') result = await this.obs.releaseBlurHold()
+      else result = on === null ? await this.obs.toggleBlur() : await this.obs.setBlur(on)
+      let text = on === 'auto'
+        ? `${this.#who(interaction)} set blur to auto (now ${this.obs.blurOn ? 'on' : 'off'}).`
+        : `${this.#who(interaction)} turned blur ${result.on ? 'on' : 'off'}.`
+      if (result?.missing?.length > 0) {
         text += ` No Blur filter on: ${result.missing.join(', ')} (run /obs blur_setup).`
       }
       await this.#post(text)
     } catch (err) {
       console.log('Blur failed: '+err)
-      await this.#post(`${this.#who(interaction)} tried to turn blur ${on === null ? 'on/off' : on ? 'on' : 'off'}, but the switch failed (blur is ${this.obs.blurOn ? 'on' : 'off'}): ${err.message}`).catch(() => {})
+      await this.#post(`${this.#who(interaction)} tried to turn blur ${on === null ? 'on/off' : on === 'auto' ? 'auto' : on ? 'on' : 'off'}, but the switch failed (blur is ${this.obs.blurOn ? 'on' : 'off'}): ${err.message}`).catch(() => {})
     }
   }
 
@@ -390,7 +394,10 @@ module.exports.CommandManager = class {
           break;
         case "blur":
           await interaction.reply({ content: "Blur: "+interaction.options.getString('state'), ephemeral: true });
-          this.#blur(interaction, interaction.options.getString('state') === 'on');
+          {
+            const state = interaction.options.getString('state')
+            this.#blur(interaction, state === 'auto' ? 'auto' : state === 'on');
+          }
           break;
         case "blur_setup":
           this.#blurSetup(interaction);
@@ -458,6 +465,11 @@ module.exports.CommandManager = class {
     this.channel = channel;
     this.#ready = true;
     this.#newStatusBox();
+  }
+
+  /** Post a line in the control channel (for the cover watcher). */
+  announce(text) {
+    return this.#post(text)
   }
 
   priorityUpdate() {

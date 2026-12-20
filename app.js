@@ -16,6 +16,9 @@ const { CommandManager } = require('./commands.cjs')
 const commands = new CommandManager(nconf, obs, srs)
 
 
+const { CoverWatcher } = require('./cover.cjs')
+const cover = new CoverWatcher(nconf, obs, text => commands.announce(text))
+
 const { Client, GatewayIntentBits } = require('discord.js')
 const BOT_TOKEN = nconf.get('discord_bot_token')
 const CHANNEL_ID = nconf.get('control_channel_id')
@@ -30,6 +33,7 @@ client.on('clientReady', async () => {
   let channel = await client.channels.fetch(CHANNEL_ID)
   console.log(`Logged in as ${client.user.tag}!`);
   commands.ready(channel)
+  cover.start()
 });
 
 client.on('interactionCreate', async interaction => {

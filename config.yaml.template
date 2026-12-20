@@ -16,3 +16,10 @@ blur_width: 96
 blur_height: 54
 # Where the on/off state is kept across restarts. Defaults to blur-state.json.
 # blur_state_file: blur-state.json
+
+# Copyright watch (optional). With a URL set, the bot polls it and drives the blur switch from the
+# answer {cover, since, checkedAt, stale}. Without one, blur is manual only.
+unison_cover_url: https://app.example.invalid/api/cover.json
+unison_cover_token: replace-with-cover-token
+# Seconds between polls. Defaults to 5.
+# cover_poll_secs: 5
