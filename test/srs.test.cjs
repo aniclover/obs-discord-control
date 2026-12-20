@@ -41,12 +41,13 @@ describe('SrsManager against a fake SRS HTTP API', () => {
     newManager()
     await waitFor(() => updates >= 1, { message: 'priority update' })
 
-    assert.deepEqual(manager.streams.map((s) => [s.app, s.key]), [['live', 'stream-a'], ['backup', 'stream-b']])
-    assert.equal(manager.streams[0].link, 'https://aniclover.com/vlc?url=rtmp://lb.aniclover.com/live/stream-a')
+    // Sorted by app (#16): "backup" before "live", although SRS listed "live" first
+    assert.deepEqual(manager.streams.map((s) => [s.app, s.key]), [['backup', 'stream-b'], ['live', 'stream-a']])
+    assert.equal(manager.streams[1].link, 'https://aniclover.com/vlc?url=rtmp://lb.aniclover.com/live/stream-a')
     assert.equal(
       manager.streamListMsg,
-      '[live/stream-a](https://aniclover.com/vlc?url=rtmp://lb.aniclover.com/live/stream-a)\n' +
-      '[backup/stream-b](https://aniclover.com/vlc?url=rtmp://lb.aniclover.com/backup/stream-b)\n'
+      '[backup/stream-b](https://aniclover.com/vlc?url=rtmp://lb.aniclover.com/backup/stream-b)\n' +
+      '[live/stream-a](https://aniclover.com/vlc?url=rtmp://lb.aniclover.com/live/stream-a)\n'
     )
 
     // Identical responses on later polls do not notify again
