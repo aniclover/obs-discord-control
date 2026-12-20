@@ -266,11 +266,19 @@ async function restoreState({ manager, originals, levels, media, sceneItems, cli
   return steps
 }
 
-async function main() {
-  const address = process.env.OBS_HUB_WS_ADDRESS
+// The arguments are for tests: a stub client and manager, a spy for the restore, and an exit that returns.
+async function main({
+  env = process.env,
+  client = new OBSWebSocket(),
+  createManager = (nconf) => new ObsManager(nconf, null),
+  restore = restoreState,
+  exit = (code) => { process.exitCode = code; process.exit(code) }
+} = {}) {
+  const address = env.OBS_HUB_WS_ADDRESS
   if (!address) {
     console.log('FAIL  configuration  — OBS_HUB_WS_ADDRESS is required (see README.md)')
-    process.exit(2)
+    exit(2)
+    return
   }
 
   const checks = []
@@ -280,10 +288,9 @@ async function main() {
     return ok
   }
 
-  const password = process.env.OBS_HUB_WS_PASSWORD
+  const password = env.OBS_HUB_WS_PASSWORD
 
   // The "RTMP All" snapshot has to come before ObsManager: its first connect disables every item there.
-  const client = new OBSWebSocket()
   let rtmpAll = null
   try {
     await client.connect(address, password)
@@ -291,7 +298,8 @@ async function main() {
   } catch (err) {
     console.log(`FAIL  connected over obs-websocket  — ${err?.message ?? err}`)
     console.log('RESULT: FAIL (0/1 steps)')
-    process.exit(1)
+    exit(1)
+    return
   }
 
   const config = {
@@ -302,7 +310,7 @@ async function main() {
   }
   const nconf = { get: (key) => config[key] }
 
-  const manager = new ObsManager(nconf, null)
+  const manager = createManager(nconf)
   const commands = new CommandManager(nconf, manager, { streamListMsg: '' })
 
   // The buttons do not need Discord: the status box writes to this stub.
@@ -424,7 +432,7 @@ async function main() {
     check('check ran without an exception', false, err?.message ?? String(err))
   } finally {
     try {
-      for (const step of await restoreState({
+      for (const step of await restore({
         manager,
         originals,
         levels,
@@ -442,10 +450,10 @@ async function main() {
 
     const failed = checks.filter((ok) => !ok).length
     console.log(`RESULT: ${failed === 0 ? 'PASS' : 'FAIL'} (${checks.length - failed}/${checks.length} steps)`)
-    process.exitCode = failed === 0 ? 0 : 1
+    const code = failed === 0 ? 0 : 1
     // Flush the output when stdout is a pipe, then leave the timers behind.
-    process.stdout.write('', () => process.exit(process.exitCode))
-    setTimeout(() => process.exit(process.exitCode), 5000).unref()
+    process.stdout.write('', () => exit(code))
+    setTimeout(() => exit(code), 5000).unref()
   }
 }
 
@@ -459,7 +467,8 @@ module.exports = {
   meterWindow,
   envNumber,
   isLevel,
-  restoreState
+  restoreState,
+  main
 }
 
 if (require.main === module) {
