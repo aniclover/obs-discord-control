@@ -5,6 +5,7 @@
   "main": "app.js",
   "scripts": {
     "start": "node app.js",
+    "dev:spark": "node dev-spark.cjs",
     "test": "node --test --test-force-exit \"*.test.cjs\" \"test/**/*.test.cjs\""
   },
   "author": "",
