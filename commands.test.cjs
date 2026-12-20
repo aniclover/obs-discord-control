@@ -92,3 +92,29 @@ test('#7 a program nudge that did not happen tells the presser, privately', asyn
   assert.deepStrictEqual(await press(commands, 'progSofter'), [{ content: 'Program source is already at -inf.', ephemeral: true }])
   assert.deepStrictEqual(await press(commands, 'progLouder'), [])
 })
+
+function listScenes(commands) {
+  return new Promise((resolve) => {
+    commands.interact({
+      isCommand: () => true,
+      isButton: () => false,
+      isStringSelectMenu: () => false,
+      commandName: 'obs',
+      options: { getSubcommand: () => 'list_scenes' },
+      reply: (text) => resolve(text)
+    })
+  })
+}
+
+test('#15 /obs list_scenes prints each sceneName', async () => {
+  const commands = manager(fakeObs({
+    fetchSceneList: async () => [{ sceneName: 'Scene A', sceneIndex: 1 }, { sceneName: 'Scene B', sceneIndex: 0 }]
+  }))
+  assert.strictEqual(await listScenes(commands), 'Scene A\nScene B\n')
+})
+
+test('#15 /obs list_scenes says OBS is not connected instead of throwing', async () => {
+  // ObsManager.fetchSceneList returns undefined while disconnected.
+  const commands = manager(fakeObs({ isConnected: false, fetchSceneList: async () => undefined }))
+  assert.strictEqual(await listScenes(commands), 'OBS is not connected.')
+})
