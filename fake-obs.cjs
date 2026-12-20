@@ -70,6 +70,9 @@ class FakeObs extends EventEmitter {
       case 'GetCurrentPreviewScene': return { currentPreviewSceneName: this.preview }
       case 'SetCurrentProgramScene': this.program = data.sceneName; return {}
       case 'SetCurrentPreviewScene': this.preview = data.sceneName; return {}
+      case 'GetInputVolume': return { inputVolumeDb: -10 }
+      case 'GetInputMute': return { inputMuted: false }
+      case 'GetInputSettings': return { inputSettings: { is_local_file: false } }
       case 'GetStreamStatus': return { outputActive: this.streaming }
       case 'GetRecordStatus': return { outputActive: this.recording }
       case 'GetSourceFilterList':

@@ -44,4 +44,8 @@ client.on('interactionCreate', async interaction => {
   commands.interact(interaction);
 });
 
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => { cover.stop(); process.exit(0) })
+}
+
 client.login(BOT_TOKEN)

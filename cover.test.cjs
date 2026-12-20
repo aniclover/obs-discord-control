@@ -10,6 +10,7 @@ const { FakeCover } = require('./fake-cover.cjs')
 
 const OFF = { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false }
 const ON_A = { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false }
+const { mock } = require('node:test')
 const tick = (ms = 20) => new Promise(r => setTimeout(r, ms))
 
 async function setup(cfg = {}, { url = true, saved = null } = {}) {
@@ -258,4 +259,128 @@ test('without a cover url the old startup rule stands: off unless saved manual o
   fake.filters['RTMP 2'].Blur = true
   await m.reconcileBlur()
   assert.deepEqual(fake.enabled(), OFF)
+})
+
+const unreachable = posts => posts.filter(p => /unreachable/.test(p))
+
+test('a token the HTTP client rejects never reaches the channel or the log', async () => {
+  const logs = []
+  const spy = mock.method(console, 'log', (...a) => logs.push(a.join(' ')))
+  try {
+    for (const token of ['SECRET\nTOKEN123', 'SECRET\u20acTOKEN123']) {
+      const { w, posts } = await setup({ unison_cover_token: token })
+      await w.poll()
+      assert.equal(unreachable(posts).length, 1)
+      assert.ok(![...posts, ...logs].some(l => /SECRET|TOKEN123/.test(l)), 'token text leaked')
+    }
+  } finally { spy.mock.restore() }
+})
+
+test('a hung request is aborted by the timeout and counts as an outage', async () => {
+  const { m, w, endpoint, posts } = await setup({ cover_timeout_secs: 0.05 })
+  endpoint.delayMs = 400
+  endpoint.set({ cover: true })
+  const t0 = Date.now()
+  await w.poll()
+  assert.ok(Date.now() - t0 < 300, 'poll returned at the timeout, not at the answer')
+  assert.equal(m.blurOn, false)
+  assert.equal(unreachable(posts).length, 1)
+  assert.match(posts[0], /timed out/)
+})
+
+test('a slow endpoint never has two requests in flight', async () => {
+  const { w, endpoint } = await setup({ cover_poll_secs: 0.01, cover_timeout_secs: 1 })
+  endpoint.delayMs = 60
+  w.start()
+  await tick(300)
+  w.stop()
+  assert.ok(endpoint.requests.length >= 2)
+  assert.equal(endpoint.maxInFlight, 1)
+})
+
+test('stop() mid-poll reschedules nothing and applies nothing', async () => {
+  const { m, fake, w, endpoint } = await setup({ cover_poll_secs: 0.01, cover_timeout_secs: 1 })
+  endpoint.delayMs = 60
+  endpoint.set({ cover: true })
+  w.start()
+  await tick(30) // request in flight
+  w.stop()
+  await tick(200)
+  assert.equal(endpoint.requests.length, 1)
+  assert.equal(m.blurOn, false)
+  assert.equal(fake.count('SetSourceFilterEnabled'), 0)
+})
+
+test('a malformed answer and a non-2xx with a JSON body are outages that change nothing', async () => {
+  const { m, w, endpoint, posts } = await setup()
+  await m.setBlur(true, 'auto')
+  endpoint.set({ cover: false })
+  endpoint.raw = JSON.stringify({ cover: 'no', stale: false })
+  await w.poll()
+  assert.equal(m.blurOn, true)
+  endpoint.raw = null
+  endpoint.status = 503
+  await w.poll()
+  assert.equal(m.blurOn, true, 'a 503 carrying cover:false is not an answer')
+  assert.equal(unreachable(posts).length, 1)
+})
+
+test('the watch posts when it switches blur, and not when nothing changes', async () => {
+  const { w, endpoint, posts } = await setup()
+  endpoint.set({ cover: true })
+  await w.poll(); await w.poll()
+  assert.deepEqual(posts, ['Blur turned on by the copyright watch.'])
+  endpoint.set({ cover: false })
+  await w.poll()
+  assert.equal(posts.length, 2)
+  assert.match(posts[1], /turned off/)
+})
+
+test('a state file from before the cover (no source) is read as manual', async () => {
+  const { m, fake } = await setup({}, { saved: { on: true, scene: 'Scene A' } })
+  m.isConnected = true
+  await m.reconcileBlur() // endpoint answers cover:false later; a manual on must hold
+  assert.equal(m.blurSource, 'manual')
+  assert.deepEqual(fake.enabled(), ON_A)
+})
+
+test('a press that joins an in-flight automatic switch takes the hold', async () => {
+  const { m, fake, stateFile } = await setup()
+  fake.delayMs = 5
+  const auto = m.setBlur(true, 'auto')
+  await tick(2)
+  const press = m.setBlur(true) // manual, same target, joins
+  await Promise.all([auto, press])
+  assert.equal(m.blurSource, 'manual')
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).source, 'manual')
+})
+
+test('auto does not act while OBS is still reconciling after a connect', async () => {
+  // The real connect path, with the reconnect timer driven by hand.
+  mock.timers.enable({ apis: ['setInterval'] })
+  try {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-'))
+    const stateFile = path.join(dir, 'state.json')
+    fs.writeFileSync(stateFile, JSON.stringify({ on: false, scene: 'Scene A', source: 'manual' }))
+    const endpoint = new FakeCover()
+    await endpoint.listen()
+    test.after(() => endpoint.close())
+    const conf = { blur_state_file: stateFile, unison_cover_url: endpoint.url, unison_cover_token: 'test-token' }
+    const fake = new FakeObs()
+    fake.connect = async () => {}
+    fake.disconnect = () => {}
+    const m = new ObsManager({ get: k => conf[k] }, null, { client: fake })
+    const w = new CoverWatcher({ get: k => conf[k] }, m, async () => {})
+    endpoint.set({ cover: true })
+    fake.delayMs = 15
+    mock.timers.tick(5000) // reconnect fires; connect resolves; onOBSConnected starts
+    await tick(10)
+    assert.equal(m.isConnected, true)
+    m.programSceneName = 'Scene A' // as if the connect had got that far
+    await w.poll() // lands mid-connect, before reconcile: must not switch blur on
+    assert.equal(fake.count('SetSourceFilterEnabled'), 0)
+    await tick(400) // connect finishes and reconciles
+    assert.deepEqual(fake.enabled(), OFF)
+    assert.equal(m.blurSource, 'manual')
+  } finally { mock.timers.reset() }
 })

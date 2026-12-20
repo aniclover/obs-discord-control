@@ -1,16 +1,18 @@
 // Polls the app's cover endpoint and hands its answer to the blur switch (ObsManager.setCoverState).
 // The cover never touches OBS itself: it only calls setBlur through the manager.
 
-const REQUEST_TIMEOUT_MS = 4000
+const DEFAULT_TIMEOUT_SECS = 4
 
 module.exports.CoverWatcher = class {
   #url
   #token
   #intervalMs
+  #timeoutMs
   #obs
   #post
   #timer = null
   #running = false
+  #started = false
   #stale = false
   #outage = false
 
@@ -23,6 +25,7 @@ module.exports.CoverWatcher = class {
     this.#url = nconf.get('unison_cover_url') || null
     this.#token = nconf.get('unison_cover_token') || ''
     this.#intervalMs = (Number(nconf.get('cover_poll_secs')) || 5) * 1000
+    this.#timeoutMs = (Number(nconf.get('cover_timeout_secs')) || DEFAULT_TIMEOUT_SECS) * 1000
     this.#obs = obs
     this.#post = post
     obs.coverConfigured = !!this.#url
@@ -33,6 +36,7 @@ module.exports.CoverWatcher = class {
   start() {
     if (!this.#url || this.#running) return
     this.#running = true
+    this.#started = true
     const loop = async () => {
       await this.poll()
       if (this.#running) this.#timer = setTimeout(loop, this.#intervalMs)
@@ -52,20 +56,29 @@ module.exports.CoverWatcher = class {
   /** One poll. Never throws. */
   async poll() {
     if (!this.#url) return
+    // Failure text is fixed or a status code: never an error message, which can echo the token.
     let body
+    let failure = null
     try {
       const res = await fetch(this.#url, {
         headers: { Authorization: `Bearer ${this.#token}` },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+        signal: AbortSignal.timeout(this.#timeoutMs)
       })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      body = await res.json()
-      if (typeof body.cover !== 'boolean') throw new Error('unexpected answer')
+      if (!res.ok) {
+        failure = `HTTP ${res.status}`
+      } else {
+        body = await res.json()
+        if (typeof body?.cover !== 'boolean') failure = 'unexpected answer'
+      }
     } catch (err) {
-      console.log('Cover poll failed: '+err.message)
+      failure = err?.name === 'TimeoutError' ? 'timed out' : 'no answer'
+    }
+    if (this.#started && !this.#running) return // stopped mid-poll: act on nothing
+    if (failure) {
+      console.log('Cover poll failed: '+failure)
       if (!this.#outage) {
         this.#outage = true
-        await this.#say(`Copyright watch unreachable (${err.message}); blur stays as it is.`)
+        await this.#say(`Copyright watch unreachable (${failure}); blur stays as it is.`)
       }
       return
     }
