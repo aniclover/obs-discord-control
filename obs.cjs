@@ -1,4 +1,10 @@
 const OBSWebSocket = require('obs-websocket-js').default
+const fs = require('fs')
+
+const BLUR_FILTER_NAME = 'Blur'
+const BLUR_FILTER_KIND = 'scale_filter'
+const RTMP_ALL_SCENE = 'RTMP All'
+const OBS_RESOURCE_NOT_FOUND = 600
 
 const RECONNECT_INTERVAL_MS = 5000
 
@@ -53,6 +59,184 @@ module.exports.ObsManager = class {
   #lastPriorityUpdateTS = 0
   #ttTransitionDirection = "none"
   #transitionAdvanceEnabled = true
+
+  // Blur: one switch for the program picture. blurOn is the committed state.
+  blurOn = false
+  blurScene = null
+  #blurResolution = '96x54'
+  #blurStateFile = 'blur-state.json'
+  #blurInFlight = null
+  #blurInFlightTarget = null
+
+  /**
+   * Media sources listed under "RTMP All". Read on every call so sources added
+   * or renamed mid-show are picked up. A failure propagates: an empty list
+   * would let a switch claim success without touching any filter.
+   */
+  async #listBlurSources() {
+    const resp = await this.obs.call('GetSceneItemList', {sceneName: RTMP_ALL_SCENE})
+    return [...new Set(resp.sceneItems.filter(s => s.inputKind === 'ffmpeg_source').map(s => s.sourceName))]
+  }
+
+  #saveBlurState(on, scene) {
+    try {
+      fs.writeFileSync(this.#blurStateFile, JSON.stringify({on, scene}))
+    } catch (err) {
+      console.log('Could not save blur state: '+err)
+    }
+  }
+
+  #loadBlurState() {
+    try {
+      return JSON.parse(fs.readFileSync(this.#blurStateFile, 'utf8'))
+    } catch (err) {
+      return {on: false, scene: null}
+    }
+  }
+
+  /**
+   * The one blur switch. On: Blur filter enabled on the media sources of the
+   * program scene, disabled on every other listed source. Off: disabled on all.
+   * Requests that agree with the switch in flight share it; others queue behind it.
+   * Resolves to {on, missing} where missing names sources without a Blur filter.
+   */
+  async setBlur(on) {
+    on = !!on
+    if (!this.isConnected) return {on: this.blurOn, missing: []}
+
+    while (this.#blurInFlight) {
+      if (this.#blurInFlightTarget === on) return this.#blurInFlight
+      await this.#blurInFlight.catch(() => {})
+    }
+
+    this.#blurInFlightTarget = on
+    const run = this.#applyBlur(on).finally(() => {
+      this.#blurInFlight = null
+      this.#blurInFlightTarget = null
+    })
+    this.#blurInFlight = run
+    return run
+  }
+
+  /** Toggle from the committed state, so repeated presses during a switch give one switch. */
+  async toggleBlur() {
+    return this.setBlur(!this.blurOn)
+  }
+
+  async #applyBlur(on) {
+    const listed = await this.#listBlurSources()
+    const scene = this.programSceneName
+    let inProgram = new Set()
+    if (on) {
+      const resp = await this.obs.call('GetSceneItemList', {sceneName: scene})
+      inProgram = new Set(resp.sceneItems
+        .filter(s => s.inputKind === 'ffmpeg_source')
+        .map(s => s.sourceName))
+    } else {
+      // Off is saved first: a crash half-way must not leave a saved "on".
+      // blurOn itself only changes once every filter is off, so the toggle
+      // target stays stable while the switch is in flight.
+      this.#saveBlurState(false, null)
+    }
+
+    const results = await Promise.allSettled(listed.map(name =>
+      this.obs.call('SetSourceFilterEnabled', {
+        sourceName: name,
+        filterName: BLUR_FILTER_NAME,
+        filterEnabled: on && inProgram.has(name)
+      })))
+    const missing = []
+    let failure = null
+    results.forEach((r, i) => {
+      if (r.status === 'fulfilled') return
+      if (r.reason?.code === OBS_RESOURCE_NOT_FOUND) {
+        console.log(`No Blur filter on ${listed[i]}`)
+        missing.push(listed[i])
+      } else {
+        failure = failure ?? r.reason
+      }
+    })
+
+    if (failure) {
+      if (on) {
+        // Part-way ON: put everything back off, best effort, and do not report on.
+        await Promise.allSettled(listed.map(name =>
+          this.obs.call('SetSourceFilterEnabled', {sourceName: name, filterName: BLUR_FILTER_NAME, filterEnabled: false})))
+        this.blurOn = false
+        this.blurScene = null
+        this.#saveBlurState(false, null)
+      } else {
+        // Part-way OFF: some filters may still be on. Stay "on" so a press retries.
+        this.#saveBlurState(this.blurOn, this.blurScene)
+      }
+      throw failure
+    }
+
+    this.blurOn = on
+    this.blurScene = on ? scene : null
+    this.#saveBlurState(this.blurOn, this.blurScene)
+    this.#priorityUpdate()
+    return {on: this.blurOn, missing}
+  }
+
+  /** Manual blur belongs to the scene it was pressed on: end it once a transition lands elsewhere. */
+  async #onTransitionEnded() {
+    if (this.#blurInFlight) await this.#blurInFlight.catch(() => {})
+    if (!this.blurOn) return
+    try {
+      const cur = await this.obs.call('GetCurrentProgramScene')
+      if (cur.currentProgramSceneName !== this.blurScene) {
+        await this.setBlur(false)
+      }
+    } catch (err) {
+      console.log('Blur transition check failed: '+err)
+    }
+  }
+
+  /** On connect: all Blur filters off unless the saved state says on for the current program scene. */
+  async reconcileBlur() {
+    const saved = this.#loadBlurState()
+    await this.setBlur(saved.on && saved.scene === this.programSceneName)
+  }
+
+  /**
+   * Create the Blur filter (disabled) on each listed source that lacks it.
+   * Refuses while streaming. Reports scene items without a bounding box.
+   */
+  async blurSetup() {
+    if (!this.isConnected) return {refused: 'OBS is not connected.'}
+    const status = await this.obs.call('GetStreamStatus')
+    if (status.outputActive) return {refused: 'Refusing while the stream is active.'}
+
+    const listed = await this.#listBlurSources()
+    const created = []
+    for (const name of listed) {
+      const list = await this.obs.call('GetSourceFilterList', {sourceName: name})
+      if (list.filters.some(f => f.filterName === BLUR_FILTER_NAME)) continue
+      await this.obs.call('CreateSourceFilter', {
+        sourceName: name,
+        filterName: BLUR_FILTER_NAME,
+        filterKind: BLUR_FILTER_KIND,
+        filterSettings: {resolution: this.#blurResolution, sampling: 'bilinear'}
+      })
+      await this.obs.call('SetSourceFilterEnabled', {sourceName: name, filterName: BLUR_FILTER_NAME, filterEnabled: false})
+      created.push(name)
+    }
+
+    const noBounds = []
+    const listedSet = new Set(listed)
+    const scenes = await this.fetchSceneList()
+    for (const scene of scenes) {
+      if (scene.sceneName === RTMP_ALL_SCENE) continue
+      const resp = await this.obs.call('GetSceneItemList', {sceneName: scene.sceneName})
+      for (const item of resp.sceneItems) {
+        if (listedSet.has(item.sourceName) && item.sceneItemTransform?.boundsType === 'OBS_BOUNDS_NONE') {
+          noBounds.push({scene: scene.sceneName, source: item.sourceName})
+        }
+      }
+    }
+    return {created, noBounds}
+  }
 
   async fetchSceneList() {
     if (!this.isConnected) return;
@@ -379,14 +563,22 @@ module.exports.ObsManager = class {
     }
   }
 
-  constructor(nconf, priorityUpdateFunc) {
+  constructor(nconf, priorityUpdateFunc, options = {}) {
+    // options.client / options.autoConnect exist so tests can inject a fake OBS client
+    if (options.client) this.obs = options.client
+    const blurWidth = nconf.get('blur_width') || 96
+    const blurHeight = nconf.get('blur_height') || 54
+    this.#blurResolution = `${blurWidth}x${blurHeight}`
+    this.#blurStateFile = nconf.get('blur_state_file') || 'blur-state.json'
     this.obsAddress = nconf.get('obs_hub_ws_address')
     this.obsPassword = nconf.get('obs_hub_ws_password')
 
     this.#ttTransitionDirection = nconf.get('tt_transition_direction')
     // Defaults to true when unset, preserving the original behavior
     this.#transitionAdvanceEnabled = nconf.get('transition_advance_enabled') !== false
-    this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, RECONNECT_INTERVAL_MS)
+    if (options.autoConnect !== false) {
+      this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, RECONNECT_INTERVAL_MS)
+    }
     
     // this.obs.on('ConnectionOpened', () => { this.#onOBSConnected() })
     this.obs.on('ConnectionClosed', () => { this.#onOBSDisconnected() })
@@ -394,6 +586,7 @@ module.exports.ObsManager = class {
       await this.#updateProgramScene(data.sceneName);
       this.#priorityUpdate();
     })
+    this.obs.on('SceneTransitionEnded', () => { this.#onTransitionEnded() })
     this.obs.on('CurrentPreviewSceneChanged', async (data) => {
       await this.#updatePreviewScene(data.sceneName)
       this.#priorityUpdate()
@@ -586,6 +779,11 @@ module.exports.ObsManager = class {
       await this.#updatePreviewScene(previewScene.currentPreviewSceneName)
     } catch (err) {
       console.log(err);
+    }
+    try {
+      await this.reconcileBlur()
+    } catch (err) {
+      console.log('Blur reconcile failed; filters may be left on until the next connect or switch: '+err)
     }
     this.#priorityUpdate();
   }

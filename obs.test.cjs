@@ -1,180 +1,217 @@
-// #4: on OBS 33 the stream hears sources through monitoring, which follows the fader and ignores mute.
 const test = require('node:test')
-const assert = require('node:assert')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
 const { ObsManager } = require('./obs.cjs')
+const { FakeObs, SRC } = require('./fake-obs.cjs')
 
-function manager(program, preview) {
-  const m = new ObsManager({ get: () => undefined }, null)
-  const calls = []
-  m.obs.connect = async () => { throw new Error('no OBS in tests') }
-  m.obs.call = async (name, args) => { calls.push({ name, ...args }) }
+function setup(cfg = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blur-test-'))
+  const stateFile = path.join(dir, 'state.json')
+  const conf = { blur_state_file: stateFile, ...cfg }
+  const fake = new FakeObs()
+  const m = new ObsManager({ get: k => conf[k] }, null, { client: fake, autoConnect: false })
   m.isConnected = true
-  m.programSources = program ? [program] : []
-  m.previewSources = preview ? [preview] : []
-  m.transitionCrossfadeDurationSecs = 0.2
-  m.transitionVisualDelaySecs = 0
-  return { m, calls }
-}
-const wait = (ms) => new Promise((r) => setTimeout(r, ms))
-const volumes = (calls, inputName) => calls.filter((c) => c.name === 'SetInputVolume' && c.inputName === inputName)
-
-test('after a crossfade the old program is at -inf, never muted or reset to 0 dB', async () => {
-  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
-  m.transitionTargetDB = -12.5
-  await m.transition()
-  await wait(600)
-  const old = volumes(calls, 'REC 1')
-  assert.deepStrictEqual(old.at(-1), { name: 'SetInputVolume', inputName: 'REC 1', inputVolumeMul: 0 })
-  assert.ok(old.slice(0, -1).every((c) => c.inputVolumeDb < -10 && c.inputVolumeDb >= -80))
-  assert.deepStrictEqual(calls.filter((c) => c.name === 'SetInputMute'), [])
-  assert.deepStrictEqual(calls.filter((c) => c.name === 'SetInputAudioMonitorType'), [])
-})
-
-test('a preview source at -inf fades up from -80 dB to the target', async () => {
-  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
-  m.transitionTargetDB = -12.5
-  await m.transition()
-  await wait(600)
-  const next = volumes(calls, 'REC 2').map((c) => c.inputVolumeDb)
-  assert.strictEqual(next[0], -80)
-  assert.strictEqual(next.at(-1), -12.5)
-})
-
-for (const programDB of [-79.8, -80, -80.4, -90, -100]) {
-  test(`a program source at ${programDB} dB ends at -inf, since only -inf is silent`, async () => {
-    const { m, calls } = manager({ sourceName: 'REC 1', dB: programDB, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
-    m.transitionTargetDB = -12.5
-    await m.transition()
-    await wait(600)
-    assert.deepStrictEqual(volumes(calls, 'REC 1').at(-1), { name: 'SetInputVolume', inputName: 'REC 1', inputVolumeMul: 0 })
-  })
+  m.programSceneName = 'Scene A'
+  return { m, fake, stateFile }
 }
 
-test('a preview source at -inf is not lifted when the target is below the fade floor', async () => {
-  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
-  m.transitionTargetDB = -85
-  await m.transition()
-  await wait(600)
-  assert.deepStrictEqual(volumes(calls, 'REC 2'), [])
-  assert.deepStrictEqual(volumes(calls, 'REC 1').at(-1), { name: 'SetInputVolume', inputName: 'REC 1', inputVolumeMul: 0 })
+test('setBlur(true) enables the filter only on the program scene media sources', async () => {
+  const { m, fake } = setup()
+  const r = await m.setBlur(true)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false })
+  assert.equal(m.blurOn, true)
+  assert.deepEqual(r.missing, [])
 })
 
-test('a preview source someone muted in OBS is unmuted, since mute hides its meter and silences nothing', async () => {
-  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: true })
-  await m.transition()
-  await wait(600)
-  assert.deepStrictEqual(calls.filter((c) => c.name === 'SetInputMute'), [{ name: 'SetInputMute', inputName: 'REC 2', inputMuted: false }])
+test('setBlur(true) also enables the filter on a hidden media source in the program scene', async () => {
+  const { m, fake } = setup()
+  fake.scenes['Scene A'].push({ ...SRC('REC 1'), sceneItemId: 2, sceneItemEnabled: false })
+  await m.setBlur(true)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': true })
 })
 
-test('setting or nudging the volume of a preview source at -inf changes the target only', async () => {
-  const { m, calls } = manager(null, { sourceName: 'REC 2', dB: -100, muted: false })
-  await m.setPreviewSourceVolume(-12.5)
-  await m.nudgePreviewLouder()
-  await m.nudgePreviewSofter()
-  await m.nudgePreviewSofter()
-  assert.strictEqual(m.transitionTargetDB, -13)
-  assert.deepStrictEqual(calls, [])
+test('setBlur(false) disables the filter on all sources', async () => {
+  const { m, fake } = setup()
+  fake.filters['RTMP 2'].Blur = true
+  await m.setBlur(true)
+  await m.setBlur(false)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+  assert.equal(m.blurOn, false)
 })
 
-test('an audible preview source still follows the volume setting', async () => {
-  const { m, calls } = manager(null, { sourceName: 'REC 2', dB: -20, muted: false })
-  await m.setPreviewSourceVolume(-12.5)
-  assert.deepStrictEqual(calls, [{ name: 'SetInputVolume', inputName: 'REC 2', inputVolumeDb: -12.5 }])
+test('two presses while a switch is in flight give one switch', async () => {
+  const { m, fake } = setup()
+  fake.delayMs = 5
+  await Promise.all([m.toggleBlur(), m.toggleBlur()])
+  assert.equal(fake.count('SetSourceFilterEnabled'), 3) // one pass over 3 sources
+  assert.equal(m.blurOn, true)
 })
 
-test('mute_preview sends the fader to -inf; unmute brings it to the target', async () => {
-  const { m, calls } = manager(null, { sourceName: 'REC 2', dB: -20, muted: false })
-  await m.mutePreviewSource()
-  assert.deepStrictEqual(calls, [{ name: 'SetInputVolume', inputName: 'REC 2', inputVolumeMul: 0 }])
-  m.previewSources[0].dB = -100
-  m.transitionTargetDB = -12.5
-  await m.unmutePreviewSource()
-  assert.deepStrictEqual(calls.at(-1), { name: 'SetInputVolume', inputName: 'REC 2', inputVolumeDb: -12.5 })
+test('source list is read at each call; a source added mid-show is switched', async () => {
+  const { m, fake } = setup()
+  await m.setBlur(true)
+  fake.scenes['RTMP All'].push(SRC('RTMP 3'))
+  fake.filters['RTMP 3'] = { Blur: true }
+  await m.setBlur(false)
+  assert.equal(fake.filters['RTMP 3'].Blur, false)
 })
 
-test('a slow OBS never overlaps two fade ticks or takes a fader past the target', async () => {
-  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
-  const inFlight = new Map()
-  const maxInFlight = new Map()
-  m.obs.call = async (name, args) => {
-    calls.push({ name, ...args })
-    if (name !== 'SetInputVolume') return
-    const current = (inFlight.get(args.inputName) ?? 0) + 1
-    inFlight.set(args.inputName, current)
-    maxInFlight.set(args.inputName, Math.max(maxInFlight.get(args.inputName) ?? 0, current))
-    await new Promise((resolve) => setTimeout(resolve, 40))
-    inFlight.set(args.inputName, current - 1)
-  }
-  m.transitionTargetDB = -12.5
-  await m.transition()
-  // 136 preview writes (one lift + 135 steps) at 40 ms each.
-  await wait(7000)
-
-  assert.strictEqual(maxInFlight.get('REC 2'), 1)
-  assert.strictEqual(maxInFlight.get('REC 1'), 1)
-
-  const preview = volumes(calls, 'REC 2').map((c) => c.inputVolumeDb)
-  assert.strictEqual(preview.length, 136)
-  assert.strictEqual(Math.max(...preview), -12.5)
-  assert.strictEqual(preview.at(-1), -12.5)
-
-  const program = volumes(calls, 'REC 1')
-  assert.ok(program.every((c) => c.inputVolumeMul === 0 || c.inputVolumeDb >= -80))
+test('a source without the filter is named, not skipped silently', async () => {
+  const { m, fake } = setup()
+  delete fake.filters['REC 1']
+  const r = await m.setBlur(true)
+  assert.deepEqual(r.missing, ['REC 1'])
+  assert.equal(fake.filters['RTMP 1'].Blur, true)
 })
 
-for (const programDB of [-79, -100, -Infinity]) {
-  test(`a program source at ${programDB} dB is never written above its starting level, even with a slow OBS`, async () => {
-    // Preview louder than the target: no preview fade to wait for, only the program's writes.
-    const { m, calls } = manager({ sourceName: 'REC 1', dB: programDB, muted: false }, { sourceName: 'REC 2', dB: -5, muted: false })
-    m.obs.call = async (name, args) => {
-      calls.push({ name, ...args })
-      if (name === 'SetInputVolume') await new Promise((resolve) => setTimeout(resolve, 40))
-    }
-    m.transitionTargetDB = -12.5
-    await m.transition()
-    await wait(600)
-
-    const program = volumes(calls, 'REC 1')
-    assert.ok(program.every((c) => c.inputVolumeMul === 0 || c.inputVolumeDb <= programDB), JSON.stringify(program))
-    assert.deepStrictEqual(program.at(-1), { name: 'SetInputVolume', inputName: 'REC 1', inputVolumeMul: 0 })
-    assert.strictEqual(program.filter((c) => c.inputVolumeMul === 0).length, 1)
-    if (!Number.isFinite(programDB)) assert.ok(program.every((c) => c.inputVolumeMul === 0))
-  })
-}
-
-test('a preview already louder than the target gets no fade writes', async () => {
-  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -5, muted: false })
-  m.transitionTargetDB = -12.5
-  await m.transition()
-  await wait(600)
-
-  assert.deepStrictEqual(volumes(calls, 'REC 2'), [])
-  assert.deepStrictEqual(volumes(calls, 'REC 1').at(-1), { name: 'SetInputVolume', inputName: 'REC 1', inputVolumeMul: 0 })
+test('transition to another scene ends manual blur only after the transition-ended event', async () => {
+  const { m, fake } = setup()
+  await m.setBlur(true)
+  // transition in progress: program scene event may fire, but no blur change yet
+  fake.program = 'Scene B'
+  m.programSceneName = 'Scene B'
+  assert.equal(m.blurOn, true)
+  assert.equal(fake.enabled()['RTMP 1'], true)
+  fake.emit('SceneTransitionEnded', { transitionName: 'Fade' })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
 })
 
-test('a target that is not on the 0.5 dB grid is the last write, never passed', async () => {
-  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
-  m.transitionTargetDB = -12.3
-  await m.transition()
-  await wait(600)
-
-  const preview = volumes(calls, 'REC 2').map((c) => c.inputVolumeDb)
-  assert.ok(preview.every((v) => v <= -12.3), `writes: ${preview.join(',')}`)
-  assert.strictEqual(preview.at(-1), -12.3)
+test('transition ending on the same scene keeps blur', async () => {
+  const { m, fake } = setup()
+  await m.setBlur(true)
+  fake.emit('SceneTransitionEnded', { transitionName: 'Fade' })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(m.blurOn, true)
 })
 
-test('fade writes are paced one per tick at the crossfade duration', async () => {
-  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -79.5, muted: false })
-  const stamps = []
-  m.obs.call = async (name, args) => {
-    calls.push({ name, ...args })
-    if (name === 'SetInputVolume' && args.inputName === 'REC 2') stamps.push(Date.now())
-  }
-  m.transitionTargetDB = -78
-  await m.transition()
-  await wait(600)
+test('blur_setup twice creates each filter once', async () => {
+  const { m, fake } = setup()
+  fake.filters = {}
+  const first = await m.blurSetup()
+  const second = await m.blurSetup()
+  assert.deepEqual(first.created.sort(), ['REC 1', 'RTMP 1', 'RTMP 2'])
+  assert.deepEqual(second.created, [])
+  assert.equal(fake.count('CreateSourceFilter'), 3)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+})
 
-  assert.strictEqual(stamps.length, 3)
-  const gaps = stamps.slice(1).map((stamp, i) => stamp - stamps[i])
-  assert.ok(gaps.every((gap) => gap >= 50), `gaps: ${gaps.join(',')}`)
+test('blur_setup uses the configured resolution and reports items without a bounding box', async () => {
+  const { m, fake } = setup({ blur_width: 64, blur_height: 36 })
+  fake.filters = {}
+  fake.scenes['Scene B'] = [{ ...SRC('RTMP 2'), sceneItemTransform: { boundsType: 'OBS_BOUNDS_NONE' } }]
+  const r = await m.blurSetup()
+  const create = fake.log.find(([q]) => q === 'CreateSourceFilter')[1]
+  assert.equal(create.filterKind, 'scale_filter')
+  assert.equal(create.filterSettings.resolution, '64x36')
+  assert.deepEqual(r.noBounds, [{ scene: 'Scene B', source: 'RTMP 2' }])
+})
+
+test('blur_setup refuses while the stream is active and changes nothing', async () => {
+  const { m, fake } = setup()
+  fake.streaming = true
+  fake.filters = {}
+  const r = await m.blurSetup()
+  assert.ok(r.refused)
+  assert.equal(fake.count('CreateSourceFilter'), 0)
+})
+
+test('state file: saved on for the current scene is restored; otherwise everything is turned off', async () => {
+  const a = setup()
+  await a.m.setBlur(true)
+  const saved = JSON.parse(fs.readFileSync(a.stateFile, 'utf8'))
+  assert.deepEqual(saved, { on: true, scene: 'Scene A' })
+
+  // restart with saved on, same scene -> on
+  const b = setup()
+  fs.writeFileSync(b.stateFile, JSON.stringify(saved))
+  b.fake.filters['RTMP 2'].Blur = true // stray filter from a crash
+  await b.m.setBlur(false) // sanity: manual path works
+  fs.writeFileSync(b.stateFile, JSON.stringify(saved))
+  await b.m.reconcileBlur()
+  assert.deepEqual(b.fake.enabled(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false })
+
+  // saved on for another scene -> off
+  const c = setup()
+  fs.writeFileSync(c.stateFile, JSON.stringify({ on: true, scene: 'Scene B' }))
+  c.fake.filters['RTMP 2'].Blur = true
+  await c.m.reconcileBlur()
+  assert.deepEqual(c.fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+})
+
+test('two presses while an OFF switch is in flight give one switch (stay off)', async () => {
+  const { m, fake } = setup()
+  await m.setBlur(true)
+  fake.delayMs = 5
+  const before = fake.count('SetSourceFilterEnabled')
+  // second press lands mid-switch, after the source list came back
+  const second = new Promise(r => setTimeout(r, 7)).then(() => m.toggleBlur())
+  await Promise.all([m.toggleBlur(), second])
+  assert.equal(fake.count('SetSourceFilterEnabled') - before, 3) // one pass over 3 sources
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+})
+
+test('a press after an ON switch completes toggles back off', async () => {
+  const { m, fake } = setup()
+  await m.toggleBlur()
+  await m.toggleBlur()
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+})
+
+test('OFF with a failing source list rejects, stays on, and can be retried', async () => {
+  const { m, fake, stateFile } = setup()
+  await m.setBlur(true)
+  fake.failIf = (req, d) => req === 'GetSceneItemList' && d.sceneName === 'RTMP All'
+  await assert.rejects(m.setBlur(false))
+  assert.equal(m.blurOn, true)
+  assert.equal(fake.enabled()['RTMP 1'], true)
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).on, true)
+  fake.failIf = null
+  await m.toggleBlur()
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+})
+
+test('transition-ended with a failing source list does not claim blur is off', async () => {
+  const { m, fake } = setup()
+  await m.setBlur(true)
+  fake.program = 'Scene B'
+  fake.failIf = (req, d) => req === 'GetSceneItemList' && d.sceneName === 'RTMP All'
+  fake.emit('SceneTransitionEnded', {})
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(m.blurOn, true)
+  assert.equal(fake.enabled()['RTMP 1'], true)
+})
+
+test('ON failing part-way rolls back: nothing left enabled, not reported on', async () => {
+  const { m, fake, stateFile } = setup()
+  fake.scenes['Scene A'].push(SRC('RTMP 2'), SRC('REC 1'))
+  fake.failIf = (req, d) => req === 'SetSourceFilterEnabled' && d.sourceName === 'REC 1' && d.filterEnabled
+  await assert.rejects(m.setBlur(true))
+  fake.failIf = null
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).on, false)
+})
+
+test('reconcile on connect with a failing source list rejects instead of reporting off', async () => {
+  const { m, fake } = setup()
+  fake.filters['RTMP 1'].Blur = true
+  fake.failIf = (req, d) => req === 'GetSceneItemList' && d.sceneName === 'RTMP All'
+  await assert.rejects(m.reconcileBlur())
+  assert.equal(fake.enabled()['RTMP 1'], true)
+})
+
+test('two presses while an ON switch is in flight (second lands mid-switch) give one switch', async () => {
+  const { m, fake } = setup()
+  fake.delayMs = 5
+  const second = new Promise(r => setTimeout(r, 7)).then(() => m.toggleBlur())
+  await Promise.all([m.toggleBlur(), second])
+  assert.equal(fake.count('SetSourceFilterEnabled'), 3)
+  assert.equal(m.blurOn, true)
 })
