@@ -13,15 +13,16 @@ const path = require('node:path')
 const zlib = require('node:zlib')
 const { default: OBSWebSocket } = require('obs-websocket-js')
 const { ObsManager } = require('./obs.cjs')
-const { addBlurFilters } = require('./hub-check-filters.cjs')
+const { addBlurFilters, BLUR_FILTER_NAME, HELPER_FILTER_NAME } = require('./hub-check-filters.cjs')
 
 const RTMP_ALL_SCENE = 'RTMP All'
-const BLUR_FILTER_NAME = 'Blur'
 const BLUR_DEADLINE_MS = 2000
+const TRANSITION_DEADLINE_MS = 5000
 const SHOT_WIDTH = 480
 const SHOT_HEIGHT = 270
 const SHOT_FRAMES = 3
 const MIN_SHARPNESS = 1 // below this the picture has no detail to blur (0..255 scale)
+const COVERAGE_TOLERANCE = 0.05 // blurred area covered must stay within 5% of the blur-off area
 
 const envNumber = (value, fallback) => {
   if (value === undefined || value === null || String(value).trim() === '') return fallback
@@ -88,6 +89,24 @@ function decodePng(buf) {
   return { width, height, luma }
 }
 
+// Fraction of the frame inside the bounding box of non-black pixels: a thumbnail on an empty frame is small.
+function coveredArea(png) {
+  const { width, height, luma } = decodePng(png)
+  let minX = width, minY = height, maxX = -1, maxY = -1
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (luma[y * width + x] > 0) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  if (maxX < 0) return 0
+  return ((maxX - minX + 1) * (maxY - minY + 1)) / (width * height)
+}
+
 // Mean absolute difference between neighbouring pixels (horizontal and vertical), 0..255.
 function sharpness(png) {
   const { width, height, luma } = decodePng(png)
@@ -102,16 +121,20 @@ function sharpness(png) {
 }
 
 async function measureScene(client, sceneName, frames = SHOT_FRAMES) {
-  let total = 0
+  let sharp = 0, covered = 0
   for (let i = 0; i < frames; i++) {
     const { imageData } = await client.call('GetSourceScreenshot', {
       sourceName: sceneName, imageFormat: 'png', imageWidth: SHOT_WIDTH, imageHeight: SHOT_HEIGHT
     })
-    total += sharpness(Buffer.from(imageData.replace(/^data:image\/\w+;base64,/, ''), 'base64'))
+    const png = Buffer.from(imageData.replace(/^data:image\/\w+;base64,/, ''), 'base64')
+    sharp += sharpness(png)
+    covered += coveredArea(png)
     if (i + 1 < frames) await sleep(100)
   }
-  return total / frames
+  return { sharpness: sharp / frames, coverage: covered / frames }
 }
+
+const covers = (now, before) => Math.abs(now - before) <= before * COVERAGE_TOLERANCE
 
 // Poll until predicate(measure) holds or the deadline passes. Returns the last measure.
 async function measureUntil(client, sceneName, predicate, deadline) {
@@ -155,6 +178,56 @@ async function currentScenes(client) {
   return { program, preview }
 }
 
+// Every scene item that shows a source under RTMP All needs a bounding box, or Blur shrinks it to a thumbnail.
+async function boundsProblems(client, sources) {
+  const listed = new Set(sources)
+  const { scenes } = await client.call('GetSceneList')
+  const problems = []
+  for (const { sceneName } of scenes) {
+    const { sceneItems } = await client.call('GetSceneItemList', { sceneName })
+    for (const item of sceneItems) {
+      if (listed.has(item.sourceName) && item.sceneItemTransform?.boundsType === 'OBS_BOUNDS_NONE') {
+        problems.push(`${sceneName} / ${item.sourceName}`)
+      }
+    }
+  }
+  return problems
+}
+
+// Blur only shows when another enabled filter comes after it in the source's filter list.
+async function blurChainProblems(client, sources) {
+  const problems = []
+  for (const sourceName of sources) {
+    const { filters } = await client.call('GetSourceFilterList', { sourceName })
+    const blur = filters.find((f) => f.filterName === BLUR_FILTER_NAME)
+    const follows = blur && filters.some((f) =>
+      f.filterName !== BLUR_FILTER_NAME && f.filterEnabled === true && f.filterIndex > blur.filterIndex)
+    if (!follows) problems.push(sourceName)
+  }
+  return problems
+}
+
+// One Studio Mode transition to the program scene, after its items changed: Program keeps an older copy until then.
+async function studioTransition(client, sceneName, timeoutMs = TRANSITION_DEADLINE_MS) {
+  const now = await currentScenes(client)
+  if (now.preview === null) throw new Error('Studio Mode is off')
+  if (now.preview !== sceneName) await client.call('SetCurrentPreviewScene', { sceneName })
+  let cleanup = () => {}
+  const ended = new Promise((resolve, reject) => {
+    const onEnded = () => { cleanup(); resolve() }
+    cleanup = () => { clearTimeout(timer); client.off('SceneTransitionEnded', onEnded) }
+    const timer = setTimeout(() => { cleanup(); reject(new Error('no SceneTransitionEnded from OBS')) }, timeoutMs)
+    client.on('SceneTransitionEnded', onEnded)
+  })
+  try {
+    await client.call('TriggerStudioModeTransition')
+    await ended
+  } catch (err) {
+    cleanup()
+    throw err
+  }
+}
+
 // Scenes that hold the downstream keyers: HUB_CHECK_DSK_SCENES (comma list), else every scene named "DSK ...".
 async function findDskScenes(client, env) {
   const configured = (env.HUB_CHECK_DSK_SCENES ?? '').split(',').map((s) => s.trim()).filter(Boolean)
@@ -187,28 +260,52 @@ async function retry(fn) {
   throw last
 }
 
-// Restore one source: the only filter this check touches is "Blur", so that is the only one restored.
-// Recorded without Blur: remove it (the check created it). Recorded with Blur: put its enabled flag back.
-// Reads and writes are retried; when the read keeps failing the write is still attempted blind.
+// Restore one source: remove the filters the check created, and put every recorded filter's enabled flag back.
+// Filters that were neither recorded nor created are left alone. Reads and writes are retried; when the read
+// keeps failing the write is still attempted blind.
 // Returns a problem string, or null when the source is verified restored.
-async function restoreSource(client, source, recordedFilters) {
-  const want = recordedFilters.get(source)?.get(BLUR_FILTER_NAME) // undefined | boolean
+async function restoreSource(client, source, recordedFilters, createdFilters = new Set()) {
+  const recorded = recordedFilters.get(source) ?? new Map()
+  const names = [BLUR_FILTER_NAME, HELPER_FILTER_NAME]
   const write = async (current) => {
-    if (want === undefined) {
-      if (current !== 'absent') await retry(() => client.call('RemoveSourceFilter', { sourceName: source, filterName: BLUR_FILTER_NAME }))
-    } else if (current !== want) {
-      await retry(() => client.call('SetSourceFilterEnabled', { sourceName: source, filterName: BLUR_FILTER_NAME, filterEnabled: want }))
+    for (const name of names) {
+      const target = recorded.get(name) // undefined | boolean
+      if (createdFilters.has(name)) {
+        if (current === undefined || current.has(name)) {
+          try {
+            await retry(() => client.call('RemoveSourceFilter', { sourceName: source, filterName: name }))
+          } catch (err) {
+            if (current !== undefined || err?.code !== 600) throw err
+          }
+        }
+      } else if (target !== undefined) {
+        if (current === undefined || current.get(name) !== target) {
+          await retry(() => client.call('SetSourceFilterEnabled', { sourceName: source, filterName: name, filterEnabled: target }))
+        }
+      }
     }
   }
-  const readBlur = async () => {
+  const read = async () => {
     const { filters } = await retry(() => client.call('GetSourceFilterList', { sourceName: source }))
-    const blur = filters.find((f) => f.filterName === BLUR_FILTER_NAME)
-    return blur ? blur.filterEnabled : 'absent'
+    return new Map(filters.map((f) => [f.filterName, f.filterEnabled]))
+  }
+  const problemWith = (current) => {
+    for (const name of names) {
+      if (createdFilters.has(name)) {
+        if (current.has(name)) return `${name} still present`
+      } else {
+        const target = recorded.get(name)
+        if (target !== undefined && current.get(name) !== target) {
+          return `${name} is ${current.has(name) ? current.get(name) : 'absent'}, expected ${target}`
+        }
+      }
+    }
+    return null
   }
   const problems = []
   let current
   try {
-    current = await readBlur()
+    current = await read()
   } catch (err) {
     problems.push(`read failed: ${err?.message ?? err}`)
   }
@@ -218,9 +315,8 @@ async function restoreSource(client, source, recordedFilters) {
     problems.push(`write failed: ${err?.message ?? err}`)
   }
   try {
-    const after = await readBlur()
-    const ok = want === undefined ? after === 'absent' : after === want
-    if (!ok) problems.push(`Blur is ${after}, expected ${want === undefined ? 'absent' : want}`)
+    const problem = problemWith(await read())
+    if (problem) problems.push(problem)
   } catch (err) {
     problems.push(`not verified: ${err?.message ?? err}`)
   }
@@ -229,18 +325,19 @@ async function restoreSource(client, source, recordedFilters) {
   return verified ? null : problems.join('; ')
 }
 
-// Undo everything: restore the Blur filter of every source one by one (a failure on one never skips the
-// others), then put the program and preview scenes back.
-async function restoreState(client, { recorded, sources, reportedCreated }) {
+// Undo everything: restore the filters of every source one by one (a failure on one never skips the others),
+// then put the program and preview scenes back.
+async function restoreState(client, { recorded, sources, created = [] }) {
   const steps = []
   const step = (name, ok, detail = '') => steps.push({ name, ok, detail })
 
   if (recorded?.filters) {
     const failed = []
     for (const source of sources) {
+      const createdFilters = new Set(created.filter((c) => c.sourceName === source).map((c) => c.filterName))
       let problem
       try {
-        problem = await restoreSource(client, source, recorded.filters)
+        problem = await restoreSource(client, source, recorded.filters, createdFilters)
       } catch (err) {
         problem = err?.message ?? String(err)
       }
@@ -250,7 +347,7 @@ async function restoreState(client, { recorded, sources, reportedCreated }) {
       }
     }
     step('filters created by the check removed, recorded filters restored', failed.length === 0,
-      failed.length ? `left unrestored: ${failed.join(', ')}` : `${sources.length} sources (setup reported ${reportedCreated.length} created)`)
+      failed.length ? `left unrestored: ${failed.join(', ')}` : `${sources.length} sources (${created.length} filters created)`)
   }
 
   if (recorded?.scenes) {
@@ -288,7 +385,7 @@ async function runCheck(client, { env = process.env, log = console.log, stateFil
 
   let recorded = null
   let sources = []
-  let reportedCreated = []
+  let createdFilters = []
   try {
     // 1. Refuse while streaming or recording.
     const stream = await client.call('GetStreamStatus')
@@ -305,23 +402,34 @@ async function runCheck(client, { env = process.env, log = console.log, stateFil
     const dskScenes = await findDskScenes(client, env)
     const programSources = new Set(await listMediaSources(client, scenes.program))
     const expectedOn = sources.filter((s) => programSources.has(s)).sort()
-    const startSharpness = await measureScene(client, scenes.program)
+    const start = await measureScene(client, scenes.program)
     const recordedOk = check('recorded scenes, filters and starting picture',
-      sources.length > 0 && expectedOn.length > 0 && dskScenes.length > 0 && startSharpness >= MIN_SHARPNESS,
+      sources.length > 0 && expectedOn.length > 0 && dskScenes.length > 0 && scenes.preview !== null && start.sharpness >= MIN_SHARPNESS,
       `program "${scenes.program}", preview "${scenes.preview}", ${sources.length} sources under "${RTMP_ALL_SCENE}", ` +
-      `${expectedOn.length} in program, DSK scenes [${dskScenes.join(', ')}], sharpness ${startSharpness.toFixed(2)}` +
+      `${expectedOn.length} in program, DSK scenes [${dskScenes.join(', ')}], sharpness ${start.sharpness.toFixed(2)}, ` +
+      `covered ${(start.coverage * 100).toFixed(1)}%` +
+      (scenes.preview === null ? ' (turn Studio Mode on)' : '') +
       (dskScenes.length === 0 ? ' (set HUB_CHECK_DSK_SCENES)' : '') +
-      (startSharpness < MIN_SHARPNESS ? ' (put a clip with detail in program)' : ''))
+      (start.sharpness < MIN_SHARPNESS ? ' (put a clip with detail in program)' : ''))
     if (!recordedOk) return
 
-    // 3. Add the missing filters. Whatever is added is removed at the end.
-    const setup = await addBlurFilters(client, sources)
-    reportedCreated = setup.created
+    // 3. Every scene item showing a listed source needs bounds; then add the missing filters.
+    const noBounds = await boundsProblems(client, sources)
+    if (!check('every RTMP All scene item has a bounding box', noBounds.length === 0,
+      noBounds.length ? noBounds.join(', ') : `${sources.length} sources in every scene`)) return
+
+    const setup = await addBlurFilters(client, sources, { created: createdFilters })
     const afterSetup = await snapshotFilters(client, sources)
     const missingBlur = sources.filter((s) => !afterSetup.get(s).has(BLUR_FILTER_NAME))
     const setupOn = enabledBlurSources(afterSetup).filter((s) => !(filters.get(s).get(BLUR_FILTER_NAME) === true))
+    const createdBlur = createdFilters.filter((c) => c.filterName === BLUR_FILTER_NAME).length
+    const createdHelper = createdFilters.filter((c) => c.filterName === HELPER_FILTER_NAME).length
     if (!check('setup created the Blur filter, disabled, on every source', !setup.refused && missingBlur.length === 0 && setupOn.length === 0,
-      setup.refused ?? `created on ${reportedCreated.length}, missing on ${missingBlur.length}, newly enabled ${setupOn.length}`)) return
+      setup.refused ?? `created Blur on ${createdBlur}, helper on ${createdHelper}, missing on ${missingBlur.length}, newly enabled ${setupOn.length}`)) return
+
+    const chainProblems = await blurChainProblems(client, sources)
+    if (!check('an enabled filter follows Blur on every source', chainProblems.length === 0,
+      chainProblems.length ? chainProblems.join(', ') : `${sources.length} sources`)) return
 
     // 4. Blur on.
     const t0 = Date.now()
@@ -342,28 +450,41 @@ async function runCheck(client, { env = process.env, log = console.log, stateFil
     check('no DSK source has Blur enabled', dskProblems.length === 0,
       dskProblems.length ? dskProblems.join(', ') : `scenes [${dskScenes.join(', ')}]`)
 
-    const blurredSharpness = await measureUntil(client, scenes.program, (v) => v <= startSharpness * BLUR_RATIO, t0 + BLUR_DEADLINE_MS)
-    check('program picture is clearly less sharp', blurredSharpness <= startSharpness * BLUR_RATIO,
-      `${startSharpness.toFixed(2)} -> ${blurredSharpness.toFixed(2)} (needs <= ${(startSharpness * BLUR_RATIO).toFixed(2)}), ${Date.now() - t0} ms after the switch`)
+    // One Studio Mode transition to the scene after its items changed, before judging the picture.
+    try {
+      await studioTransition(client, scenes.program)
+      check('Studio Mode transition to the program scene', true, `"${scenes.program}"`)
+    } catch (err) {
+      check('Studio Mode transition to the program scene', false, err?.message ?? String(err))
+      return
+    }
+
+    const blurred = await measureUntil(client, scenes.program,
+      (m) => m.sharpness <= start.sharpness * BLUR_RATIO && covers(m.coverage, start.coverage), Date.now() + BLUR_DEADLINE_MS)
+    check('program picture is clearly less sharp', blurred.sharpness <= start.sharpness * BLUR_RATIO,
+      `${start.sharpness.toFixed(2)} -> ${blurred.sharpness.toFixed(2)} (needs <= ${(start.sharpness * BLUR_RATIO).toFixed(2)}), ${Date.now() - t0} ms after the switch`)
+    check('program picture still fills the frame', covers(blurred.coverage, start.coverage),
+      `covered ${(start.coverage * 100).toFixed(1)}% -> ${(blurred.coverage * 100).toFixed(1)}% (tolerance ${(COVERAGE_TOLERANCE * 100).toFixed(0)}%)`)
 
     // 5. Blur off.
     await manager.setBlur(false)
     const afterOff = enabledBlurSources(await snapshotFilters(client, sources))
     check('setBlur(false) disabled every Blur filter', afterOff.length === 0, afterOff.length ? `still on: ${afterOff.join(', ')}` : '')
-    const within = (v) => Math.abs(v - startSharpness) <= startSharpness * RESTORE_TOLERANCE
-    const offSharpness = await measureUntil(client, scenes.program, within, Date.now() + BLUR_DEADLINE_MS)
-    check('program picture sharpness restored', within(offSharpness),
-      `${startSharpness.toFixed(2)} -> ${offSharpness.toFixed(2)} (tolerance ${(RESTORE_TOLERANCE * 100).toFixed(0)}%)`)
+    const within = (v) => Math.abs(v - start.sharpness) <= start.sharpness * RESTORE_TOLERANCE
+    const off = await measureUntil(client, scenes.program, (m) => within(m.sharpness), Date.now() + BLUR_DEADLINE_MS)
+    check('program picture sharpness restored', within(off.sharpness),
+      `${start.sharpness.toFixed(2)} -> ${off.sharpness.toFixed(2)} (tolerance ${(RESTORE_TOLERANCE * 100).toFixed(0)}%)`)
   } catch (err) {
     check('check ran without an exception', false, err?.message ?? String(err))
   } finally {
     // 6. Remove what was created, restore what was recorded.
     try {
-      for (const s of await restoreState(client, { recorded, sources, reportedCreated })) check(s.name, s.ok, s.detail)
+      for (const s of await restoreState(client, { recorded, sources, created: createdFilters })) check(s.name, s.ok, s.detail)
     } catch (err) {
       check('restore ran without an exception', false, err?.message ?? String(err))
     }
     if (ownStateFile) fs.rmSync(path.dirname(stateFile), { recursive: true, force: true })
+    log('NOTE  look at the Program pane: the picture was judged from a scene screenshot after a Studio Mode transition; Program itself was not measured')
     const failed = checks.filter((c) => !c.ok).length
     log(`RESULT: ${failed === 0 ? 'PASS' : 'FAIL'} (${checks.length - failed}/${checks.length} steps)`)
     // Returning here also covers the early returns above, which must still end in a RESULT line.
@@ -396,8 +517,9 @@ async function main(run = runCheck) {
   setTimeout(() => process.exit(process.exitCode), 5000).unref()
 }
 
-module.exports = { runCheck, decodePng, sharpness, snapshotFilters, restoreState, findDskScenes,
-  listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil, main, envNumber, BLUR_RATIO, RESTORE_TOLERANCE }
+module.exports = { runCheck, decodePng, sharpness, coveredArea, snapshotFilters, restoreState, findDskScenes,
+  listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil, boundsProblems, blurChainProblems,
+  studioTransition, main, envNumber, BLUR_RATIO, RESTORE_TOLERANCE, COVERAGE_TOLERANCE }
 
 if (require.main === module) {
   main()

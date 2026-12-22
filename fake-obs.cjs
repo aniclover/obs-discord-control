@@ -169,6 +169,15 @@ class FakeObs extends EventEmitter {
         f[data.filterName] = data.filterEnabled
         return {}
       }
+      case 'SetSourceFilterIndex': {
+        const f = this.filters[data.sourceName]
+        if (!f || !(data.filterName in f)) throw Object.assign(new Error('600 filter not found'), { code: 600 })
+        const entries = Object.entries(f)
+        const [entry] = entries.splice(entries.findIndex(([name]) => name === data.filterName), 1)
+        entries.splice(Math.min(data.filterIndex, entries.length), 0, entry)
+        this.filters[data.sourceName] = Object.fromEntries(entries)
+        return {}
+      }
       case 'GetSourceScreenshot': {
         const blurred = (this.scenes[data.sourceName] || []).some(i => this.filters[i.sourceName]?.Blur)
         return { imageData: dataUri(blurred ? SOFT_PNG : SHARP_PNG) }

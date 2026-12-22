@@ -17,7 +17,7 @@ const { FakeCover } = require('./fake-cover.cjs')
 const { addBlurFilters } = require('./hub-check-filters.cjs')
 const {
   snapshotFilters, restoreState, listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil,
-  main, envNumber, BLUR_RATIO, RESTORE_TOLERANCE
+  boundsProblems, blurChainProblems, main, envNumber, BLUR_RATIO, RESTORE_TOLERANCE, COVERAGE_TOLERANCE
 } = require('./hub-check-blur.cjs')
 
 const RTMP_ALL_SCENE = 'RTMP All'
@@ -96,7 +96,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
   const endpoint = new FakeCover(crypto.randomUUID())
   const posts = []
   let manager = null, watcher = null, recorded = null
-  let sources = [], reportedCreated = []
+  let sources = [], createdFilters = []
   try {
     const stream = await client.call('GetStreamStatus')
     const record = await client.call('GetRecordStatus')
@@ -129,14 +129,17 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     }
     recorded = { scenes, filters: await snapshotFilters(client, sources) }
     const audio = await snapshotAudio(client, sources)
-    const startSharpness = await measureScene(client, scenes.program)
+    const start = await measureScene(client, scenes.program)
     if (!check('recorded scenes, filters, audio and starting picture',
-      scenes.preview !== null && expectedA.length > 0 && sceneB !== null && startSharpness >= MIN_SHARPNESS,
+      scenes.preview !== null && expectedA.length > 0 && sceneB !== null && start.sharpness >= MIN_SHARPNESS,
       `program "${scenes.program}", second scene "${sceneB}", ${sources.length} sources under "${RTMP_ALL_SCENE}", ` +
-      `sharpness ${startSharpness.toFixed(2)}` +
+      `sharpness ${start.sharpness.toFixed(2)}, covered ${(start.coverage * 100).toFixed(1)}%` +
       (scenes.preview === null ? ' (turn Studio Mode on)' : '') +
       (sceneB === null ? ' (set HUB_CHECK_SECOND_SCENE to a scene with other RTMP sources)' : '') +
-      (startSharpness < MIN_SHARPNESS ? ' (put a clip with detail in program)' : ''))) return
+      (start.sharpness < MIN_SHARPNESS ? ' (put a clip with detail in program)' : ''))) return
+    const noBounds = await boundsProblems(client, sources)
+    if (!check('every RTMP All scene item has a bounding box', noBounds.length === 0,
+      noBounds.length ? noBounds.join(', ') : `${sources.length} sources in every scene`)) return
 
     const shot = async (file) => {
       if (!shotDir) return
@@ -148,12 +151,14 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     manager.isConnected = true
     manager.programSceneName = scenes.program
 
-    const setup = await addBlurFilters(bot.botClient, sources)
-    reportedCreated = setup.created
+    const setup = await addBlurFilters(bot.botClient, sources, { created: createdFilters })
     const afterSetup = await snapshotFilters(client, sources)
     const missing = sources.filter((s) => !afterSetup.get(s).has('Blur'))
     if (!check('every source has the Blur filter', !setup.refused && missing.length === 0,
-      setup.refused ?? `created on ${reportedCreated.length}, missing on ${missing.length}`)) return
+      setup.refused ?? `created ${createdFilters.length} filters, missing on ${missing.length}`)) return
+    const chainProblems = await blurChainProblems(client, sources)
+    if (!check('an enabled filter follows Blur on every source', chainProblems.length === 0,
+      chainProblems.length ? chainProblems.join(', ') : `${sources.length} sources`)) return
     // Start from all off, whatever was recorded.
     await manager.setBlur(false, 'auto')
     await shot('cover-off.png')
@@ -181,10 +186,14 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     watcher = startWatcher()
     let ok = await reaches(expectedA)
     check('cover: true blurs the program sources within 15 s', ok, `${Date.now() - t0} ms, enabled [${(await blurred()).join(', ')}]`)
-    const soft = await measureUntil(client, scenes.program, (v) => v <= startSharpness * BLUR_RATIO, Date.now() + 2000)
+    const covers = (now, before) => Math.abs(now - before) <= before * COVERAGE_TOLERANCE
+    const soft = await measureUntil(client, scenes.program,
+      (m) => m.sharpness <= start.sharpness * BLUR_RATIO && covers(m.coverage, start.coverage), Date.now() + 2000)
     await shot('cover-on.png')
-    check('program picture is clearly less sharp', soft <= startSharpness * BLUR_RATIO,
-      `${startSharpness.toFixed(2)} -> ${soft.toFixed(2)} (needs <= ${(startSharpness * BLUR_RATIO).toFixed(2)})`)
+    check('program picture is clearly less sharp', soft.sharpness <= start.sharpness * BLUR_RATIO,
+      `${start.sharpness.toFixed(2)} -> ${soft.sharpness.toFixed(2)} (needs <= ${(start.sharpness * BLUR_RATIO).toFixed(2)})`)
+    check('program picture still fills the frame', covers(soft.coverage, start.coverage),
+      `covered ${(start.coverage * 100).toFixed(1)}% -> ${(soft.coverage * 100).toFixed(1)}% (tolerance ${(COVERAGE_TOLERANCE * 100).toFixed(0)}%)`)
     check('program scene and audio unchanged by the cover', await programIs(scenes.program) && await audioSame())
 
     endpoint.down = true
@@ -241,9 +250,10 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     const off = Date.now() - t0
     check('cover: false switches blur off within 15 s, scene and audio unchanged',
       ok && await programIs(scenes.program) && await audioSame(), `${off} ms, blur before [${beforeOff.join(', ')}]`)
-    const within = (v) => Math.abs(v - startSharpness) <= startSharpness * RESTORE_TOLERANCE
-    const sharp = await measureUntil(client, scenes.program, within, Date.now() + 2000)
-    check('program picture sharpness restored', within(sharp), `${startSharpness.toFixed(2)} -> ${sharp.toFixed(2)}`)
+    const within = (v) => Math.abs(v - start.sharpness) <= start.sharpness * RESTORE_TOLERANCE
+    const sharp = await measureUntil(client, scenes.program, (m) => within(m.sharpness), Date.now() + 2000)
+    check('program picture sharpness restored', within(sharp.sharpness),
+      `${start.sharpness.toFixed(2)} -> ${sharp.sharpness.toFixed(2)}`)
   } catch (err) {
     // An interruption can surface as any error from a wait or call it cut short.
     check('check ran without an exception', false, signal?.aborted ? 'interrupted' : err?.message ?? String(err))
@@ -254,7 +264,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       watcher?.stop()
       await bot.close()
       for (const part of [{ scenes: recorded?.scenes }, { filters: recorded?.filters }]) {
-        for (const s of await restoreState(client, { recorded: part, sources, reportedCreated })) check(s.name, s.ok, s.detail)
+        for (const s of await restoreState(client, { recorded: part, sources, created: createdFilters })) check(s.name, s.ok, s.detail)
       }
     } catch (err) {
       check('restore ran without an exception', false, err?.message ?? String(err))

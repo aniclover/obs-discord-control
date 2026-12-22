@@ -9,7 +9,22 @@ async function run(fake, env = {}) {
   const result = await runCheck(fake, { env, log: (l) => lines.push(l) })
   return { result, lines }
 }
-const fresh = () => { const f = new FakeObs(); f.filters = {}; return f }
+const fresh = () => {
+  const f = new FakeObs()
+  f.filters = {}
+  const call = f.call.bind(f)
+  f.call = async (req, data) => {
+    const out = await call(req, data)
+    if (req === 'TriggerStudioModeTransition') {
+      setImmediate(() => {
+        f.emit('CurrentProgramSceneChanged', { sceneName: f.program })
+        f.emit('SceneTransitionEnded', {})
+      })
+    }
+    return out
+  }
+  return f
+}
 const noFilters = (f) => Object.values(f.filters).every((v) => Object.keys(v).length === 0)
 
 test('sharpness: a checkerboard is sharper than a ramp; PNG filters decode', () => {
@@ -23,19 +38,103 @@ test('a good hub passes, every step has a PASS line, and nothing is left behind'
   const { result, lines } = await run(fake)
   assert.equal(result.passed, true, lines.join('\n'))
   assert.match(lines.at(-1), /^RESULT: PASS \((\d+)\/\1 steps\)$/)
-  assert.ok(lines.slice(0, -1).every((l) => l.startsWith('PASS')))
+  assert.ok(lines.slice(0, -1).every((l) => l.startsWith('PASS') || l.startsWith('NOTE')))
+  assert.ok(lines.some((l) => l.startsWith('PASS  program picture still fills the frame')))
+  assert.ok(lines.some((l) => l.startsWith('NOTE') && /Program pane/.test(l) && /not measured/.test(l)))
   assert.ok(noFilters(fake), 'created filters removed')
   assert.equal(fake.program, 'Scene A')
   assert.equal(fake.preview, 'Scene B')
 })
 
-test('pre-existing filters are kept and put back to their recorded state', async () => {
-  const fake = new FakeObs() // each source already has a disabled Blur; RTMP 2 has it enabled
-  fake.filters['RTMP 2'].Blur = true
-  fake.filters['RTMP 1'].Color = true
+test('a thumbnail on an empty frame fails even though it is soft', async () => {
+  const fake = fresh()
+  const thumb = encodePng(32, 18, (x, y) => x < 8 && y < 4 ? 128 : 0)
+  const call = fake.call.bind(fake)
+  fake.call = async (req, data) => {
+    if (req !== 'GetSourceScreenshot') return call(req, data)
+    const blurred = (fake.scenes[data.sourceName] || []).some((i) => fake.filters[i.sourceName]?.Blur)
+    return { imageData: 'data:image/png;base64,' + (blurred ? thumb : SHARP_PNG).toString('base64') }
+  }
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  assert.match(lines.find((l) => l.startsWith('FAIL  program picture still fills the frame')) ?? '', /fill/i)
+  assert.ok(noFilters(fake))
+})
+
+test('an item without a bounding box in any scene fails, naming scene and item, before changing filters', async () => {
+  const fake = fresh()
+  fake.scenes['Scene B'][0].sceneItemTransform = { boundsType: 'OBS_BOUNDS_NONE' }
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
+    /Scene B.*RTMP 2/)
+  assert.equal(fake.count('CreateSourceFilter'), 0)
+})
+
+test('no enabled filter after Blur fails, naming the source, and leaves pre-existing filters alone', async () => {
+  const fake = fresh()
+  fake.filters = { 'RTMP 1': { Blur: false }, 'RTMP 2': { Blur: false }, 'REC 1': { Blur: false } }
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  assert.match(lines.find((l) => l.startsWith('FAIL  an enabled filter follows Blur')) ?? '', /RTMP 1/)
+  assert.deepEqual(fake.filters, { 'RTMP 1': { Blur: false }, 'RTMP 2': { Blur: false }, 'REC 1': { Blur: false } })
+  assert.equal(fake.count('CreateSourceFilter'), 0)
+})
+
+test('a disabled filter after Blur does not count; filters created elsewhere are still removed', async () => {
+  const fake = fresh()
+  fake.filters = { 'RTMP 1': { Blur: false, Color: false } }
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  assert.match(lines.find((l) => l.startsWith('FAIL  an enabled filter follows Blur')) ?? '', /RTMP 1/)
+  assert.deepEqual(fake.filters['RTMP 1'], { Blur: false, Color: false })
+  assert.deepEqual(fake.filters['RTMP 2'], {})
+  assert.deepEqual(fake.filters['REC 1'], {})
+})
+
+test('a pre-existing helper is kept, Blur goes ahead of it, and only Blur is removed', async () => {
+  const fake = fresh()
+  const helper = 'Blur helper (keep on)'
+  fake.filters = {
+    'RTMP 1': { [helper]: true },
+    'RTMP 2': { [helper]: true },
+    'REC 1': { [helper]: true },
+  }
   const { result, lines } = await run(fake)
   assert.equal(result.passed, true, lines.join('\n'))
-  assert.deepEqual(fake.filters, { 'RTMP 1': { Blur: false, Color: true }, 'RTMP 2': { Blur: true }, 'REC 1': { Blur: false } })
+  assert.deepEqual(fake.filters, {
+    'RTMP 1': { [helper]: true },
+    'RTMP 2': { [helper]: true },
+    'REC 1': { [helper]: true },
+  })
+  assert.equal(fake.count('RemoveSourceFilter'), 3)
+})
+
+test('one Studio Mode transition to the program scene before the picture, preview restored', async () => {
+  const fake = fresh()
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, true, lines.join('\n'))
+  assert.equal(fake.count('TriggerStudioModeTransition'), 1)
+  assert.equal(fake.count('SetCurrentPreviewScene'), 2)
+  assert.equal(fake.program, 'Scene A')
+  assert.equal(fake.preview, 'Scene B')
+})
+
+test('pre-existing filters are kept and put back to their recorded state', async () => {
+  const fake = fresh() // each source already has a disabled Blur; RTMP 2 has it enabled
+  const helper = 'Blur helper (keep on)'
+  fake.filters = {
+    'RTMP 1': { Blur: false, [helper]: true, Color: true },
+    'RTMP 2': { Blur: true, [helper]: true },
+    'REC 1': { Blur: false, [helper]: true },
+  }
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, true, lines.join('\n'))
+  assert.deepEqual(fake.filters, {
+    'RTMP 1': { Blur: false, [helper]: true, Color: true },
+    'RTMP 2': { Blur: true, [helper]: true },
+    'REC 1': { Blur: false, [helper]: true },
+  })
   assert.equal(fake.count('CreateSourceFilter'), 0)
 })
 
@@ -154,5 +253,6 @@ test('an unrelated filter that appears during the check is not removed', async (
   const { result, lines } = await run(fake)
   assert.equal(fake.filters['RTMP 1'].Color, true)
   assert.equal(fake.filters['RTMP 1'].Blur, undefined)
+  assert.equal(fake.filters['RTMP 1']['Blur helper (keep on)'], undefined)
   assert.equal(result.passed, true, lines.join('\n'))
 })

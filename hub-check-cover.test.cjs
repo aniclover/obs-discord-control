@@ -39,7 +39,7 @@ test('a good hub passes every step and nothing is left behind', async () => {
   const fake = hub()
   const { result, lines } = await run(fake)
   assert.equal(result.passed, true, lines.join('\n'))
-  assert.equal(lines.at(-1), 'RESULT: PASS (16/16 steps)')
+  assert.equal(lines.at(-1), 'RESULT: PASS (19/19 steps)')
   untouched(fake)
 })
 
