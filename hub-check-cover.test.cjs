@@ -7,15 +7,15 @@ const { FakeObsServer } = require('./test/fakes/obs-server.cjs')
 const { runCheck } = require('./hub-check-cover.cjs')
 const { FakeObs } = require('./fake-obs.cjs')
 
-// What OBS announces after a Studio Mode transition. ended: 'late' | 'never' | a delay in ms, or 'silent' for no
-// scene event at all.
+// What OBS announces after a Studio Mode transition. ended: 'late' | 'never' | a delay in ms.
 function hub(ended = 0) {
   const fake = new FakeObs()
   fake.filters = {}
   const call = fake.call.bind(fake)
   fake.call = async (req, data) => {
     const out = await call(req, data)
-    if (req === 'TriggerStudioModeTransition' && ended !== 'silent') {
+    if (req === 'TriggerStudioModeTransition') {
+      setImmediate(() => fake.emit('SceneTransitionStarted', {}))
       setImmediate(() => fake.emit('CurrentProgramSceneChanged', { sceneName: fake.program }))
       if (ended !== 'never') setTimeout(() => fake.emit('SceneTransitionEnded', {}), ended === 'late' ? 400 : ended)
     }
@@ -73,18 +73,8 @@ test('a transition-ended event that comes late still passes', async () => {
   untouched(fake)
 })
 
-test('without a transition-ended event the program-changed event moves the blur, and the steps say which was missing', async () => {
+test('without a transition-ended event both scene steps fail and say so; blur-off cannot pass on blur already off', async () => {
   const fake = hub('never')
-  const { result, lines } = await run(fake)
-  assert.equal(result.passed, true, lines.join('\n'))
-  for (const step of ['blur follows the program', 'a manual off is released']) {
-    assert.match(line(lines, step), /^PASS .*no SceneTransitionEnded from OBS/)
-  }
-  untouched(fake)
-})
-
-test('without any scene event both scene steps fail and say so; blur-off cannot pass on blur already off', async () => {
-  const fake = hub('silent')
   const { result, lines } = await run(fake, { deadlineMs: 700 })
   assert.equal(result.passed, false)
   for (const step of ['blur follows the program', 'a manual off is released']) {
@@ -124,7 +114,7 @@ test('a transition that fails still has everything restored', async () => {
 })
 
 test('an interruption in the middle of a scene step: detached first, then scenes, then filters', async () => {
-  const fake = hub('silent')
+  const fake = hub('never')
   const interrupt = new AbortController()
   const call = fake.call.bind(fake)
   let at = null, listenersAtRestore = null
