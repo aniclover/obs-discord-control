@@ -628,6 +628,38 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       await quiet()
     })
 
+    for (const steps of [1, 2]) {
+      it(`a ${steps}-step fade with a disconnect and a quick reconnect writes nothing on the new connection`, async () => {
+        await startConnected()
+        manager.transitionCrossfadeDurationSecs = 2
+        manager.transitionVisualDelaySecs = 1
+        fake.obs.inputs['RTMP 1'].volumeDb = -80 + steps * 0.5
+        manager.programSources[0].dB = -80 + steps * 0.5
+        manager.transitionTargetDB = -12 + steps * 0.5
+        await manager.transition()
+        await waitFor(() => fake.requestsOf('SetInputVolume').length >= 2)
+        fake.dropClients()
+        await waitFor(() => fake.identifyCount === 2)
+        await connected()
+        await quiet()
+        const writes = () => fake.requests.filter((r) => ['SetInputVolume', 'SetInputMute', 'TriggerStudioModeTransition'].includes(r.requestType))
+        const before = writes().length
+        await new Promise((r) => setTimeout(r, 2200)) // past the fade time and the visual delay
+        assert.equal(writes().length, before)
+        assert.equal(fake.requestsOf('TriggerStudioModeTransition').length, 0)
+
+        // Dropped and pressed again at once: the old transition does not hold the guard.
+        fake.requests.length = 0
+        await manager.transition()
+        await waitFor(() => fake.requestsOf('SetInputVolume').length >= 1)
+        fake.dropClients()
+        await waitFor(() => fake.identifyCount === 3)
+        await connected()
+        assert.equal((await manager.transition()).ignored, false)
+        await new Promise((r) => setTimeout(r, 2200))
+      })
+    }
+
     it('requests pending at a disconnect are rejected without an unhandled rejection', async () => {
       await startConnected({ tt_transition_direction: 'advance' })
       let held = 0

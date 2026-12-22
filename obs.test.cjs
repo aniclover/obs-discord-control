@@ -546,3 +546,37 @@ test('#25 an unanswered duration request does not keep the blur hold', async (t)
   assert.equal(m.blurSource, 'auto')
   assert.equal(m.blurOn, false)
 })
+
+// The press is at 0 and each request gets 5 s, so a fade sends one unanswered step and its final write by 10 s.
+test('#25 no volume write is answered: the guard clears within 10 s', async (t) => {
+  const { m, fake } = await studio(t)
+  unanswered(fake, (req) => req === 'SetInputVolume')
+  const { failure } = await m.transition()
+  let cleared = false
+  failure.then(() => { cleared = true })
+  await advance(t, 10200)
+  assert.equal(cleared, true)
+  assert.match(await failure, /RTMP 2 .*no answer.* and RTMP 1 .*may still be audible|RTMP 1 .*may still be audible.* and RTMP 2 /)
+  assert.equal((await m.transition()).ignored, false)
+  await advance(t, 20000)
+})
+
+for (const [side, source, final] of [
+  ['outgoing', 'RTMP 1', { inputName: 'RTMP 1', inputVolumeMul: 0 }],
+  ['incoming', 'RTMP 2', { inputName: 'RTMP 2', inputVolumeDb: 0 }],
+]) {
+  test(`#25 an unanswered step on the ${side} fade: only its final write follows, once`, async (t) => {
+    const { m, fake } = await studio(t)
+    const nth = refuse(source)
+    let sent = null
+    unanswered(fake, (req, data) => {
+      if (!nth(req, data)) return false
+      sent = volumeWrites(fake, source).length
+      return true
+    })
+    await m.transition()
+    await advance(t, 20000)
+    const after = volumeWrites(fake, source).slice(sent)
+    assert.deepEqual(after, [final])
+  })
+}
