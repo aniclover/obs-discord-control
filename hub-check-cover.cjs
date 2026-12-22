@@ -26,13 +26,46 @@ const MIN_SHARPNESS = 1
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 
-async function waitFor(predicate, timeoutMs) {
+class Interrupted extends Error {
+  constructor() { super('interrupted') }
+}
+
+async function waitFor(predicate, timeoutMs, signal) {
   const deadline = Date.now() + timeoutMs
   for (;;) {
+    if (signal?.aborted) throw new Interrupted()
     if (await predicate()) return true
     if (Date.now() >= deadline) return false
     await sleep(100)
   }
+}
+
+// Everything that writes to OBS before the restore goes through this: after close() (or an interruption) nothing
+// new is sent, and close() resolves only when what was already sent has been answered. The bot's ObsManager
+// gets botClient, so its listeners can be detached without disconnecting the shared client.
+function gate(client, signal) {
+  const inFlight = new Set()
+  const listeners = []
+  let closed = false
+  const send = (request, data) => {
+    if (closed || signal?.aborted) return Promise.reject(new Interrupted())
+    const call = client.call(request, data)
+    inFlight.add(call)
+    const done = () => inFlight.delete(call)
+    call.then(done, done)
+    return call
+  }
+  const on = (event, listener) => {
+    const safe = (data) => Promise.resolve(listener(data)).catch((err) => console.log(`${event} handler: ${err?.message ?? err}`))
+    listeners.push([event, safe])
+    client.on(event, safe)
+  }
+  const close = async () => {
+    closed = true
+    for (const [event, listener] of listeners) client.off(event, listener)
+    await Promise.allSettled([...inFlight])
+  }
+  return { send, on, close, botClient: { call: send, on, disconnect() {} } }
 }
 
 async function snapshotAudio(client, sources) {
@@ -46,7 +79,8 @@ async function snapshotAudio(client, sources) {
 }
 
 // client: a connected obs-websocket client (or a fake). Returns { checks: [{name, ok, detail}], passed }.
-async function runCheck(client, { env = process.env, log = console.log } = {}) {
+// signal: aborting it stops the check, which then restores like after any other end.
+async function runCheck(client, { env = process.env, log = console.log, signal, deadlineMs = SWITCH_DEADLINE_MS } = {}) {
   const checks = []
   const check = (name, ok, detail = '') => {
     checks.push({ name, ok, detail })
@@ -56,6 +90,7 @@ async function runCheck(client, { env = process.env, log = console.log } = {}) {
   const pollSecs = envNumber(env.HUB_CHECK_POLL_SECS, 5)
   const shotDir = env.HUB_CHECK_SHOT_DIR
 
+  const bot = gate(client, signal)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-check-cover-'))
   const endpoint = new FakeCover(crypto.randomUUID())
   const posts = []
@@ -73,6 +108,7 @@ async function runCheck(client, { env = process.env, log = console.log } = {}) {
     }
     const nconf = { get: (key) => config[key] }
 
+    if (signal?.aborted) throw new Interrupted()
     const scenes = await currentScenes(client)
     sources = await listMediaSources(client, RTMP_ALL_SCENE)
     const inScene = async (scene) => {
@@ -94,9 +130,10 @@ async function runCheck(client, { env = process.env, log = console.log } = {}) {
     const audio = await snapshotAudio(client, sources)
     const startSharpness = await measureScene(client, scenes.program)
     if (!check('recorded scenes, filters, audio and starting picture',
-      expectedA.length > 0 && sceneB !== null && startSharpness >= MIN_SHARPNESS,
+      scenes.preview !== null && expectedA.length > 0 && sceneB !== null && startSharpness >= MIN_SHARPNESS,
       `program "${scenes.program}", second scene "${sceneB}", ${sources.length} sources under "${RTMP_ALL_SCENE}", ` +
       `sharpness ${startSharpness.toFixed(2)}` +
+      (scenes.preview === null ? ' (turn Studio Mode on)' : '') +
       (sceneB === null ? ' (set HUB_CHECK_SECOND_SCENE to a scene with other RTMP sources)' : '') +
       (startSharpness < MIN_SHARPNESS ? ' (put a clip with detail in program)' : ''))) return
 
@@ -106,7 +143,7 @@ async function runCheck(client, { env = process.env, log = console.log } = {}) {
       fs.writeFileSync(path.join(shotDir, file), Buffer.from(imageData.split(',')[1], 'base64'))
     }
 
-    manager = new ObsManager(nconf, null, { client, autoConnect: false })
+    manager = new ObsManager(nconf, null, { client: bot.botClient, autoConnect: false })
     manager.isConnected = true
     manager.programSceneName = scenes.program
 
@@ -121,23 +158,27 @@ async function runCheck(client, { env = process.env, log = console.log } = {}) {
     await shot('cover-off.png')
 
     const blurred = async () => enabledBlurSources(await snapshotFilters(client, sources))
-    const reaches = (expected, timeoutMs) => waitFor(async () => same(await blurred(), expected), timeoutMs)
+    const reaches = (expected) => waitFor(async () => same(await blurred(), expected), deadlineMs, signal)
     const audioSame = async () => same(await snapshotAudio(client, sources), audio)
     const programIs = async (name) => (await currentScenes(client)).program === name
     // Waits until the watcher has had two more answers (or failures), then lets the second one apply.
     const twoPolls = async () => {
       const n = endpoint.requests.length
-      const polled = await waitFor(() => endpoint.requests.length >= n + 2, SWITCH_DEADLINE_MS + pollSecs * 1000)
+      const polled = await waitFor(() => endpoint.requests.length >= n + 2, deadlineMs + pollSecs * 1000, signal)
       await sleep(500)
       return polled
     }
     const count = (re) => posts.filter((p) => re.test(p)).length
 
+    const startWatcher = () => {
+      const w = new CoverWatcher(nconf, manager, async (text) => { posts.push(text); log(`      post: ${text}`) })
+      w.start()
+      return w
+    }
     endpoint.set({ cover: true })
-    watcher = new CoverWatcher(nconf, manager, async (text) => { posts.push(text); log(`      post: ${text}`) })
     let t0 = Date.now()
-    watcher.start()
-    let ok = await reaches(expectedA, SWITCH_DEADLINE_MS)
+    watcher = startWatcher()
+    let ok = await reaches(expectedA)
     check('cover: true blurs the program sources within 15 s', ok, `${Date.now() - t0} ms, enabled [${(await blurred()).join(', ')}]`)
     const soft = await measureUntil(client, scenes.program, (v) => v <= startSharpness * BLUR_RATIO, Date.now() + 2000)
     await shot('cover-on.png')
@@ -161,37 +202,59 @@ async function runCheck(client, { env = process.env, log = console.log } = {}) {
     ok = await twoPolls()
     check('a manual off holds while the endpoint says cover', ok && same(await blurred(), []))
     await manager.releaseBlurHold()
-    check('auto applies the endpoint state again', await reaches(expectedA, SWITCH_DEADLINE_MS))
+    check('auto applies the endpoint state again', await reaches(expectedA))
 
-    t0 = Date.now()
-    await client.call('SetCurrentProgramScene', { sceneName: sceneB })
-    ok = await reaches(expectedB, SWITCH_DEADLINE_MS)
-    check('blur follows the program to the second scene', ok, `${Date.now() - t0} ms, enabled [${(await blurred()).join(', ')}]`)
+    // Scene steps: the watcher is stopped, so only the bot's reaction to the transition can move the blur.
+    watcher.stop()
+    await sleep(500) // lets an answer already on its way finish
+    let ended = 0
+    bot.on('SceneTransitionEnded', () => { ended++ })
+    // One scene change, the way the bot's transition does it: preview, then the Studio Mode transition.
+    const sceneStep = async (name, scene, before, after) => {
+      const was = await blurred()
+      const from = (await currentScenes(client)).program
+      const endedBefore = ended
+      const start = Date.now()
+      await bot.send('SetCurrentPreviewScene', { sceneName: scene })
+      await bot.send('TriggerStudioModeTransition')
+      const changed = from !== scene && await waitFor(() => programIs(scene), deadlineMs, signal)
+      const followed = changed && same(was, before) && await reaches(after)
+      const ms = Date.now() - start
+      // The event can trail the filters by a moment; it is reported, and the blur is what passes or fails.
+      await waitFor(() => ended > endedBefore, followed ? 1000 : 0, signal)
+      check(name, followed,
+        `${ms} ms, program "${from}" -> "${(await currentScenes(client)).program}", blur [${was.join(', ')}] -> ` +
+        `[${(await blurred()).join(', ')}], expected [${before.join(', ')}] -> [${after.join(', ')}]` +
+        (ended > endedBefore ? '' : ', no SceneTransitionEnded from OBS'))
+    }
+    await sceneStep('blur follows the program to the second scene', sceneB, expectedA, expectedB)
     await manager.setBlur(false)
-    await client.call('SetCurrentProgramScene', { sceneName: scenes.program })
-    check('a manual off is released at the next scene', await reaches(expectedA, SWITCH_DEADLINE_MS))
+    await sceneStep('a manual off is released at the next scene', scenes.program, [], expectedA)
 
+    watcher = startWatcher()
+    await twoPolls()
+    const beforeOff = await blurred()
     endpoint.set({ cover: false })
     t0 = Date.now()
-    ok = await reaches([], SWITCH_DEADLINE_MS)
+    ok = same(beforeOff, expectedA) && await reaches([])
     const off = Date.now() - t0
     check('cover: false switches blur off within 15 s, scene and audio unchanged',
-      ok && await programIs(scenes.program) && await audioSame(), `${off} ms`)
+      ok && await programIs(scenes.program) && await audioSame(), `${off} ms, blur before [${beforeOff.join(', ')}]`)
     const within = (v) => Math.abs(v - startSharpness) <= startSharpness * RESTORE_TOLERANCE
     const sharp = await measureUntil(client, scenes.program, within, Date.now() + 2000)
     check('program picture sharpness restored', within(sharp), `${startSharpness.toFixed(2)} -> ${sharp.toFixed(2)}`)
   } catch (err) {
-    check('check ran without an exception', false, err?.message ?? String(err))
+    // An interruption can surface as any error from a wait or call it cut short.
+    check('check ran without an exception', false, signal?.aborted ? 'interrupted' : err?.message ?? String(err))
   } finally {
-    watcher?.stop()
+    // The one restore path: normal end, failure and interruption. Stop the poll and detach the bot first,
+    // then put the scenes back, then the filters.
     try {
-      // Waits for a switch still in flight, and leaves nothing that would blur again on the restoring scene change.
-      if (watcher) { await manager.setCoverState(false); await manager.setBlur(false) }
-    } catch (err) {
-      log(`      cover off before restore failed: ${err?.message ?? err}`)
-    }
-    try {
-      for (const s of await restoreState(client, { recorded, sources, reportedCreated })) check(s.name, s.ok, s.detail)
+      watcher?.stop()
+      await bot.close()
+      for (const part of [{ scenes: recorded?.scenes }, { filters: recorded?.filters }]) {
+        for (const s of await restoreState(client, { recorded: part, sources, reportedCreated })) check(s.name, s.ok, s.detail)
+      }
     } catch (err) {
       check('restore ran without an exception', false, err?.message ?? String(err))
     }
@@ -206,5 +269,13 @@ async function runCheck(client, { env = process.env, log = console.log } = {}) {
 module.exports = { runCheck }
 
 if (require.main === module) {
-  main(runCheck)
+  // Ctrl-C and SIGTERM stop the check, which restores OBS and exits 1. Further signals do not cut the restore short.
+  const interrupt = new AbortController()
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      console.log(`      ${sig}: stopping and restoring OBS, please wait`)
+      interrupt.abort()
+    })
+  }
+  main((client) => runCheck(client, { signal: interrupt.signal }))
 }
