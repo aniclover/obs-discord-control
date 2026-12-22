@@ -790,6 +790,199 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
     }
   })
 
+  describe('a scene name that setup gets late (#30)', () => {
+    // Answers the first name request of a side at once, but delivers it only on release.
+    function holdName(request) {
+      const call = fake.obs.call.bind(fake.obs)
+      const held = { release: null }
+      fake.obs.call = async (req, data) => {
+        const answer = await call(req, data)
+        if (req === request && !held.release) await new Promise((resolve) => { held.release = resolve })
+        return answer
+      }
+      return held
+    }
+
+    for (const [side, request, other, written, untouched] of [
+      ['preview', 'GetCurrentPreviewScene', 'program', 'REC 1', 'RTMP 2'],
+      ['program', 'GetCurrentProgramScene', 'preview', 'REC 1', 'RTMP 1'],
+    ]) {
+      it(`a newer ${side} scene is kept, and the next transition fades its source`, async () => {
+        const held = holdName(request)
+        newManager()
+        await waitFor(() => held.release)
+        fake.obs[side] = 'Scene C'
+        fake.emitEvent(`CurrentP${side.slice(1)}SceneChanged`, { sceneName: 'Scene C' })
+        await waitFor(() => manager[`${side}Sources`][0]?.sourceName === 'REC 1')
+        held.release()
+        await waitFor(() => manager[`${other}Sources`].length > 0)
+        await quiet()
+        assert.equal(manager[`${side}SceneName`], 'Scene C')
+        assert.deepEqual(manager[`${side}Sources`].map((s) => s.sourceName), ['REC 1'])
+
+        fake.requests.length = 0
+        manager.transitionCrossfadeDurationSecs = 0.2
+        manager.transitionVisualDelaySecs = 0
+        manager.transitionTargetDB = -10
+        await (await manager.transition()).failure
+        const names = fake.requestsOf('SetInputVolume').map((r) => r.requestData.inputName)
+        assert.ok(names.includes(written), `writes: ${names}`)
+        assert.ok(!names.includes(untouched), `writes: ${names}`)
+      })
+    }
+
+    it('a late program name after SceneTransitionEnded does not replace a newer program scene', async () => {
+      await startConnected()
+      const held = holdName('GetCurrentProgramScene')
+      fake.emitEvent('SceneTransitionEnded', {})
+      await waitFor(() => held.release)
+      fake.obs.program = 'Scene C'
+      fake.emitEvent('CurrentProgramSceneChanged', { sceneName: 'Scene C' })
+      await waitFor(() => manager.programSceneName === 'Scene C')
+      held.release()
+      await new Promise((r) => setTimeout(r, 100))
+      assert.equal(manager.programSceneName, 'Scene C')
+    })
+  })
+
+  describe('a scene pair that changes during a transition (#30)', () => {
+    // Program RTMP 1 at -6 dB, preview RTMP 2 at -12 dB, target -10 dB.
+    async function press({ fadeSecs = 1, delaySecs = 0.3, prepare } = {}) {
+      if (!manager) await startConnected({ tt_transition_direction: 'advance' }, prepare)
+      manager.transitionCrossfadeDurationSecs = fadeSecs
+      manager.transitionVisualDelaySecs = delaySecs
+      manager.transitionTargetDB = -10
+      return manager.transition()
+    }
+    const level = (name) => fake.obs.inputs[name].volumeDb
+    const fading = () => waitFor(() => level('RTMP 1') < -6)
+    const triggers = () => fake.requestsOf('TriggerStudioModeTransition').length
+    const changePreview = () => fake.obs.call('SetCurrentPreviewScene', { sceneName: 'Scene C' })
+    const changeProgram = (name) => {
+      fake.obs.program = name
+      fake.emitEvent('CurrentProgramSceneChanged', { sceneName: name })
+    }
+    async function assertStopped(notice) {
+      assert.equal(level('RTMP 1'), -6)
+      assert.equal(level('RTMP 2'), -12)
+      assert.equal(fake.requestsOf('TriggerHotkeyByKeySequence').length, 0)
+      assert.match(notice, /^Transition stopped: /)
+      const sent = fake.requestsOf('SetInputVolume').length
+      await new Promise((r) => setTimeout(r, 300))
+      assert.equal(fake.requestsOf('SetInputVolume').length, sent, 'no write after the stop')
+    }
+
+    it('a preview change before the trigger: no trigger, both levels back, one message; a second press works', async () => {
+      const { failure } = await press()
+      await fading()
+      await changePreview()
+      const notice = await failure
+      assert.equal(triggers(), 0)
+      await assertStopped(notice)
+      assert.match(notice, /preview scene changed/)
+      assert.equal(level('REC 1'), -20)
+
+      const again = await press({ fadeSecs: 0.2, delaySecs: 0 })
+      assert.equal(again.ignored, false)
+      assert.equal(await again.failure, null)
+      assert.equal(triggers(), 1)
+      assert.equal(level('RTMP 1'), -100)
+    })
+
+    it('a program change to an unrelated scene before the trigger is stopped the same way', async () => {
+      const { failure } = await press()
+      await fading()
+      changeProgram('Scene C')
+      const notice = await failure
+      assert.equal(triggers(), 0)
+      await assertStopped(notice)
+      assert.match(notice, /program scene changed/)
+    })
+
+    it('a program that moves to a scene with the incoming source keeps that source up', async () => {
+      const { failure } = await press({ prepare: (obs) => { obs.scenes['Scene B2'] = [{ ...SRC('RTMP 2'), sceneItemId: 1 }] } })
+      await fading()
+      changeProgram('Scene B2')
+      const notice = await failure
+      assert.equal(triggers(), 0)
+      assert.equal(level('RTMP 1'), -6)
+      assert.ok(level('RTMP 2') > -12, `RTMP 2 at ${level('RTMP 2')}`)
+      assert.match(notice, /RTMP 2 is in the scene now on program/)
+    })
+
+    it('OBS switching to the incoming scene by itself: no trigger, and the crossfade finishes', async () => {
+      const { failure } = await press({ fadeSecs: 0.5 })
+      await fading()
+      changeProgram('Scene B')
+      const notice = await failure
+      assert.equal(triggers(), 0)
+      assert.equal(level('RTMP 1'), -100)
+      assert.equal(level('RTMP 2'), -10)
+      assert.match(notice, /already switched/)
+    })
+
+    for (const [name, fadeSecs] of [['during the fades', 1], ['after the fades have ended', 0.05]]) {
+      it(`a refused trigger ${name}: both levels back and one message; a second press works`, async () => {
+        fake.failRequest('TriggerStudioModeTransition', 506, 'studio mode is not active')
+        const { failure } = await press({ fadeSecs })
+        const notice = await failure
+        assert.equal(triggers(), 1)
+        await assertStopped(notice)
+        assert.match(notice, /studio mode is not active/)
+        assert.equal((await press({ fadeSecs: 0.05, delaySecs: 0 })).ignored, false)
+      })
+    }
+
+    it('a local incoming source at -inf goes back to -inf', async () => {
+      fake.failRequest('TriggerStudioModeTransition', 506)
+      const { failure } = await press({ prepare: (obs) => { obs.preview = 'Scene C'; obs.inputs['REC 1'].volumeDb = -100 } })
+      await failure
+      assert.equal(level('REC 1'), -100)
+      assert.equal(level('RTMP 1'), -6)
+    })
+
+    it('a refused level restore is reported and does not leave the guard on', async () => {
+      fake.failRequest('TriggerStudioModeTransition', 506)
+      const call = fake.obs.call.bind(fake.obs)
+      fake.obs.call = (req, data) => req === 'SetInputVolume' && data.inputName === 'RTMP 1' && data.inputVolumeDb === -6
+        ? Promise.reject(Object.assign(new Error('synthetic restore refusal'), { code: 500 }))
+        : call(req, data)
+      const { failure } = await press()
+      const notice = await failure
+      assert.match(notice, /RTMP 1 \(synthetic restore refusal\)/)
+      assert.equal(level('RTMP 2'), -12)
+      assert.equal((await press({ delaySecs: 0 })).ignored, false)
+    })
+
+    it('OBS switching to the incoming scene while the levels are put back leaves that source up', async () => {
+      fake.failRequest('TriggerStudioModeTransition', 506)
+      const call = fake.obs.call.bind(fake.obs)
+      let release
+      fake.obs.call = async (req, data) => {
+        if (req === 'SetInputVolume' && data.inputName === 'RTMP 1' && data.inputVolumeDb === -6) {
+          await new Promise((resolve) => { release = resolve })
+        }
+        return call(req, data)
+      }
+      const { failure } = await press()
+      await waitFor(() => release)
+      changeProgram('Scene B')
+      await waitFor(() => manager.programSceneName === 'Scene B')
+      release()
+      assert.match(await failure, /RTMP 2 is in the scene now on program/)
+      assert.ok(level('RTMP 2') > -12, `RTMP 2 at ${level('RTMP 2')}`)
+    })
+
+    it('a preview change after the trigger changes nothing', async () => {
+      const { failure } = await press({ fadeSecs: 0.5, delaySecs: 0.05 })
+      await waitFor(() => triggers() === 1)
+      await changePreview()
+      assert.equal(await failure, null)
+      assert.equal(level('RTMP 1'), -100)
+      assert.equal(level('RTMP 2'), -10)
+    })
+  })
+
   describe('fetchSceneList', () => {
     it('returns and stores the scene list from GetSceneList', async () => {
       await startConnected()
