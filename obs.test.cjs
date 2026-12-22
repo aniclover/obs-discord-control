@@ -513,3 +513,36 @@ test('#25 the presser of the transition button gets the error once', async (t) =
   assert.equal(followUps[0].ephemeral, true)
   assert.match(followUps[0].content, /RTMP 1/)
 })
+
+// #25: an OBS request that never gets an answer counts as refused after 5 s.
+function unanswered(fake, matches) {
+  const call = fake.call.bind(fake)
+  fake.call = (req, data) => matches(req, data) ? new Promise(() => {}) : call(req, data)
+}
+
+test('#25 an unanswered fade write is treated as refused and the transition finishes', async (t) => {
+  const { m, fake } = await studio(t)
+  const nth = refuse('RTMP 1')
+  unanswered(fake, nth)
+  const { failure } = await m.transition()
+  await advance(t, 7000)
+  assert.equal((await m.transition()).ignored, true, 'the fades are still running')
+  await advance(t, 13000)
+  assert.match(await failure, /RTMP 1 \(no answer from OBS to SetInputVolume/)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  assert.equal(fake.inputs['RTMP 2'].volumeDb, 0)
+  assert.equal((await m.transition()).ignored, false)
+  await advance(t, 20000)
+})
+
+test('#25 an unanswered duration request does not keep the blur hold', async (t) => {
+  const { m, fake } = await studio(t)
+  await m.setBlur(true)
+  unanswered(fake, (req) => req === 'GetCurrentSceneTransition')
+  await m.transition()
+  await advance(t, 12000)
+  assert.equal(m.blurSource, 'manual', 'the duration request is still pending')
+  await advance(t, 6000)
+  assert.equal(m.blurSource, 'auto')
+  assert.equal(m.blurOn, false)
+})

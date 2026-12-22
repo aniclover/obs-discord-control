@@ -7,6 +7,8 @@ const { ObsManager } = require('../obs.cjs')
 const { SRC } = require('../fake-obs.cjs')
 const { FakeObsServer } = require('./fakes/obs-server.cjs')
 const { waitFor, fakeNconf, quietConsole } = require('./helpers.cjs')
+const { CommandManager } = require('../commands.cjs')
+const { FakeChannel, buttonInteraction, selectInteraction, slashInteraction } = require('./fakes/discord.cjs')
 
 const PLAY = 'OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY'
 const PAUSE = 'OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE'
@@ -598,6 +600,56 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       assert.equal((await manager.transition()).ignored, false)
       await waitFor(() => fake.requestsOf('TriggerStudioModeTransition').length === 2)
       await new Promise((r) => setTimeout(r, 100))
+    })
+
+    it('a disconnect with a fade write in flight ends the transition; a press after the reconnect is accepted', async () => {
+      await startConnected()
+      fastTransition()
+      manager.transitionTargetDB = -30
+      const call = fake.obs.call.bind(fake.obs)
+      let writes = 0
+      let held = false
+      fake.obs.call = (req, data) => {
+        if (req === 'SetInputVolume' && data.inputName === 'RTMP 1' && ++writes === 2) {
+          held = true
+          return new Promise(() => {}) // never answered
+        }
+        return call(req, data)
+      }
+      await manager.transition()
+      await waitFor(() => held)
+      fake.dropClients()
+      await waitFor(() => fake.identifyCount === 2)
+      await connected()
+      await new Promise((r) => setTimeout(r, 300)) // longer than what was left of the fade
+      assert.equal(writes, 2, 'no stale write on the new connection')
+      assert.equal((await manager.transition()).ignored, false)
+      await waitFor(() => fake.obs.inputs['RTMP 1'].volumeDb === -100 || fake.obs.inputs['RTMP 2'].volumeDb === -100)
+      await quiet()
+    })
+
+    it('requests pending at a disconnect are rejected without an unhandled rejection', async () => {
+      await startConnected({ tt_transition_direction: 'advance' })
+      let held = 0
+      fake.obs.call = () => { held++; return new Promise(() => {}) }
+      const commands = new CommandManager({ get: () => undefined }, manager, { streamListMsg: '' })
+      commands.ready(new FakeChannel())
+      const ids = ['upScene', 'downScene', 'prevLouder', 'prevSofter', 'prevPlayPause', 'prevReload', 'prevRetransform', 'progPlayPause', 'progReload', 'ttAdvance', 'ttRetract']
+      for (const id of ids) commands.interact(buttonInteraction(id))
+      commands.interact(selectInteraction('selectPreviewDB', ['-10']))
+      for (const command of ['list_scenes', 'preview_volume', 'mute_preview']) {
+        commands.interact(slashInteraction(command, { db: -10, muted: true }))
+      }
+      fake.emitEvent('CurrentProgramSceneChanged', { sceneName: 'Scene B' })
+      fake.emitEvent('CurrentPreviewSceneChanged', { sceneName: 'Scene A' })
+      await waitFor(() => held >= 15, { message: 'requests in flight' })
+      fake.dropClients()
+      // Dropped again while the on-connect fetch is waiting.
+      const before = held
+      await waitFor(() => fake.identifyCount === 2 && held > before)
+      fake.dropClients()
+      await new Promise((r) => setTimeout(r, 100))
+      commands.close()
     })
 
     it('does not start a local-play request for a non-local preview source', async () => {

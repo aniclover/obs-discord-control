@@ -167,6 +167,9 @@ const programDBSelectRow = new ActionRowBuilder()
   )
 
 
+// An OBS request can fail where nobody waits for the outcome: log it, do not crash.
+const logFailure = (err) => console.log('OBS request failed: '+err)
+
 module.exports.CommandManager = class {
   /** @type {ObsManager} */
   obs = null;
@@ -243,7 +246,7 @@ module.exports.CommandManager = class {
   async #select(interaction) {
     switch (interaction.customId) {
       case "selectPreviewDB":
-        this.obs.setPreviewSourceVolume(parseFloat(interaction.values[0]));
+        this.obs.setPreviewSourceVolume(parseFloat(interaction.values[0]))?.catch(logFailure);
         break;
       default:
         console.log("Select menu id: "+interaction.customId+" value: "+interaction.values[0])
@@ -329,7 +332,7 @@ module.exports.CommandManager = class {
         this.obs.reloadPreviewSource();
         break;
       case "prevRetransform":
-        this.obs.retransformPreviewSource();
+        this.obs.retransformPreviewSource()?.catch(logFailure);
         break;
       case "progPlayPause":
         this.obs.playPauseProgramSource();
@@ -409,7 +412,7 @@ module.exports.CommandManager = class {
             if (db_prev > 0) {
               interaction.reply("Requested target greater than 0 dB. Ignoring...");
             } else {
-              this.obs.setPreviewSourceVolume(db_prev)
+              this.obs.setPreviewSourceVolume(db_prev)?.catch(logFailure)
               interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)`)
             }
             break;
@@ -451,7 +454,7 @@ module.exports.CommandManager = class {
     }
 
     if (interaction.isCommand()) {
-      this.#command(interaction);
+      this.#command(interaction).catch(logFailure);
     } else if (interaction.isButton()) {
       this.#button(interaction)
     } else if (interaction.isStringSelectMenu()) {
