@@ -132,6 +132,7 @@ class FakeObs extends EventEmitter {
         if (next) this.#input(data.inputName).mediaState = next
         return {}
       }
+      case 'GetCurrentSceneTransition': return { transitionName: 'Fade', transitionFixed: false, transitionDuration: 50 }
       case 'GetStreamStatus': return { outputActive: this.streaming }
       case 'GetRecordStatus': return { outputActive: this.recording }
       case 'GetSourceFilterList':

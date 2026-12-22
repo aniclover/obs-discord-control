@@ -81,6 +81,11 @@ module.exports.ObsManager = class {
   #requestTimeoutMs = REQUEST_TIMEOUT_MS
   #pendingRequests = new Set() // reject functions, called when the connection closes
   #connection = new AbortController() // aborted and replaced when the connection closes
+  // Per side: notRead from the start of a source read until the latest one succeeds. The source list is empty
+  // meanwhile, but an empty list alone says nothing: a scene may have no media source.
+  #notRead = {program: false, preview: false}
+  #reads = {program: 0, preview: 0} // reads started, to tell an overtaken one
+  #reading = {program: 0, preview: 0} // reads in flight
 
   // Blur: one switch for the program picture. blurOn is the committed state.
   // blurSource: who set it. 'manual' (a press) holds until auto or the program settles on another scene;
@@ -342,7 +347,9 @@ module.exports.ObsManager = class {
     const transition = this.#botTransitions
     let durationMs = MAX_TRANSITION_DURATION_MS // unknown: the old picture may be on the stream that long
     try {
-      durationMs = (await this.#call('GetCurrentSceneTransition')).transitionDuration ?? 0
+      // OBS answers null for a fixed transition: that is unknown too.
+      const {transitionDuration} = await this.#call('GetCurrentSceneTransition')
+      if (Number.isFinite(transitionDuration) && transitionDuration > 0) durationMs = transitionDuration
     } catch (err) {
       console.log('Blur: could not read the transition duration: '+err)
     }
@@ -443,11 +450,12 @@ module.exports.ObsManager = class {
   }
 
   async setPreviewSourceVolume(dB) {
-    if (!this.isConnected || this.previewSources.length < 1) return;
+    if (!this.isConnected || (this.previewSources.length < 1 && !this.#notRead.preview)) return;
 
     const source = this.previewSources[0]
     // Moving the fader of a source the bot left at the floor would put it on the stream: only the target changes.
-    if (!isAtFadeFloor(source)) await this.#changeDB(source.sourceName, dB)
+    // So too while the preview is being read.
+    if (source && !isAtFadeFloor(source)) await this.#changeDB(source.sourceName, dB)
     this.transitionTargetDB = dB;
   }
 
@@ -547,6 +555,11 @@ module.exports.ObsManager = class {
     if (!this.isConnected) return;
     if (this.#transitionRunning) {
       return { ignored: true, notice: 'A transition is already running.' }
+    }
+    const notRead = ['preview', 'program'].filter((side) => this.#notRead[side])
+    if (notRead.length > 0) {
+      for (const side of notRead) this.#logFailure(this.#readAgain(side))
+      return { ignored: true, notice: `The bot has not read the ${notRead.join(' and ')} scene from OBS yet. Reading it again: press Transition again in a few seconds.` }
     }
     this.#transitionRunning = true
     this.#botAwaitingEnd = true
@@ -975,12 +988,60 @@ module.exports.ObsManager = class {
     this.obs.disconnect()
   }
 
+  /**
+   * Read the sources of one side's scene. Only the latest read of a side, on the connection it started on, counts:
+   * returns false for any other, which changes nothing.
+   */
+  async #readSources(side, sceneName) {
+    const read = ++this.#reads[side]
+    const connection = this.#connection.signal
+    this.#markNotRead(side)
+    this.#reading[side]++
+    try {
+      const sources = await this.#fetchSources(sceneName)
+      if (read !== this.#reads[side] || connection.aborted) return false
+      this[`${side}Sources`] = sources
+      this.#notRead[side] = false
+      return true
+    } finally {
+      this.#reading[side]--
+    }
+  }
+
+  #markNotRead(side) {
+    this.#notRead[side] = true
+    this[`${side}Sources`] = []
+  }
+
+  /** For a refused press: scene name first, then its sources, unless a read of this side is already running. */
+  async #readAgain(side) {
+    if (this.#reading[side] > 0) return
+    const read = this.#reads[side]
+    let scene
+    this.#reading[side]++
+    try {
+      scene = side === 'program'
+        ? (await this.#call('GetCurrentProgramScene')).currentProgramSceneName
+        : (await this.#call('GetCurrentPreviewScene')).currentPreviewSceneName
+    } finally {
+      this.#reading[side]--
+    }
+    if (read !== this.#reads[side]) return // a scene event has started a newer read
+    if (side === 'program') {
+      this.#onProgramScene(scene)
+      this.#followProgram()
+      await this.#updateProgramScene(scene)
+    } else {
+      await this.#updatePreviewScene(scene)
+    }
+    this.#priorityUpdate()
+  }
+
   async #updateProgramScene(name) {
     this.programSceneName = name;
     this.programSceneIndex = this.#findSceneIndex(name)
 
-    this.programSources = await this.#fetchSources(name);
-    this.#logFailure(this.#syncRtmpAll());
+    if (await this.#readSources('program', name)) this.#logFailure(this.#syncRtmpAll());
   }
 
   async #updatePreviewScene(name) {
@@ -992,7 +1053,7 @@ module.exports.ObsManager = class {
     const duringTransition = this.#transitionRunning
     if (duringTransition) this.transitionTargetDB = DEFAULT_TARGET_DB
 
-    this.previewSources = await this.#fetchSources(name);
+    if (!await this.#readSources('preview', name)) return
 
     if (!duringTransition && this.previewSources.length > 0 && this.previewSources[0]) {
       this.transitionTargetDB = isAtInf(this.previewSources[0]) ? DEFAULT_TARGET_DB : this.previewSources[0].dB;
@@ -1001,6 +1062,9 @@ module.exports.ObsManager = class {
   }
 
   async #syncRtmpAll() {
+    // With a side not read its list is empty, which would switch its item off for a moment.
+    if (this.#notRead.program || this.#notRead.preview) return
+
     const trackMap = new Map(this.rtmpAllMap);
 
     for (const s of this.programSources.concat(this.previewSources)) {
@@ -1052,6 +1116,8 @@ module.exports.ObsManager = class {
   async #onOBSConnected() {
     clearInterval(this.#reconnectInterval)
     this.#awaitingReconcile = true
+    this.#markNotRead('program')
+    this.#markNotRead('preview')
     this.isConnected = true
     try {
       this.scenes = await this.fetchSceneList();
@@ -1102,6 +1168,8 @@ module.exports.ObsManager = class {
     if (this.#closed) return
     // An end event sent while disconnected never arrives.
     this.#clearTransition()
+    this.#markNotRead('program')
+    this.#markNotRead('preview')
     if (this.isConnected == true) {
       this.isConnected = false
       this.previewSceneName = "unknown"

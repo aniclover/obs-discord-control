@@ -762,6 +762,34 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
     }
   })
 
+  describe('a preview that setup could not read', () => {
+    for (const [how, arrange] of [
+      ['refused', () => Promise.reject(Object.assign(new Error('506 studio mode is not active'), { code: 506 }))],
+      ['unanswered', () => new Promise(() => {})],
+    ]) {
+      it(`a ${how} preview request: one connection, the press is refused, a later press fades`, async () => {
+        const call = fake.obs.call.bind(fake.obs)
+        let failing = true
+        fake.obs.call = (req, data) => failing && req === 'GetCurrentPreviewScene' ? arrange() : call(req, data)
+        manager = new ObsManager(config(), () => {}, { reconnectIntervalMs: 50, requestTimeoutMs: 100 })
+        await waitFor(() => manager.isConnected && manager.programSources.length > 0)
+        await new Promise((r) => setTimeout(r, 300))
+        assert.equal(fake.identifyCount, 1)
+        fake.requests.length = 0
+        manager.transitionCrossfadeDurationSecs = 0.2
+        manager.transitionVisualDelaySecs = 0
+        assert.equal((await manager.transition()).ignored, true)
+        await new Promise((r) => setTimeout(r, 300))
+        assert.deepEqual(fake.requests.filter((r) => !r.requestType.startsWith('Get')), [])
+        failing = false
+        assert.equal((await manager.transition()).ignored, true)
+        await waitFor(() => manager.previewSources.length > 0)
+        assert.equal((await manager.transition()).ignored, false)
+        await waitFor(() => fake.obs.inputs['RTMP 1'].volumeDb === -100)
+      })
+    }
+  })
+
   describe('fetchSceneList', () => {
     it('returns and stores the scene list from GetSceneList', async () => {
       await startConnected()

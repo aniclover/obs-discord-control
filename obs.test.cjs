@@ -199,11 +199,11 @@ async function advance(t, ms) {
 }
 
 /** Program Scene A (RTMP 1, -6 dB), preview Scene B (RTMP 2, -inf). The fake swaps them on a transition. */
-async function studio(t, { onUpdate = null, swapOnTrigger = true } = {}) {
+async function studio(t, { onUpdate = null, swapOnTrigger = true, requestTimeoutMs } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const fake = new FakeObs()
   fake.inputs['RTMP 2'].volumeDb = -100
-  const m = new ObsManager({ get: () => undefined }, onUpdate && (() => onUpdate(m)), { client: fake, autoConnect: false })
+  const m = new ObsManager({ get: () => undefined }, onUpdate && (() => onUpdate(m)), { client: fake, autoConnect: false, requestTimeoutMs })
   m.isConnected = true
   const show = (program, preview) => {
     fake.program = program
@@ -265,7 +265,7 @@ for (const [when, visualDelaySecs, eventAtMs, guardHeld] of [
 }
 
 test('#22 a transition that ends while OBS is still answering for the preview gives 0 dB', async (t) => {
-  const { m, fake } = await studio(t)
+  const { m, fake } = await studio(t, { requestTimeoutMs: 60000 }) // an answer slower than the fade
   const call = fake.call.bind(fake)
   let release
   const gate = new Promise((resolve) => { release = resolve })
@@ -633,5 +633,97 @@ for (const [side, source, final] of [
     await advance(t, 20000)
     const after = volumeWrites(fake, source).slice(sent)
     assert.deepEqual(after, [final])
+  })
+}
+
+// #25: a side whose scene has not been read cannot be transitioned: its sources would be the previous scene's.
+const notRead = (side) => `The bot has not read the ${side} scene from OBS yet. Reading it again: press Transition again in a few seconds.`
+const acted = (fake) => fake.log.filter(([r]) => ['SetInputVolume', 'SetInputMute', 'TriggerMediaInputAction', 'TriggerStudioModeTransition'].includes(r))
+
+for (const [side, event, field] of [['preview', 'CurrentPreviewSceneChanged', 'preview'], ['program', 'CurrentProgramSceneChanged', 'program']]) {
+  test(`#25 an unanswered ${side} read after a scene event refuses the press and reads again`, async (t) => {
+    const { m, fake, lastWrite } = await studio(t, { swapOnTrigger: false })
+    fake.scenes['Scene C'] = [SRC('REC 1')]
+    fake.inputs['REC 1'].volumeDb = side === 'preview' ? -100 : -20
+    let silent = true
+    unanswered(fake, (req, data) => silent && req === 'GetSceneItemList' && data.sceneName === 'Scene C')
+    fake[field] = 'Scene C'
+    fake.emit(event, { sceneName: 'Scene C' })
+    await advance(t, 6000) // the read has timed out
+    const refusedPress = await m.transition()
+    assert.equal(refusedPress.ignored, true)
+    assert.equal(refusedPress.notice, notRead(side))
+    await advance(t, 6000) // and so has the one the press started
+    assert.deepEqual(acted(fake), [])
+    silent = false
+    assert.equal((await m.transition()).ignored, true, 'this press starts the read that succeeds')
+    await advance(t, 100)
+    assert.equal((await m.transition()).ignored, false)
+    await advance(t, 15000)
+    if (side === 'preview') {
+      assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeDb: 0 })
+      assert.equal(lastWrite('RTMP 2'), undefined)
+    } else {
+      assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeMul: 0 })
+      assert.equal(lastWrite('RTMP 1'), undefined)
+    }
+  })
+}
+
+test('#25 a press while a read is running starts no second read', async (t) => {
+  const { m, fake } = await studio(t, { swapOnTrigger: false })
+  unanswered(fake, (req) => req === 'GetInputVolume')
+  fake.emit('CurrentPreviewSceneChanged', { sceneName: 'Scene B' })
+  const reads = fake.count('GetCurrentPreviewScene')
+  assert.equal((await m.transition()).ignored, true)
+  assert.equal(fake.count('GetCurrentPreviewScene'), reads)
+  await advance(t, 6000)
+})
+
+test('#25 of two overlapping preview reads the newer stays, also when the older answers last', async (t) => {
+  const { m, fake, show } = await studio(t, { swapOnTrigger: false })
+  fake.scenes['Scene C'] = [SRC('REC 1')]
+  const call = fake.call.bind(fake)
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  fake.call = async (req, data) => {
+    const answer = await call(req, data)
+    if (req === 'GetInputVolume' && data.inputName === 'RTMP 2') await gate
+    return answer
+  }
+  show('Scene A', 'Scene B')
+  await advance(t, 10)
+  show('Scene A', 'Scene C')
+  await advance(t, 10)
+  release()
+  await advance(t, 10)
+  assert.equal(m.previewSceneName, 'Scene C')
+  assert.deepEqual(m.previewSources.map((s) => s.sourceName), ['REC 1'])
+  assert.equal(m.transitionTargetDB, -20)
+})
+
+test('#25 a preview scene with no media source does not block the press', async (t) => {
+  const { m, fake, show } = await studio(t, { swapOnTrigger: false })
+  show('Scene A', 'DSK 1')
+  await advance(t, 10)
+  assert.equal((await m.transition()).ignored, false)
+  await advance(t, 15000)
+  assert.equal(fake.count('TriggerStudioModeTransition'), 1)
+})
+
+for (const transitionDuration of [null, undefined, 0]) {
+  test(`#25 a duration of ${transitionDuration} is unknown: the blur stays past 6 s and the end event releases it`, async (t) => {
+    const { m, fake } = await studio(t)
+    await m.setBlur(true)
+    const call = fake.call.bind(fake)
+    fake.call = async (req, data) => req === 'GetCurrentSceneTransition' ? { transitionFixed: true, transitionDuration } : call(req, data)
+    await m.transition()
+    await advance(t, 19000) // the fades end after about 11 s
+    assert.equal(m.blurSource, 'manual')
+    assert.equal(m.blurOn, true)
+    fake.emit('SceneTransitionEnded', {})
+    await advance(t, 100)
+    assert.equal(m.blurOn, false)
+    await advance(t, 20000)
   })
 }
