@@ -273,19 +273,22 @@ test('#22 an operator volume set between the two transitions wins', async (t) =>
   assert.deepEqual(lastWrite('RTMP 1'), { inputName: 'RTMP 1', inputVolumeDb: -12.5 })
 })
 
-for (const [when, visualDelaySecs, eventAtMs] of [
-  ['after the fade, before the guard clears', 12, 12100],
-  ['after the guard has cleared', 5, 11000],
+// The guard clears once the fade has ended (about 11 s) and the transition has been triggered.
+for (const [when, visualDelaySecs, eventAtMs, guardHeld] of [
+  ['after the fade, before the guard clears', 12, 11500, true],
+  ['after the guard has cleared', 5, 13000, false],
 ]) {
   test(`#22 a preview event that arrives ${when} gives 0 dB`, async (t) => {
-    const { m, show } = await studio(t, { swapOnTrigger: false })
+    const { m, show, lastWrite } = await studio(t, { swapOnTrigger: false })
     m.transitionVisualDelaySecs = visualDelaySecs
     m.transitionTargetDB = -12.5
     await m.transition()
     await advance(t, eventAtMs)
+    assert.deepEqual(lastWrite('RTMP 1'), { inputName: 'RTMP 1', inputVolumeMul: 0 }, 'the fade has ended')
     show('Scene B', 'Scene A')
     await advance(t, 100)
     assert.equal(m.transitionTargetDB, 0)
+    assert.equal((await m.transition()).ignored, guardHeld)
   })
 }
 
@@ -301,10 +304,11 @@ test('#22 a transition that ends while OBS is still answering for the preview gi
     return answer
   }
   await m.transition()
-  await advance(t, 11000)
+  await advance(t, 13000)
   release()
   await advance(t, 100)
   assert.equal(m.transitionTargetDB, 0)
+  assert.equal((await m.transition()).ignored, false, 'the transition had ended')
 })
 
 test('#22 an operator volume set while OBS is still answering for the preview wins', async (t) => {
@@ -359,3 +363,62 @@ test('#22 the status box is refreshed with the target the next transition will u
   await advance(t, 11000)
   assert.equal(shown.at(-1), 0)
 })
+
+// A local clip is started before the fade, so the fade begins after an await. Whatever changes in that
+// window belongs to the next press.
+const triggers = (fake) => fake.count('TriggerStudioModeTransition')
+for (const [changed, during, check] of [
+  ['the target (a preview event)', ({ show }) => show('Scene A', 'Scene C'),
+    async ({ t, lastWrite }) => {
+      await advance(t, 14000)
+      assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeDb: -12.5 })
+    }],
+  ['the preview source', ({ show }) => show('Scene A', 'Scene B'),
+    async ({ t, lastWrite }) => {
+      await advance(t, 14000)
+      assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeDb: -12.5 })
+      assert.equal(lastWrite('RTMP 2'), undefined)
+    }],
+  ['the program source', ({ fake }) => fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' }),
+    async ({ t, lastWrite }) => {
+      await advance(t, 14000)
+      assert.deepEqual(lastWrite('RTMP 1'), { inputName: 'RTMP 1', inputVolumeMul: 0 })
+      assert.equal(lastWrite('RTMP 2'), undefined)
+    }],
+  ['the fade time', ({ m }) => { m.transitionCrossfadeDurationSecs = 1 },
+    async ({ t, lastWrite }) => {
+      await advance(t, 5000)
+      assert.ok(lastWrite('REC 1').inputVolumeDb < -30, 'still fading over 10 s')
+      await advance(t, 9000)
+    }],
+  ['the visual delay', ({ m }) => { m.transitionVisualDelaySecs = 1 },
+    async ({ t, fake }) => {
+      await advance(t, 4000)
+      assert.equal(triggers(fake), 0)
+      await advance(t, 10000)
+      assert.equal(triggers(fake), 1)
+    }],
+]) {
+  test(`#22 the running transition keeps what the press saw: ${changed} changes while the clip starts`, async (t) => {
+    const studioState = await studio(t, { swapOnTrigger: false })
+    const { m, fake, show } = studioState
+    fake.scenes['Scene C'] = [SRC('REC 1')] // a local file
+    fake.inputs['REC 1'].volumeDb = -100
+    show('Scene A', 'Scene C')
+    await advance(t, 10)
+    m.transitionTargetDB = -12.5
+    const call = fake.call.bind(fake)
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    fake.call = async (req, data) => {
+      if (req === 'TriggerMediaInputAction') await gate
+      return call(req, data)
+    }
+    const pressed = m.transition()
+    during({ t, ...studioState })
+    await advance(t, 10) // the event's sources are fetched while the clip is still starting
+    release()
+    await pressed
+    await check({ t, ...studioState })
+  })
+}

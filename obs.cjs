@@ -463,24 +463,28 @@ module.exports.ObsManager = class {
     }
     this.#transitionRunning = true
 
-    try {
-      if (this.previewSources.length > 0) {
-        let previewSource = this.previewSources[0];
-        // console.log("Transition to: ")
-        // console.log(previewSource)
+    // What the press saw. Read before the first await: an OBS event can replace any of it, and a preview
+    // that arrives from here on sets the target of the next transition.
+    const press = {
+      programSource: this.programSources[0],
+      previewSource: this.previewSources[0],
+      targetDB: this.transitionTargetDB,
+      fadeMs: this.transitionCrossfadeDurationSecs * 1000,
+      visualDelayMs: this.transitionVisualDelaySecs * 1000,
+    }
 
-        if (previewSource.isLocal) {
-          await this.#playSource(previewSource.sourceName);
-        }
+    try {
+      if (press.previewSource?.isLocal) {
+        await this.#playSource(press.previewSource.sourceName);
       }
     } catch (err) {
       console.log('Transition: could not start the preview source: '+err)
     }
 
-    // Crossfade audio in NUDGE_DB increments to transitionTargetDB over transitionCrossfadeDurationSecs
-    const crossfade = this.#crossfadeTransitionToTarget();
+    // Crossfade audio in NUDGE_DB increments to the target over the fade time
+    const crossfade = this.#crossfadeTransitionToTarget(press);
 
-    // Delay by tansitionVisualDelaySecs before triggering OBS transition
+    // Delay by the visual delay before triggering OBS transition
     const trigger = new Promise((resolve) => setTimeout(async () => {
       try {
         await this.obs.call('TriggerStudioModeTransition');
@@ -491,7 +495,7 @@ module.exports.ObsManager = class {
         console.log('Transition: TriggerStudioModeTransition failed: '+err)
       }
       resolve()
-    }, this.transitionVisualDelaySecs*1000))
+    }, press.visualDelayMs))
 
     // However the fade ends, the next press is allowed again.
     Promise.allSettled([crossfade, trigger]).then((results) => {
@@ -558,13 +562,8 @@ module.exports.ObsManager = class {
     }
   }
 
-  async #crossfadeTransitionToTarget() {
-    if (!this.isConnected || this.programSources.length < 1 || this.previewSources.length < 1) return;
-
-    const programSource = this.programSources[0]
-    const previewSource = this.previewSources[0]
-    // The swap puts the old program in preview mid-fade and sets the target for the next transition.
-    const targetDB = this.transitionTargetDB
+  async #crossfadeTransitionToTarget({ programSource, previewSource, targetDB, fadeMs }) {
+    if (!this.isConnected || !programSource || !previewSource) return;
 
     // OBS mute silences nothing on the stream (#4) and only hides the meter: clear one someone set.
     if (previewSource.muted) {
@@ -581,7 +580,6 @@ module.exports.ObsManager = class {
       previewSource.dB = MUTE_DB
     }
 
-    const fadeMs = this.transitionCrossfadeDurationSecs * 1000
     // The preview only moves up: one already at or above the target is left alone, as before #4.
     const previewFades = (!previewAtFloor || liftPreview) && previewSource.dB < targetDB
     // The program only moves down: one already at or below the floor gets the -inf write and no fade.
