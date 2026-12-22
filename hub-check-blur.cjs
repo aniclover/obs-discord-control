@@ -18,6 +18,7 @@ const { addBlurFilters, BLUR_FILTER_NAME, HELPER_FILTER_NAME } = require('./hub-
 const RTMP_ALL_SCENE = 'RTMP All'
 const BLUR_DEADLINE_MS = 2000
 const TRANSITION_DEADLINE_MS = 5000
+const REQUEST_TIMEOUT_MS = 5000
 const SHOT_WIDTH = 480
 const SHOT_HEIGHT = 270
 const SHOT_FRAMES = 3
@@ -52,6 +53,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 class Interrupted extends Error {
   constructor() { super('interrupted') }
+}
+
+function failDetail(err, signal) {
+  if (err?.connectionLost || signal?.reason?.connectionLost) return 'connection lost'
+  if (signal?.aborted) return 'interrupted'
+  return err?.message ?? String(err)
 }
 
 // --- PNG and picture measure ------------------------------------------------------------------------------
@@ -228,32 +235,38 @@ function gate(client, signal) {
   return { send, on, close, botClient }
 }
 
-// A client whose pending calls reject when the connection closes, with one explicit reconnect attempt.
-// onLost runs once on the first close, so checks can end their waits through the same signal as Ctrl-C.
-function connectionClient(client, { reconnect, onLost } = {}) {
+// A client whose pending calls reject when the connection closes or a request goes unanswered, with one
+// explicit reconnect attempt. onLost runs once on the first loss, so checks end their waits through the
+// same signal as Ctrl-C.
+function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   let closed = null
   let reconnectTried = false
   const waiters = new Set()
-  const onClosed = () => {
-    const first = !closed
-    if (first) closed = Object.assign(new Error('connection closed'), { connectionLost: true })
+  const lose = (message) => {
+    if (closed) return
+    closed = Object.assign(new Error(message), { connectionLost: true })
     for (const reject of waiters) reject(closed)
     waiters.clear()
-    if (first) onLost?.()
+    onLost?.()
   }
-  client.on('ConnectionClosed', onClosed)
+  client.on('ConnectionClosed', () => lose('connection closed'))
   const call = (request, data) => {
     if (closed) return Promise.reject(closed)
     return new Promise((resolve, reject) => {
       let settled = false
+      let timer = null
       const finish = (fn, value) => {
         if (settled) return
         settled = true
+        clearTimeout(timer)
         waiters.delete(onLostWaiter)
         fn(value)
       }
       const onLostWaiter = (err) => finish(reject, err)
       waiters.add(onLostWaiter)
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => lose(`connection lost (request timed out after ${timeoutMs} ms)`), timeoutMs)
+      }
       Promise.resolve().then(() => client.call(request, data)).then(
         (value) => finish(resolve, value),
         (err) => finish(reject, err)
@@ -318,14 +331,17 @@ function itemRect(t) {
   const posX = Number.isFinite(t.positionX) ? t.positionX : 0
   const posY = Number.isFinite(t.positionY) ? t.positionY : 0
   const a = Number.isFinite(t.alignment) ? t.alignment : 0
-  let left, right, top, bottom
-  if (a & 1) { left = posX; right = posX + width }
-  else if (a & 2) { right = posX; left = posX - width }
-  else { left = posX - width / 2; right = posX + width / 2 }
-  if (a & 4) { top = posY; bottom = posY + height }
-  else if (a & 8) { bottom = posY; top = posY - height }
-  else { top = posY - height / 2; bottom = posY + height / 2 }
-  return { left, right, top, bottom, width, height }
+  let x1, x2, y1, y2
+  if (a & 1) { x1 = posX; x2 = posX + width }
+  else if (a & 2) { x2 = posX; x1 = posX - width }
+  else { x1 = posX - width / 2; x2 = posX + width / 2 }
+  if (a & 4) { y1 = posY; y2 = posY + height }
+  else if (a & 8) { y2 = posY; y1 = posY - height }
+  else { y1 = posY - height / 2; y2 = posY + height / 2 }
+  return {
+    left: Math.min(x1, x2), right: Math.max(x1, x2),
+    top: Math.min(y1, y2), bottom: Math.max(y1, y2), width, height
+  }
 }
 
 function whollyOutsideCanvas(t, baseWidth, baseHeight) {
@@ -334,7 +350,7 @@ function whollyOutsideCanvas(t, baseWidth, baseHeight) {
   // Ruling: a rotated item is treated as on the canvas; no corner maths.
   if (rotation % 360 !== 0) return false
   const { left, right, top, bottom, width, height } = itemRect(t)
-  if (!(width > 0 && height > 0)) {
+  if (width === 0 && height === 0) {
     // An idle async source has no picture size yet; decide by the item's anchor position.
     const posX = Number.isFinite(t.positionX) ? t.positionX : 0
     const posY = Number.isFinite(t.positionY) ? t.positionY : 0
@@ -369,7 +385,8 @@ async function boundsProblems(client, sources) {
       const where = `${sceneName} / ${item.sourceName}`
       if (item.sceneItemEnabled === false) { out.notChecked.push(`${where} (disabled)`); continue }
       if (t.scaleX === 0 || t.scaleY === 0) { out.failed.push(`${where} (scale 0)`); continue }
-      const idle = !(itemRect(t).width > 0 && itemRect(t).height > 0)
+      const rect = itemRect(t)
+      const idle = rect.width === 0 && rect.height === 0
       if (whollyOutsideCanvas(t, baseWidth, baseHeight)) {
         out.notChecked.push(`${where} (outside the canvas${idle ? ', no picture size yet' : ''})`)
         continue
@@ -405,7 +422,7 @@ async function studioTransition(client, sceneName, timeoutMs = TRANSITION_DEADLI
   const ended = new Promise((resolve, reject) => {
     const done = (err) => { cleanup(); if (err) reject(err); else resolve() }
     const onEnded = () => done()
-    const onClosed = () => done(new Error('connection closed'))
+    const onClosed = () => done(Object.assign(new Error('connection closed'), { connectionLost: true }))
     const onAbort = () => done(new Interrupted())
     cleanup = () => {
       clearTimeout(timer)
@@ -721,7 +738,7 @@ async function runCheck(client, { env = process.env, log = console.log, stateFil
       await studioTransition(checkClient, scenes.program, TRANSITION_DEADLINE_MS, signal)
       check('Studio Mode transition to the program scene', true, `"${scenes.program}"`)
     } catch (err) {
-      check('Studio Mode transition to the program scene', false, signal?.aborted ? 'interrupted' : err?.message ?? String(err))
+      check('Studio Mode transition to the program scene', false, failDetail(err, signal))
       return
     }
 
@@ -744,7 +761,7 @@ async function runCheck(client, { env = process.env, log = console.log, stateFil
     check('program picture sharpness restored', within(off.sharpness),
       `${start.sharpness.toFixed(2)} -> ${off.sharpness.toFixed(2)} (tolerance ${(RESTORE_TOLERANCE * 100).toFixed(0)}%)`)
   } catch (err) {
-    check('check ran without an exception', false, signal?.aborted ? 'interrupted' : err?.message ?? String(err))
+    check('check ran without an exception', false, failDetail(err, signal))
   } finally {
     // 6. Remove what was created, restore what was recorded. Restore comes first.
     try { manager.close() } catch {}
@@ -785,12 +802,17 @@ async function main(run = runCheck) {
     process.exit(1)
   }
   // A lost connection ends the check's waits through the same signal as Ctrl-C, then finally restores.
-  const client = connectionClient(raw, { reconnect: connect, onLost: () => interrupt.abort() })
+  const timeoutMs = envNumber(process.env.HUB_CHECK_REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS)
+  const client = connectionClient(raw, {
+    reconnect: connect,
+    onLost: () => interrupt.abort(Object.assign(new Error('connection lost'), { connectionLost: true })),
+    timeoutMs,
+  })
   let passed = false
   try {
     passed = (await run(client, { signal: interrupt.signal }))?.passed === true
   } finally {
-    try { await raw.disconnect() } catch {}
+    try { await Promise.race([raw.disconnect(), sleep(timeoutMs)]) } catch {}
   }
   process.exitCode = passed ? 0 : 1
   process.stdout.write('', () => process.exit(process.exitCode))
@@ -799,8 +821,8 @@ async function main(run = runCheck) {
 
 module.exports = { runCheck, decodePng, sharpness, tileRanges, detailKept, snapshotFilters, restoreState,
   restoreAfterRun, findDskScenes, listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil,
-  boundsProblems, blurChainProblems, studioTransition, gate, waitFor, connectionClient, Interrupted, main, envNumber,
-  BLUR_RATIO, RESTORE_TOLERANCE, DETAIL_KEEP, DETAIL_RANGE }
+  boundsProblems, blurChainProblems, studioTransition, gate, waitFor, connectionClient, Interrupted, failDetail, main,
+  envNumber, BLUR_RATIO, RESTORE_TOLERANCE, DETAIL_KEEP, DETAIL_RANGE }
 
 if (require.main === module) {
   main()

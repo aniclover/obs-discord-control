@@ -188,6 +188,16 @@ test('bounds ruling: on-canvas fails, scale 0 fails, disabled and off-canvas are
   }
 })
 
+test('a flipped item crossing the canvas edge is checked, not skipped', async () => {
+  const fake = fresh()
+  fake.scenes['Scene B'] = [noBoundsItem({ alignment: 5, positionX: 2020, positionY: 0, scaleX: -1, width: -1920 })]
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false, lines.join('\n'))
+  assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
+    /Scene B \/ RTMP 2/)
+  assert.ok(!lines.some((l) => /not checked.*Scene B \/ RTMP 2/.test(l)), lines.join('\n'))
+})
+
 test('no enabled filter after Blur fails, naming the source, and leaves pre-existing filters alone', async () => {
   const fake = fresh()
   fake.filters = { 'RTMP 1': { Blur: false }, 'RTMP 2': { Blur: false }, 'REC 1': { Blur: false } }
@@ -302,12 +312,12 @@ test('restore retries a failed scene read and a failed preview restore', async (
   }
 })
 
-const spawnBlur = async (setup) => {
+const spawnBlur = async (setup, env = {}) => {
   const server = new FakeObsServer()
   server.obs.filters = {}
   await server.start()
   const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-blur.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url } })
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, ...env } })
   let out = ''
   child.stdout.on('data', (d) => { out += d })
   const call = server.obs.call.bind(server.obs)
@@ -416,6 +426,8 @@ test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 6
     const code = await new Promise((resolve) => child.on('close', resolve))
     assert.equal(code, 1, out)
     assert.match(out, /RESULT: FAIL/)
+    assert.match(out, /FAIL  check ran without an exception  — connection lost/)
+    assert.ok(!/interrupted/.test(out), out)
     assert.ok(noFilters(server.obs), JSON.stringify(server.obs.filters))
     assert.equal(server.obs.program, 'Scene A')
     assert.equal(server.obs.preview, 'Scene B')
@@ -482,6 +494,67 @@ test('a lost connection that cannot reconnect lists what is still changed and ex
     child.kill('SIGKILL')
     await server.stop()
   }
+})
+
+const REQUEST_TYPES = ['GetStreamStatus', 'GetRecordStatus', 'GetCurrentProgramScene', 'GetCurrentPreviewScene',
+  'GetSceneItemList', 'GetSourceFilterList', 'GetSceneList', 'GetSourceScreenshot', 'GetVideoSettings', 'GetGroupList',
+  'CreateSourceFilter', 'SetSourceFilterEnabled', 'SetCurrentPreviewScene', 'TriggerStudioModeTransition',
+  'GetInputVolume', 'GetInputMute', 'GetInputSettings', 'GetMediaInputStatus', 'RemoveSourceFilter']
+
+const pool = async (items, limit, fn) => {
+  const results = []
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++
+      results[i] = await fn(items[i])
+    }
+  }))
+  return results
+}
+
+test('a fake OBS that stops answering at any request ends the check, restores or lists what is left, never PASS', { timeout: 120000 }, async () => {
+  const results = await pool(REQUEST_TYPES, 4, async (type) => {
+    const { code, out, server } = await spawnBlur(async ({ server, call }) => {
+      let stopped = false
+      server.obs.call = async (req, data) => {
+        if (!stopped && req === type) stopped = true
+        if (stopped) return new Promise(() => {})
+        return call(req, data)
+      }
+    }, { HUB_CHECK_REQUEST_TIMEOUT_MS: '150' })
+    return { type, code, out, server }
+  })
+  for (const { type, code, out, server } of results) {
+    assert.equal(code, 1, `${type}: ${out}`)
+    assert.match(out, /RESULT: FAIL/, `${type}: ${out}`)
+    assert.ok(!/RESULT: PASS/.test(out), `${type}: ${out}`)
+    const restored = noFilters(server.obs) && server.obs.program === 'Scene A' && server.obs.preview === 'Scene B'
+    assert.ok(restored || /FAIL  still changed in OBS/.test(out), `${type}: ${out}`)
+  }
+})
+
+test('SIGINT while a request is unanswered ends the check and restores OBS', { timeout: 60000 }, async () => {
+  let killedAt = null
+  const { code, out, server } = await spawnBlur(async ({ server, child, call }) => {
+    let hung = false
+    server.obs.call = async (req, data) => {
+      if (!hung && req === 'GetSceneList') {
+        hung = true
+        setTimeout(() => { killedAt = Date.now(); child.kill('SIGINT') }, 50)
+        return new Promise(() => {})
+      }
+      return call(req, data)
+    }
+  }, { HUB_CHECK_REQUEST_TIMEOUT_MS: '150' })
+  const elapsed = Date.now() - killedAt
+  assert.equal(code, 1, out)
+  assert.match(out, /RESULT: FAIL/)
+  assert.ok(!/RESULT: PASS/.test(out), out)
+  assert.ok(elapsed < 3000, `took ${elapsed} ms`)
+  assert.ok(noFilters(server.obs), JSON.stringify(server.obs.filters))
+  assert.equal(server.obs.program, 'Scene A')
+  assert.equal(server.obs.preview, 'Scene B')
 })
 
 test('pre-existing filters are kept and put back to their recorded state', async () => {
