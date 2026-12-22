@@ -8,6 +8,8 @@ const OBS_RESOURCE_NOT_FOUND = 600
 const RECONNECT_INTERVAL_MS = 5000
 
 const MIN_PRIORITY_UPDATE_INTERVAL_MS = 1000;
+// Times a scene read asks again for a level that changed while it was being read.
+const MAX_LEVEL_REREADS = 3
 
 // A request OBS has not answered within this counts as refused. The client itself waits for ever (#25).
 const REQUEST_TIMEOUT_MS = 5000
@@ -101,6 +103,7 @@ module.exports.ObsManager = class {
   #notRead = {program: false, preview: false}
   #reads = {program: 0, preview: 0} // reads started, to tell an overtaken one
   #reading = {program: 0, preview: 0} // reads in flight
+  #eventsDuringRead = new Set() // one Map per read in flight: input name -> {dB?, muted?} from events since it was last read
   #mediaStates = new Map() // input name -> what OBS last answered to GetMediaInputStatus
   #mediaReads = new Map() // input name -> reads started, to tell an overtaken one
 
@@ -1110,6 +1113,7 @@ module.exports.ObsManager = class {
       this.#priorityUpdate()
     })
     this.obs.on('InputVolumeChanged', (data) => {
+      this.#noteDuringRead(data.inputName, {dB: data.inputVolumeDb})
       if (this.previewSources.length > 0 && data.inputName === this.previewSources[0].sourceName) {
         this.previewSources[0].dB = data.inputVolumeDb;
 
@@ -1126,6 +1130,7 @@ module.exports.ObsManager = class {
       this.#priorityUpdate()
     })
     this.obs.on('InputMuteStateChanged', (data) => {
+      this.#noteDuringRead(data.inputName, {muted: data.inputMuted})
       if (this.previewSources.length > 0 && data.inputName === this.previewSources[0].sourceName) {
         this.previewSources[0].muted = data.inputMuted;
         this.previewSources[0].status = this.#makeSourceStatus(this.previewSources[0])
@@ -1224,8 +1229,24 @@ module.exports.ObsManager = class {
     const connection = this.#connection.signal
     this.#markNotRead(side)
     this.#reading[side]++
+    const events = new Map()
+    this.#eventsDuringRead.add(events)
     try {
       const sources = await this.#fetchSources(sceneName)
+      // An answer can be older than an event that arrived during the read: read the level of that source again.
+      for (let again = 0; again < MAX_LEVEL_REREADS && read === this.#reads[side]; again++) {
+        const stale = sources.filter((s) => events.has(s.sourceName))
+        if (stale.length === 0) break
+        for (const s of stale) {
+          events.delete(s.sourceName)
+          await this.#readLevel(s)
+        }
+      }
+      // A level that changed on every read: the newest event has it.
+      for (const s of sources.filter((s) => events.has(s.sourceName))) {
+        Object.assign(s, events.get(s.sourceName))
+        s.status = this.#makeSourceStatus(s)
+      }
       if (read !== this.#reads[side] || connection.aborted) return false
       this[`${side}Sources`] = sources
       this.#notRead[side] = false
@@ -1233,8 +1254,13 @@ module.exports.ObsManager = class {
       for (const source of sources) this.#readMedia(source.sourceName)
       return true
     } finally {
+      this.#eventsDuringRead.delete(events)
       this.#reading[side]--
     }
+  }
+
+  #noteDuringRead(inputName, values) {
+    for (const events of this.#eventsDuringRead) events.set(inputName, {...events.get(inputName), ...values})
   }
 
   #markNotRead(side) {
@@ -1325,17 +1351,22 @@ module.exports.ObsManager = class {
     let response = await this.#call('GetSceneItemList', {sceneName: sceneName});
     let sources = response.sceneItems.filter(s => s.inputKind==="ffmpeg_source");
     for (const s of sources) {
-      let volData = await this.#call('GetInputVolume', {inputName: s.sourceName})
-      let muteData = await this.#call('GetInputMute', {inputName: s.sourceName})
+      await this.#readLevel(s)
       let sourceSettings = await this.#call('GetInputSettings', {inputName: s.sourceName});
       // console.log(sourceSettings);
 
-      s.dB = volData.inputVolumeDb;
-      s.muted = muteData.inputMuted;
-      s.status = this.#makeSourceStatus(s)
       s.isLocal = sourceSettings.inputSettings.is_local_file
     }
     return sources;
+  }
+
+  /** Volume and mute of one source, from OBS. */
+  async #readLevel(s) {
+    const volData = await this.#call('GetInputVolume', {inputName: s.sourceName})
+    const muteData = await this.#call('GetInputMute', {inputName: s.sourceName})
+    s.dB = volData.inputVolumeDb;
+    s.muted = muteData.inputMuted;
+    s.status = this.#makeSourceStatus(s)
   }
 
   #makeSourceStatus(s) {
