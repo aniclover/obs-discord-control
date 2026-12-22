@@ -90,37 +90,6 @@ test('transition ending on the same scene keeps blur', async () => {
   assert.equal(m.blurOn, true)
 })
 
-test('blur_setup twice creates each filter once', async () => {
-  const { m, fake } = setup()
-  fake.filters = {}
-  const first = await m.blurSetup()
-  const second = await m.blurSetup()
-  assert.deepEqual(first.created.sort(), ['REC 1', 'RTMP 1', 'RTMP 2'])
-  assert.deepEqual(second.created, [])
-  assert.equal(fake.count('CreateSourceFilter'), 3)
-  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
-})
-
-test('blur_setup uses the configured resolution and reports items without a bounding box', async () => {
-  const { m, fake } = setup({ blur_width: 64, blur_height: 36 })
-  fake.filters = {}
-  fake.scenes['Scene B'] = [{ ...SRC('RTMP 2'), sceneItemTransform: { boundsType: 'OBS_BOUNDS_NONE' } }]
-  const r = await m.blurSetup()
-  const create = fake.log.find(([q]) => q === 'CreateSourceFilter')[1]
-  assert.equal(create.filterKind, 'scale_filter')
-  assert.equal(create.filterSettings.resolution, '64x36')
-  assert.deepEqual(r.noBounds, [{ scene: 'Scene B', source: 'RTMP 2' }])
-})
-
-test('blur_setup refuses while the stream is active and changes nothing', async () => {
-  const { m, fake } = setup()
-  fake.streaming = true
-  fake.filters = {}
-  const r = await m.blurSetup()
-  assert.ok(r.refused)
-  assert.equal(fake.count('CreateSourceFilter'), 0)
-})
-
 test('state file: saved on for the current scene is restored; otherwise everything is turned off', async () => {
   const a = setup()
   await a.m.setBlur(true)

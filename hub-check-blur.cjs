@@ -3,7 +3,7 @@
 // reads the result back, including a scene screenshot. Needs the hub, so it is not a CI test.
 // Environment: README.md.
 //
-// It creates the Blur filters it needs and removes them again, so no lasting collection edit is left.
+// It adds the Blur filters that are missing and removes them again, so no lasting collection edit is left.
 // It never starts a stream or recording, never talks to Discord and reads no config.yaml.
 'use strict'
 
@@ -13,6 +13,7 @@ const path = require('node:path')
 const zlib = require('node:zlib')
 const { default: OBSWebSocket } = require('obs-websocket-js')
 const { ObsManager } = require('./obs.cjs')
+const { addBlurFilters } = require('./hub-check-filters.cjs')
 
 const RTMP_ALL_SCENE = 'RTMP All'
 const BLUR_FILTER_NAME = 'Blur'
@@ -313,9 +314,9 @@ async function runCheck(client, { env = process.env, log = console.log, stateFil
       (startSharpness < MIN_SHARPNESS ? ' (put a clip with detail in program)' : ''))
     if (!recordedOk) return
 
-    // 3. Setup. Whatever it created is removed at the end.
-    const setup = await manager.blurSetup()
-    reportedCreated = setup.created ?? []
+    // 3. Add the missing filters. Whatever is added is removed at the end.
+    const setup = await addBlurFilters(client, sources)
+    reportedCreated = setup.created
     const afterSetup = await snapshotFilters(client, sources)
     const missingBlur = sources.filter((s) => !afterSetup.get(s).has(BLUR_FILTER_NAME))
     const setupOn = enabledBlurSources(afterSetup).filter((s) => !(filters.get(s).get(BLUR_FILTER_NAME) === true))
