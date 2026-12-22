@@ -44,7 +44,7 @@ A restore that fails is printed as `FAIL` and the run exits `1`.
 
 ## Blur
 
-One switch blurs the program picture: a `Blur` button on the status box's scene row, or `/obs blur state:on|off`. It enables a Scaling/Aspect Ratio filter named `Blur` on the media sources of the program scene (no transition, scene and keyers untouched) and disables it on every other source listed under `RTMP All`. Each state is `on` or `off` plus who set it, `manual` or `auto`, shown in the status box (`Blur: on (auto)`). A press (button or `/obs blur state:on|off`) is `manual` and holds until `/obs blur state:auto` or until a transition lands on another program scene; then the copyright watch's state applies (with no watch configured, blur goes off).
+One switch blurs the program picture: a `Blur` button on the status box's scene row, or `/obs blur state:on|off`. It enables a Scaling/Aspect Ratio filter named `Blur` on the media sources of the program scene (no transition, scene and keyers untouched) and disables it on every other source listed under `RTMP All`. Each state is `on` or `off` plus who set it, `manual` or `auto`, shown in the status box (`Blur: on (auto)`). A press (button or `/obs blur state:on|off`) is `manual` and holds until `/obs blur state:auto` or until the program has settled on another scene; then the copyright watch's state applies (with no watch configured, blur goes off). During a transition nothing comes off: the release and auto wait for OBS's transition-ended event. If the bot's own transition is interrupted and no such event comes, they apply once the bot's fade and OBS's transition time are over.
 
 ### Copyright watch
 

@@ -15,6 +15,7 @@ function hub(ended = 0) {
   fake.call = async (req, data) => {
     const out = await call(req, data)
     if (req === 'TriggerStudioModeTransition') {
+      setImmediate(() => fake.emit('SceneTransitionStarted', {}))
       setImmediate(() => fake.emit('CurrentProgramSceneChanged', { sceneName: fake.program }))
       if (ended !== 'never') setTimeout(() => fake.emit('SceneTransitionEnded', {}), ended === 'late' ? 400 : ended)
     }

@@ -463,3 +463,316 @@ test('the first answer re-checks the filters again if its switch failed', async 
   await w.poll()
   assert.deepEqual(fake.enabled(), OFF)
 })
+
+// #20: OBS sends no SceneTransitionEnded for an interrupted transition, and the protocol states no order between it and
+// CurrentProgramSceneChanged.
+const ON_B = { 'RTMP 1': false, 'RTMP 2': true, 'REC 1': false }
+const programChanged = (fake, scene) => {
+  fake.program = scene
+  fake.emit('CurrentProgramSceneChanged', { sceneName: scene })
+}
+const ended = (fake) => fake.emit('SceneTransitionEnded', {})
+const savedState = (file) => JSON.parse(fs.readFileSync(file, 'utf8'))
+/** Count the writes that release a manual hold (manual -> auto) through the switch's state. */
+function countReleases(m) {
+  const count = { n: 0 }
+  let source = m.blurSource
+  Object.defineProperty(m, 'blurSource', {
+    get: () => source,
+    set: (next) => { if (source === 'manual' && next === 'auto') count.n++; source = next },
+  })
+  return count
+}
+
+test('#20: an interrupted transition (no SceneTransitionEnded) releases a manual on', async () => {
+  const { m, fake, w, stateFile } = await setup()
+  await w.poll()
+  await m.setBlur(true)
+  programChanged(fake, 'Scene B')
+  await tick()
+  assert.equal(m.blurSource, 'auto')
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), OFF)
+  assert.equal(savedState(stateFile).source, 'auto')
+})
+
+test('#20: without a cover endpoint an interrupted transition also releases a manual on', async () => {
+  const { m, fake } = await setup({}, { url: false })
+  await m.setBlur(true)
+  programChanged(fake, 'Scene B')
+  await tick()
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), OFF)
+})
+
+test('#20: an interrupted transition releases a manual off while cover is on', async () => {
+  const { m, fake, w, endpoint } = await setup()
+  endpoint.set({ cover: true })
+  await w.poll()
+  await m.setBlur(false)
+  programChanged(fake, 'Scene B')
+  await tick()
+  assert.equal(m.blurSource, 'auto')
+  assert.deepEqual(fake.enabled(), ON_B)
+})
+
+for (const [name, events] of [
+  ['changed then ended', [(fake) => programChanged(fake, 'Scene B'), ended]],
+  ['ended then changed', [(fake) => { fake.program = 'Scene B'; ended(fake) }, (fake) => programChanged(fake, 'Scene B')]],
+]) {
+  test(`#20: a completed transition or Cut releases once (${name})`, async () => {
+    const { m, fake, w } = await setup()
+    await w.poll()
+    await m.setBlur(true)
+    const releases = countReleases(m)
+    const before = fake.count('SetSourceFilterEnabled')
+    for (const event of events) event(fake)
+    await tick()
+    assert.equal(releases.n, 1)
+    assert.equal(m.blurOn, false)
+    assert.equal(fake.count('SetSourceFilterEnabled') - before, 3) // one off pass over 3 sources
+  })
+}
+
+test('#20: a manual choice made after the scene change is kept when SceneTransitionEnded arrives', async () => {
+  const { m, fake, w, stateFile } = await setup()
+  await w.poll()
+  programChanged(fake, 'Scene B')
+  await m.setBlur(true)
+  ended(fake)
+  await tick()
+  assert.equal(m.blurSource, 'manual')
+  assert.deepEqual(fake.enabled(), ON_B)
+  assert.equal(savedState(stateFile).scene, 'Scene B')
+})
+
+// A switch still writing when the program moves: the choice belongs to the scene at the press.
+for (const [name, cover, on, expected] of [
+  ['manual on, cover off', false, true, OFF],
+  ['manual on, cover on', true, true, ON_B],
+  ['manual off, cover off', false, false, OFF],
+  ['manual off, cover on', true, false, ON_B],
+]) {
+  test(`#20: a press in flight at the scene change is released (${name})`, async () => {
+    const { m, fake, w, endpoint } = await setup()
+    endpoint.set({ cover })
+    await w.poll()
+    fake.delayMs = 5
+    const press = m.setBlur(on)
+    programChanged(fake, 'Scene B') // before the switch has read anything
+    await press
+    await tick(100)
+    assert.equal(m.blurSource, 'auto')
+    assert.deepEqual(fake.enabled(), expected)
+    assert.equal(m.blurOn, cover)
+  })
+}
+
+test('#20: a press on the new scene does not join the switch started on the old one', async () => {
+  const { m, fake, w } = await setup()
+  await w.poll()
+  fake.delayMs = 5
+  const old = m.setBlur(true, 'auto')
+  programChanged(fake, 'Scene B')
+  const press = m.setBlur(true)
+  await Promise.all([old, press])
+  await tick(100)
+  assert.equal(m.blurSource, 'manual')
+  assert.equal(m.blurScene, 'Scene B')
+  assert.deepEqual(fake.enabled(), ON_B)
+})
+
+test('#20: a press that joined an automatic switch before the scene changed does not take the hold', async () => {
+  const { m, fake, w } = await setup({}, { url: false })
+  fake.delayMs = 5
+  const auto = m.setBlur(true, 'auto')
+  const press = m.setBlur(true)
+  programChanged(fake, 'Scene B')
+  await Promise.all([auto, press])
+  await tick(100)
+  assert.equal(m.blurSource, 'auto')
+})
+
+test('#20: a scene change while the saved manual state is being restored releases it', async () => {
+  // The real connect path, which holds auto off until the reconcile ends.
+  mock.timers.enable({ apis: ['setInterval'] })
+  try {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-'))
+    const stateFile = path.join(dir, 'state.json')
+    fs.writeFileSync(stateFile, JSON.stringify({ on: true, scene: 'Scene A', source: 'manual' }))
+    const fake = new FakeObs()
+    fake.connect = async () => {}
+    const call = fake.call.bind(fake)
+    let changed = false
+    fake.call = async (req, data) => {
+      if (req === 'SetSourceFilterEnabled' && !changed) {
+        changed = true
+        programChanged(fake, 'Scene B')
+      }
+      return call(req, data)
+    }
+    const conf = { blur_state_file: stateFile }
+    const m = new ObsManager({ get: k => conf[k] }, null, { client: fake, reconnectIntervalMs: 10 })
+    new CoverWatcher({ get: k => conf[k] }, m, async () => {})
+    mock.timers.tick(10)
+    await tick(100)
+    m.close()
+    assert.equal(m.blurSource, 'auto')
+    assert.equal(m.blurOn, false)
+    assert.deepEqual(fake.enabled(), OFF)
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+// Review of #20: the blur never comes off while the picture it hides can still be on the stream.
+const started = (fake) => fake.emit('SceneTransitionStarted', {})
+const OUT_A = 'RTMP 1' // the outgoing scene's source
+
+/** Press Transition (Scene A -> Scene B) and wait until OBS has been told to switch. */
+async function botTransition(m, fake, { fadeSecs = 0.4, change = true } = {}) {
+  m.transitionVisualDelaySecs = 0.01
+  m.transitionCrossfadeDurationSecs = fadeSecs
+  if (fadeSecs > 0) {
+    m.programSources = [{ sourceName: 'RTMP 1', dB: -6 }]
+    m.previewSources = [{ sourceName: 'RTMP 2', dB: -12 }]
+  }
+  await m.transition()
+  await tick(50)
+  // The injected fake does not deliver its own events to the manager.
+  if (change) {
+    assert.equal(fake.program, 'Scene B')
+    programChanged(fake, 'Scene B')
+  }
+  await tick()
+}
+
+async function onA({ cover, manual }) {
+  const s = await setup()
+  s.endpoint.set({ cover })
+  await s.w.poll()
+  if (manual !== undefined) await s.m.setBlur(manual)
+  assert.equal(s.fake.enabled()[OUT_A], true)
+  return s
+}
+
+// The fake's trigger sends CurrentProgramSceneChanged at once, mid-fade.
+for (const [name, state, after] of [
+  ['manual on, cover off', { cover: false, manual: true }, OFF],
+  ['manual on, cover on', { cover: true, manual: true }, ON_B],
+  ['auto, cover on', { cover: true }, ON_B],
+]) {
+  test(`review: bot transition, program change before ended: nothing comes off until ended (${name})`, async () => {
+    const { m, fake, w } = await onA(state)
+    started(fake)
+    await botTransition(m, fake)
+    await w.poll() // a poll mid-fade must not move the filters either
+    await tick()
+    assert.deepEqual(fake.enabled(), ON_A)
+    ended(fake)
+    await tick(50)
+    assert.equal(m.blurSource, 'auto')
+    assert.deepEqual(fake.enabled(), after)
+    await tick(500)
+    assert.deepEqual(fake.enabled(), after)
+  })
+
+  test(`review: bot transition, ended before program change (${name})`, async () => {
+    const { m, fake } = await onA(state)
+    const call = fake.call.bind(fake)
+    let triggered = 0
+    fake.call = async (req, data) => {
+      if (req !== 'TriggerStudioModeTransition') return call(req, data)
+      triggered++
+      started(fake)
+      fake.program = 'Scene B'
+      ended(fake)
+      setImmediate(() => programChanged(fake, 'Scene B'))
+      return {}
+    }
+    await botTransition(m, fake, { change: false })
+    assert.equal(triggered, 1)
+    await tick(50)
+    assert.equal(m.blurSource, 'auto')
+    assert.deepEqual(fake.enabled(), after) // without waiting for the guard
+  })
+
+  test(`review: interrupted bot transition: released when the guard ends (${name})`, async () => {
+    const { m, fake } = await onA(state)
+    started(fake)
+    await botTransition(m, fake)
+    assert.deepEqual(fake.enabled(), ON_A)
+    await tick(600)
+    assert.equal(m.blurSource, 'auto')
+    assert.deepEqual(fake.enabled(), after)
+  })
+}
+
+test('review: with no audio to fade the guard ends at the trigger; the blur still waits out the OBS transition', async () => {
+  const { m, fake } = await onA({ cover: false, manual: true })
+  const call = fake.call.bind(fake)
+  fake.call = async (req, data) => req === 'GetCurrentSceneTransition' ? { transitionDuration: 300 } : call(req, data)
+  started(fake)
+  await botTransition(m, fake, { fadeSecs: 0 })
+  await tick(100)
+  assert.deepEqual(fake.enabled(), ON_A)
+  await tick(400)
+  assert.deepEqual(fake.enabled(), OFF)
+})
+
+test('review: a manual choice made on the new scene mid-fade is kept', async () => {
+  for (const finish of [ended, () => {}]) {
+    const { m, fake } = await onA({ cover: false, manual: true })
+    await botTransition(m, fake)
+    await m.setBlur(true)
+    finish(fake)
+    await tick(600)
+    assert.equal(m.blurSource, 'manual')
+    assert.deepEqual(fake.enabled(), ON_B)
+  }
+})
+
+test('review: a transition made in OBS holds the release until it has ended', async () => {
+  for (const state of [{ cover: false, manual: true }, { cover: true }]) {
+    const { m, fake, w } = await onA(state)
+    started(fake)
+    programChanged(fake, 'Scene B')
+    await w.poll()
+    await tick()
+    assert.deepEqual(fake.enabled(), ON_A)
+    ended(fake)
+    await tick()
+    assert.equal(m.blurSource, 'auto')
+    assert.deepEqual(fake.enabled(), state.cover ? ON_B : OFF)
+  }
+})
+
+test('review: cover turning on during a transition still blurs at once', async () => {
+  const { m, fake, w, endpoint } = await setup()
+  await w.poll()
+  started(fake)
+  endpoint.set({ cover: true })
+  await w.poll()
+  assert.deepEqual(fake.enabled(), ON_A)
+  assert.equal(m.blurOn, true)
+})
+
+// A switch queued behind another one when the program moves must not be written for the old scene.
+for (const [name, on, source] of [['manual on', true, 'manual'], ['manual off', false, 'manual'], ['auto on', true, 'auto']]) {
+  test(`review: a queued switch from the old scene writes nothing for it (${name})`, async () => {
+    const { m, fake, w, endpoint } = await setup()
+    endpoint.set({ cover: true })
+    await w.poll()
+    fake.delayMs = 5
+    const first = m.setBlur(!on, 'auto')
+    const queued = m.setBlur(on, source)
+    programChanged(fake, 'Scene B')
+    const from = fake.log.length
+    await Promise.all([first, queued])
+    await tick(100)
+    const enabledOld = fake.log.slice(from).filter(([r, d]) => r === 'SetSourceFilterEnabled' && d.sourceName === OUT_A && d.filterEnabled)
+    assert.equal(enabledOld.length, on ? 0 : 1) // !on: the switch already in flight was itself an "on" for the old scene
+    assert.equal(m.blurSource, 'auto')
+    assert.deepEqual(fake.enabled(), ON_B)
+  })
+}

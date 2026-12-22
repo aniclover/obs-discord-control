@@ -222,7 +222,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       const ms = Date.now() - start
       // The event can trail the filters by a moment; it is reported, and the blur is what passes or fails.
       await waitFor(() => ended > endedBefore, followed ? 1000 : 0, signal)
-      check(name, followed,
+      check(name, followed && ended > endedBefore,
         `${ms} ms, program "${from}" -> "${(await currentScenes(client)).program}", blur [${was.join(', ')}] -> ` +
         `[${(await blurred()).join(', ')}], expected [${before.join(', ')}] -> [${after.join(', ')}]` +
         (ended > endedBefore ? '' : ', no SceneTransitionEnded from OBS'))

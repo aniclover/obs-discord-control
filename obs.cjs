@@ -64,7 +64,7 @@ module.exports.ObsManager = class {
   #closed = false
 
   // Blur: one switch for the program picture. blurOn is the committed state.
-  // blurSource: who set it. 'manual' (a press) holds until auto or the next scene;
+  // blurSource: who set it. 'manual' (a press) holds until auto or the program settles on another scene;
   // 'auto' follows the cover endpoint (see cover.cjs).
   blurOn = false
   blurScene = null
@@ -77,6 +77,12 @@ module.exports.ObsManager = class {
   #blurStateFile = 'blur-state.json'
   #blurInFlight = null
   #blurInFlightTarget = null
+  #blurInFlightMove = null
+  #programMoves = 0 // program scene changes seen; tells a switch whether the program has moved since its press
+  // While either is set, the scene the program left may still be on the stream (see #transitionPending).
+  #botAwaitingEnd = false // the bot's own transition, from the press
+  #obsTransitioning = false // OBS reported a transition that has started and not ended
+  #botTransitions = 0
 
   /**
    * Media sources listed under "RTMP All". Read on every call so sources added
@@ -114,12 +120,14 @@ module.exports.ObsManager = class {
   async setBlur(on, source = 'manual') {
     on = !!on
     if (!this.isConnected) return {on: this.blurOn, missing: []}
+    // The scene the switch belongs to, read before any await.
+    const press = {scene: this.programSceneName, move: this.#programMoves}
 
     while (this.#blurInFlight) {
-      if (this.#blurInFlightTarget === on) {
+      if (this.#blurInFlightTarget === on && this.#blurInFlightMove === press.move) {
         const joined = await this.#blurInFlight
         // A press that joins an automatic switch still takes the hold.
-        if (source === 'manual' && this.blurSource !== 'manual') {
+        if (source === 'manual' && this.blurSource !== 'manual' && !this.#superseded(press)) {
           this.blurSource = 'manual'
           this.#saveBlurState(this.blurOn, this.blurScene)
         }
@@ -127,14 +135,25 @@ module.exports.ObsManager = class {
       }
       await this.#blurInFlight.catch(() => {})
     }
+    // Write nothing if the program moved while this was queued (its scene is stale), or if auto must wait.
+    if (press.move !== this.#programMoves || (source === 'auto' && this.#autoMustWait(on))) {
+      await this.#followProgram()
+      return {on: this.blurOn, missing: [], skipped: true}
+    }
 
     this.#blurInFlightTarget = on
-    const run = this.#applyBlur(on, source).finally(() => {
+    this.#blurInFlightMove = press.move
+    const run = this.#applyBlur(on, source, press).finally(() => {
       this.#blurInFlight = null
       this.#blurInFlightTarget = null
+      this.#blurInFlightMove = null
     })
     this.#blurInFlight = run
-    return run
+    const result = await run
+    // The program moved during a manual switch. Auto may have compared against the state from before this
+    // switch: apply it again.
+    if (source === 'manual' && press.move !== this.#programMoves) await this.#followProgram()
+    return result
   }
 
   /** Toggle from the committed state, so repeated presses during a switch give one switch. */
@@ -142,9 +161,9 @@ module.exports.ObsManager = class {
     return this.setBlur(!this.blurOn)
   }
 
-  async #applyBlur(on, source) {
+  async #applyBlur(on, source, press) {
+    const {scene} = press
     const listed = await this.#listBlurSources()
-    const scene = this.programSceneName
     let inProgram = new Set()
     if (on) {
       const resp = await this.obs.call('GetSceneItemList', {sceneName: scene})
@@ -193,7 +212,8 @@ module.exports.ObsManager = class {
 
     this.blurOn = on
     this.blurScene = scene
-    this.blurSource = source
+    // During a transition the hold is kept here and released when it settles.
+    this.blurSource = this.#superseded(press) ? 'auto' : source
     this.#saveBlurState(this.blurOn, this.blurScene)
     this.#priorityUpdate()
     return {on: this.blurOn, missing}
@@ -212,12 +232,12 @@ module.exports.ObsManager = class {
   async #applyAuto() {
     if (this.blurSource !== 'auto' || this.#awaitingReconcile) return
     const target = this.#autoTarget()
-    if (target === null) return
+    if (target === null || this.#autoMustWait(target)) return
     const force = this.#unreconciled
     if (!force && target === this.blurOn && (!target || this.blurScene === this.programSceneName)) return
-    await this.setBlur(target, 'auto')
+    const {skipped} = await this.setBlur(target, 'auto')
     // Only now: a switch that failed is re-checked by the next answer.
-    if (force && this.isConnected) this.#unreconciled = false
+    if (force && !skipped && this.isConnected) this.#unreconciled = false
   }
 
   /** The cover endpoint's latest fresh answer. A manual hold keeps it for later. */
@@ -236,22 +256,85 @@ module.exports.ObsManager = class {
     this.#priorityUpdate()
   }
 
-  /** A manual press belongs to the scene it was made on: a transition landing elsewhere releases it. */
+  // Ruling: the blur never comes off while the picture it hides can still be on the stream.
+  #transitionPending() {
+    return this.#botAwaitingEnd || this.#obsTransitioning
+  }
+
+  // Auto may still switch blur on from off during a transition: that takes nothing off.
+  #autoMustWait(on) {
+    return this.#transitionPending() && (this.blurOn || !on)
+  }
+
+  /** The program has left the scene of this press for good: the press takes no hold. */
+  #superseded(press) {
+    return press.move !== this.#programMoves && !this.#transitionPending()
+  }
+
+  #onProgramScene(scene) {
+    if (scene !== this.programSceneName) {
+      this.programSceneName = scene
+      this.#programMoves++
+    }
+    this.#releaseLeftHold()
+  }
+
+  /** A manual press belongs to the scene it was made on. Released once the program has settled elsewhere. */
+  #releaseLeftHold() {
+    if (this.#transitionPending()) return
+    if (this.blurSource === 'manual' && this.blurScene !== this.programSceneName) {
+      this.blurSource = 'auto'
+      this.#saveBlurState(this.blurOn, this.blurScene)
+    }
+  }
+
+  #clearTransition() {
+    this.#botAwaitingEnd = false
+    this.#obsTransitioning = false
+  }
+
+  /**
+   * The bot's transition is over and no SceneTransitionEnded came (it was interrupted): the scene change alone
+   * decides. The bot's guard can end as early as the trigger, so OBS's transition duration is waited out too.
+   */
+  async #giveUpOnTransitionEnd() {
+    if (!this.#botAwaitingEnd) return
+    const transition = this.#botTransitions
+    let durationMs = 0
+    try {
+      durationMs = (await this.obs.call('GetCurrentSceneTransition')).transitionDuration ?? 0
+    } catch (err) {
+      console.log('Blur: could not read the transition duration: '+err)
+    }
+    await sleep(durationMs)
+    if (transition !== this.#botTransitions || !this.#botAwaitingEnd) return
+    this.#clearTransition()
+    this.#releaseLeftHold()
+    await this.#followProgram()
+  }
+
+  async #followProgram() {
+    try {
+      await this.#applyAuto()
+    } catch (err) {
+      console.log('Blur scene check failed: '+err)
+    }
+  }
+
+  // Outside: obs-websocket v5 does not send SceneTransitionEnded for an interrupted transition, and states no
+  // order between it and CurrentProgramSceneChanged.
   async #onTransitionEnded() {
+    this.#clearTransition()
+    this.#releaseLeftHold()
     if (this.#blurInFlight) await this.#blurInFlight.catch(() => {})
     try {
       const cur = await this.obs.call('GetCurrentProgramScene')
-      const scene = cur.currentProgramSceneName
-      if (scene !== this.programSceneName) this.programSceneName = scene
-      if (this.blurSource === 'manual') {
-        if (scene === this.blurScene) return
-        this.blurSource = 'auto'
-        this.#saveBlurState(this.blurOn, this.blurScene)
-      }
-      await this.#applyAuto()
+      this.#onProgramScene(cur.currentProgramSceneName)
     } catch (err) {
       console.log('Blur transition check failed: '+err)
+      return
     }
+    await this.#followProgram()
   }
 
   /**
@@ -260,11 +343,14 @@ module.exports.ObsManager = class {
    * off, unless there is no cover endpoint at all.
    */
   async reconcileBlur() {
+    const move = this.#programMoves
     try {
       await this.#reconcileBlur()
     } finally {
       this.#awaitingReconcile = false
     }
+    // A scene change during the reconcile may not have been applied: auto was held off.
+    if (move !== this.#programMoves) await this.#followProgram()
   }
 
   async #reconcileBlur() {
@@ -462,6 +548,8 @@ module.exports.ObsManager = class {
       return { ignored: true, notice: 'A transition is already running.' }
     }
     this.#transitionRunning = true
+    this.#botAwaitingEnd = true
+    this.#botTransitions++
 
     // What the press saw. Read before the first await: an OBS event can replace any of it, and a preview
     // that arrives from here on sets the target of the next transition.
@@ -487,6 +575,8 @@ module.exports.ObsManager = class {
     // Delay by the visual delay before triggering OBS transition
     const trigger = new Promise((resolve) => setTimeout(async () => {
       try {
+        // Again: an unrelated transition may have ended since the press.
+        this.#botAwaitingEnd = true
         await this.obs.call('TriggerStudioModeTransition');
         if (this.#transitionAdvanceEnabled) {
           this.ttAdvance();
@@ -503,6 +593,7 @@ module.exports.ObsManager = class {
         if (r.status === 'rejected') console.log('Transition: crossfade failed: '+r.reason)
       }
       this.#transitionRunning = false
+      this.#giveUpOnTransitionEnd().catch((err) => console.log('Blur transition check failed: '+err))
     })
     return { ignored: false }
   }
@@ -718,9 +809,12 @@ module.exports.ObsManager = class {
     // this.obs.on('ConnectionOpened', () => { this.#onOBSConnected() })
     this.obs.on('ConnectionClosed', () => { this.#onOBSDisconnected() })
     this.obs.on('CurrentProgramSceneChanged', async (data) => {
+      this.#onProgramScene(data.sceneName)
+      this.#followProgram()
       await this.#updateProgramScene(data.sceneName);
       this.#priorityUpdate();
     })
+    this.obs.on('SceneTransitionStarted', () => { this.#obsTransitioning = true })
     this.obs.on('SceneTransitionEnded', () => { this.#onTransitionEnded() })
     this.obs.on('CurrentPreviewSceneChanged', async (data) => {
       await this.#updatePreviewScene(data.sceneName)
@@ -943,6 +1037,8 @@ module.exports.ObsManager = class {
   async #onOBSDisconnected() {
     clearInterval(this.#reconnectInterval)
     if (this.#closed) return
+    // An end event sent while disconnected never arrives.
+    this.#clearTransition()
     if (this.isConnected == true) {
       this.isConnected = false
       this.previewSceneName = "unknown"
