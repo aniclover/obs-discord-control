@@ -101,6 +101,7 @@ module.exports.ObsManager = class {
   #notRead = {program: false, preview: false}
   #reads = {program: 0, preview: 0} // reads started, to tell an overtaken one
   #reading = {program: 0, preview: 0} // reads in flight
+  #eventsDuringRead = new Set() // one Map per read in flight: input name -> newest {dB?, muted?} from events
   #mediaStates = new Map() // input name -> what OBS last answered to GetMediaInputStatus
   #mediaReads = new Map() // input name -> reads started, to tell an overtaken one
 
@@ -1110,6 +1111,7 @@ module.exports.ObsManager = class {
       this.#priorityUpdate()
     })
     this.obs.on('InputVolumeChanged', (data) => {
+      this.#noteDuringRead(data.inputName, {dB: data.inputVolumeDb})
       if (this.previewSources.length > 0 && data.inputName === this.previewSources[0].sourceName) {
         this.previewSources[0].dB = data.inputVolumeDb;
 
@@ -1126,6 +1128,7 @@ module.exports.ObsManager = class {
       this.#priorityUpdate()
     })
     this.obs.on('InputMuteStateChanged', (data) => {
+      this.#noteDuringRead(data.inputName, {muted: data.inputMuted})
       if (this.previewSources.length > 0 && data.inputName === this.previewSources[0].sourceName) {
         this.previewSources[0].muted = data.inputMuted;
         this.previewSources[0].status = this.#makeSourceStatus(this.previewSources[0])
@@ -1224,17 +1227,29 @@ module.exports.ObsManager = class {
     const connection = this.#connection.signal
     this.#markNotRead(side)
     this.#reading[side]++
+    const events = new Map()
+    this.#eventsDuringRead.add(events)
     try {
       const sources = await this.#fetchSources(sceneName)
       if (read !== this.#reads[side] || connection.aborted) return false
+      // An answer can be older than an event that arrived during the read: the event's value wins.
+      for (const source of sources.filter((s) => events.has(s.sourceName))) {
+        Object.assign(source, events.get(source.sourceName))
+        source.status = this.#makeSourceStatus(source)
+      }
       this[`${side}Sources`] = sources
       this.#notRead[side] = false
       // Not awaited: the audio levels must not wait for the media states.
       for (const source of sources) this.#readMedia(source.sourceName)
       return true
     } finally {
+      this.#eventsDuringRead.delete(events)
       this.#reading[side]--
     }
+  }
+
+  #noteDuringRead(inputName, values) {
+    for (const events of this.#eventsDuringRead) events.set(inputName, {...events.get(inputName), ...values})
   }
 
   #markNotRead(side) {

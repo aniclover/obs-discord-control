@@ -435,3 +435,133 @@ for (const [name, { lost, preview, fadeSecs, delaySecs = 0.5, refused }] of Obje
     assert.match(notice, /RTMP 1 and RTMP 2 are both up/)
   })
 }
+
+// #29: a volume or mute event that arrives while a scene is being read.
+const muteRead = (name) => (req, data) => req === 'GetInputMute' && data.inputName === name
+const fader = (s, name, db) => s.fake.call('SetInputVolume', { inputName: name, inputVolumeDb: db })
+const mute = (s, name) => s.fake.call('SetInputMute', { inputName: name, inputMuted: true })
+const levelReads = (s, name) => s.sent.filter(([req, data]) =>
+  (req === 'GetInputVolume' || req === 'GetInputMute') && data.inputName === name).length
+
+async function reading(t) {
+  const s = await studio(t)
+  // Real OBS reports mute changes too.
+  s.fake.on('obsEvent', (type, data) => { if (type === 'InputMuteStateChanged') s.fake.emit(type, data) })
+  s.fake.inputs['RTMP 2'].volumeDb = -12
+  // Starts a preview read and holds it after its volume answer.
+  s.heldRead = async () => {
+    const held = s.hold(muteRead('RTMP 2'))
+    s.preview('Scene B')
+    await s.advance(10)
+    assert.equal(held.reached, true)
+    return held
+  }
+  return s
+}
+
+test('a fader change during the scene read: Transition raises the incoming source before the outgoing one is silent', async (t) => {
+  const s = await reading(t)
+  t.after(s.close)
+  const held = await s.heldRead()
+  await fader(s, 'RTMP 2', -100)
+  held.release()
+  await s.advance(10)
+  assert.equal(s.m.previewSources[0].dB, -100)
+
+  s.sent.length = 0
+  await s.press()
+  await s.advance(16000)
+  const writes = s.writes().map(([, d]) => [d.inputName, d.inputVolumeMul === 0 ? 'silent' : d.inputVolumeDb])
+  const up = writes.findIndex(([name, db]) => name === 'RTMP 2' && db === 0)
+  const out = writes.findIndex(([name, db]) => name === 'RTMP 1' && db === 'silent')
+  assert.ok(up >= 0 && up < out, JSON.stringify(writes))
+  await ends(s, { levels: FINISHED, notice: null, triggered: 1 })
+})
+
+test('a mute event during the scene read: the source is published muted, and Transition clears it', async (t) => {
+  const s = await reading(t)
+  t.after(s.close)
+  // Held before the settings read, so the mute answer is already in.
+  const held = s.hold((req, data) => req === 'GetInputSettings' && data.inputName === 'RTMP 2')
+  s.preview('Scene B')
+  await s.advance(10)
+  await mute(s, 'RTMP 2')
+  held.release()
+  await s.advance(10)
+  assert.equal(s.m.previewSources[0].muted, true)
+  assert.match(s.m.previewSources[0].status, /OBS mute on/)
+
+  await s.press()
+  await s.advance(16000)
+  assert.equal(s.fake.inputs['RTMP 2'].muted, false)
+  await ends(s, { levels: { 'RTMP 1': -100, 'RTMP 2': -12 }, notice: null, triggered: 1 })
+})
+
+test('a fader change during the program scene read is published', async (t) => {
+  const s = await reading(t)
+  t.after(s.close)
+  const held = s.hold(muteRead('RTMP 1'))
+  s.program('Scene A')
+  await s.advance(10)
+  await fader(s, 'RTMP 1', -30)
+  held.release()
+  await s.advance(10)
+  assert.equal(s.m.programSources[0].dB, -30)
+})
+
+for (const order of [['older', 'newer'], ['newer', 'older']]) {
+  test(`a read overtaken by a newer one, ${order[0]} answered first: the newer read has the later fader and mute`, async (t) => {
+    const s = await reading(t)
+    t.after(s.close)
+    s.sent.length = 0
+    const held = { older: await s.heldRead(), newer: await s.heldRead() }
+    await fader(s, 'RTMP 2', -40)
+    await mute(s, 'RTMP 2')
+    for (const which of order) {
+      held[which].release()
+      await s.advance(10)
+    }
+    assert.equal(s.m.previewSources[0].dB, -40)
+    assert.equal(s.m.previewSources[0].muted, true)
+    assert.equal(s.m.transitionTargetDB, -40)
+    assert.equal(levelReads(s, 'RTMP 2'), 4, 'one volume and one mute request per read')
+  })
+}
+
+test('two items on one input: both get the newest fader value, and Transition raises it', async (t) => {
+  const s = await reading(t)
+  t.after(s.close)
+  s.fake.scenes['Scene B'] = [SRC('RTMP 2'), { ...SRC('RTMP 2'), sceneItemId: 2 }]
+  const first = await s.heldRead()
+  const second = s.hold(muteRead('RTMP 2'))
+  await fader(s, 'RTMP 2', -20)
+  first.release()
+  await s.advance(10)
+  assert.equal(second.reached, true)
+  await fader(s, 'RTMP 2', -100)
+  second.release()
+  await s.advance(10)
+  assert.deepEqual(s.m.previewSources.map((source) => source.dB), [-100, -100])
+
+  await s.press()
+  await s.advance(16000)
+  await ends(s, { levels: FINISHED, notice: null, triggered: 1 })
+})
+
+test("the bot's own fade during a scene read adds no request, and its newest level is published", async (t) => {
+  const s = await reading(t)
+  t.after(s.close)
+  await s.press()
+  await s.advance(1000)
+  s.sent.length = 0
+  const held = s.hold(muteRead('RTMP 1'))
+  s.program('Scene A')
+  await s.advance(1000)
+  assert.ok(s.writes().filter(([, d]) => d.inputName === 'RTMP 1').length > 1, 'the fade went on during the read')
+  held.release()
+  await new Promise(setImmediate)
+  assert.equal(levelReads(s, 'RTMP 1'), 2)
+  assert.equal(s.m.programSources[0].dB, s.level('RTMP 1'))
+  await s.advance(15000)
+  await ends(s, { levels: FINISHED, notice: null, triggered: 1 })
+})

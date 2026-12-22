@@ -82,7 +82,7 @@ class FakeObs extends EventEmitter {
       throw Object.assign(new Error('500 request failed'), { code: 500 })
     }
     switch (req) {
-      case 'GetSceneItemList': return { sceneItems: this.scenes[data.sceneName] }
+      case 'GetSceneItemList': return { sceneItems: structuredClone(this.scenes[data.sceneName]) } // fresh objects, as over the wire
       case 'GetSceneList': return { scenes: Object.keys(this.scenes).map(sceneName => ({ sceneName })) }
       case 'GetCurrentProgramScene': return { currentProgramSceneName: this.program }
       case 'GetCurrentPreviewScene':
