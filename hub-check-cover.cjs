@@ -204,7 +204,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     await manager.releaseBlurHold()
     check('auto applies the endpoint state again', await reaches(expectedA))
 
-    // Scene steps: the watcher is stopped, so only the bot's reaction to the transition can move the blur.
+    // Scene steps: the watcher is stopped, so only the bot's reaction to OBS's scene events can move the blur.
     watcher.stop()
     await sleep(500) // lets an answer already on its way finish
     let ended = 0

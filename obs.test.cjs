@@ -66,10 +66,10 @@ test('a source without the filter is named, not skipped silently', async () => {
   assert.equal(fake.filters['RTMP 1'].Blur, true)
 })
 
-test('transition to another scene ends manual blur only after the transition-ended event', async () => {
+test('the transition-ended event alone ends manual blur when the program is on another scene', async () => {
   const { m, fake } = setup()
   await m.setBlur(true)
-  // transition in progress: program scene event may fire, but no blur change yet
+  // no event yet: no blur change
   fake.program = 'Scene B'
   m.programSceneName = 'Scene B'
   assert.equal(m.blurOn, true)

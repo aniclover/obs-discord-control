@@ -64,7 +64,7 @@ module.exports.ObsManager = class {
   #closed = false
 
   // Blur: one switch for the program picture. blurOn is the committed state.
-  // blurSource: who set it. 'manual' (a press) holds until auto or the next scene;
+  // blurSource: who set it. 'manual' (a press) holds until auto or the program leaves the scene of the press;
   // 'auto' follows the cover endpoint (see cover.cjs).
   blurOn = false
   blurScene = null
@@ -77,6 +77,8 @@ module.exports.ObsManager = class {
   #blurStateFile = 'blur-state.json'
   #blurInFlight = null
   #blurInFlightTarget = null
+  #blurInFlightMove = null
+  #programMoves = 0 // program scene changes seen; tells a press whether the program has moved since
 
   /**
    * Media sources listed under "RTMP All". Read on every call so sources added
@@ -114,12 +116,14 @@ module.exports.ObsManager = class {
   async setBlur(on, source = 'manual') {
     on = !!on
     if (!this.isConnected) return {on: this.blurOn, missing: []}
+    // The scene the switch belongs to, read before any await.
+    const press = {scene: this.programSceneName, move: this.#programMoves}
 
     while (this.#blurInFlight) {
-      if (this.#blurInFlightTarget === on) {
+      if (this.#blurInFlightTarget === on && this.#blurInFlightMove === press.move) {
         const joined = await this.#blurInFlight
         // A press that joins an automatic switch still takes the hold.
-        if (source === 'manual' && this.blurSource !== 'manual') {
+        if (source === 'manual' && this.blurSource !== 'manual' && press.move === this.#programMoves) {
           this.blurSource = 'manual'
           this.#saveBlurState(this.blurOn, this.blurScene)
         }
@@ -129,12 +133,18 @@ module.exports.ObsManager = class {
     }
 
     this.#blurInFlightTarget = on
-    const run = this.#applyBlur(on, source).finally(() => {
+    this.#blurInFlightMove = press.move
+    const run = this.#applyBlur(on, source, press).finally(() => {
       this.#blurInFlight = null
       this.#blurInFlightTarget = null
+      this.#blurInFlightMove = null
     })
     this.#blurInFlight = run
-    return run
+    const result = await run
+    // The program moved during a manual switch, so it took no hold. Auto may have compared against the
+    // state from before this switch: apply it again.
+    if (source === 'manual' && press.move !== this.#programMoves) await this.#followProgram()
+    return result
   }
 
   /** Toggle from the committed state, so repeated presses during a switch give one switch. */
@@ -142,9 +152,8 @@ module.exports.ObsManager = class {
     return this.setBlur(!this.blurOn)
   }
 
-  async #applyBlur(on, source) {
+  async #applyBlur(on, source, {scene, move}) {
     const listed = await this.#listBlurSources()
-    const scene = this.programSceneName
     let inProgram = new Set()
     if (on) {
       const resp = await this.obs.call('GetSceneItemList', {sceneName: scene})
@@ -193,7 +202,7 @@ module.exports.ObsManager = class {
 
     this.blurOn = on
     this.blurScene = scene
-    this.blurSource = source
+    this.blurSource = move === this.#programMoves ? source : 'auto'
     this.#saveBlurState(this.blurOn, this.blurScene)
     this.#priorityUpdate()
     return {on: this.blurOn, missing}
@@ -236,22 +245,41 @@ module.exports.ObsManager = class {
     this.#priorityUpdate()
   }
 
-  /** A manual press belongs to the scene it was made on: a transition landing elsewhere releases it. */
+  /**
+   * The program is on `scene`. A manual press belongs to the scene it was made on: released here, at the
+   * event, so a press made after it is kept.
+   */
+  #onProgramScene(scene) {
+    if (scene !== this.programSceneName) {
+      this.programSceneName = scene
+      this.#programMoves++
+    }
+    if (this.blurSource === 'manual' && this.blurScene !== scene) {
+      this.blurSource = 'auto'
+      this.#saveBlurState(this.blurOn, this.blurScene)
+    }
+  }
+
+  async #followProgram() {
+    try {
+      await this.#applyAuto()
+    } catch (err) {
+      console.log('Blur scene check failed: '+err)
+    }
+  }
+
+  // Outside: obs-websocket v5 does not send SceneTransitionEnded for an interrupted transition, and states no
+  // order between it and CurrentProgramSceneChanged. Both lead here.
   async #onTransitionEnded() {
     if (this.#blurInFlight) await this.#blurInFlight.catch(() => {})
     try {
       const cur = await this.obs.call('GetCurrentProgramScene')
-      const scene = cur.currentProgramSceneName
-      if (scene !== this.programSceneName) this.programSceneName = scene
-      if (this.blurSource === 'manual') {
-        if (scene === this.blurScene) return
-        this.blurSource = 'auto'
-        this.#saveBlurState(this.blurOn, this.blurScene)
-      }
-      await this.#applyAuto()
+      this.#onProgramScene(cur.currentProgramSceneName)
     } catch (err) {
       console.log('Blur transition check failed: '+err)
+      return
     }
+    await this.#followProgram()
   }
 
   /**
@@ -260,11 +288,14 @@ module.exports.ObsManager = class {
    * off, unless there is no cover endpoint at all.
    */
   async reconcileBlur() {
+    const move = this.#programMoves
     try {
       await this.#reconcileBlur()
     } finally {
       this.#awaitingReconcile = false
     }
+    // A scene change during the reconcile may not have been applied: auto was held off.
+    if (move !== this.#programMoves) await this.#followProgram()
   }
 
   async #reconcileBlur() {
@@ -718,6 +749,8 @@ module.exports.ObsManager = class {
     // this.obs.on('ConnectionOpened', () => { this.#onOBSConnected() })
     this.obs.on('ConnectionClosed', () => { this.#onOBSDisconnected() })
     this.obs.on('CurrentProgramSceneChanged', async (data) => {
+      this.#onProgramScene(data.sceneName)
+      this.#followProgram()
       await this.#updateProgramScene(data.sceneName);
       this.#priorityUpdate();
     })
