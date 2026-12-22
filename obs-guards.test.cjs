@@ -13,6 +13,7 @@ function manager(program, preview, { latencyMs = 0 } = {}) {
     if (m.rejectVolumeBelow !== undefined && name === 'SetInputVolume' && args.inputVolumeDb < m.rejectVolumeBelow) {
       throw new Error('obs-websocket: inputVolumeDb out of range')
     }
+    return pair(m, name)
   }
   m.isConnected = true
   m.programSources = program ? [program] : []
@@ -22,6 +23,9 @@ function manager(program, preview, { latencyMs = 0 } = {}) {
   m.transitionTargetDB = -12.5
   return { m, calls }
 }
+// What a stubbed client answers to the scene-name reads: the pair the manager already has.
+const pair = (m, name) => ({ GetCurrentProgramScene: { currentProgramSceneName: m.programSceneName },
+  GetCurrentPreviewScene: { currentPreviewSceneName: m.previewSceneName } })[name]
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const writes = (calls, inputName) => calls.filter((c) => c.name === 'SetInputVolume' && c.inputName === inputName)
 const dbBelow = (calls) => calls.filter((c) => c.name === 'SetInputVolume' && c.inputVolumeDb < -100)
