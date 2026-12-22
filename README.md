@@ -5,6 +5,21 @@ Discord bot for controlling OBS hubs for multi-performer festivals
 
 Copy `config.yaml.template` to `config.yaml` and fill it in. `config.yaml` holds the Discord token and is never committed.
 
+## Timetable row
+
+With `tt_row_scene`, `tt_row_item`, `tt_row_first_offset` and `tt_row_height` set (see `config.yaml.template`), the status box shows where the timetable stands. The bot reads the item's vertical position (`positionY`) over obs-websocket. The row is 1 + (position − first offset) ÷ row height.
+
+| Line | Meaning |
+|---|---|
+| `Timetable: row 3` | on row 3 |
+| `Timetable: not on a row` | below row 1, or more than a quarter of a row from a row |
+| `Timetable: not readable` | the item is not found, or OBS did not answer the read |
+| `Timetable: N/A` | not read yet, or the movement is still being waited for |
+
+After a timetable key (an arrow, or a transition that advances the timetable) the bot waits `timetable_move_ms` (default 1000), then reads every 100 ms until two reads agree, for at most 3 s more; at that limit it shows the last read. The arrows and the transition do not wait for this. Each status refresh, and each connect, reads the position once, so a move made elsewhere shows up too. With the settings unset, there is no line.
+
+Hub check: press one arrow and then the other; the row in the status box follows the picture each time.
+
 ## Hub check (`hub-check.cjs`)
 
 Runs the bot's own transition handlers against a real OBS and reads the audio result back over obs-websocket (issue #4). It needs the hub, so it is not part of `npm test`.

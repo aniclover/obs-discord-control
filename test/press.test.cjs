@@ -27,13 +27,13 @@ const UNKNOWN = 'OBS did not answer. The press may have worked; check the status
 describe('#23 media and timetable presses', () => {
   let fake, obs, manager, channel, dir
 
-  async function start({ conf = {}, prepare = () => {}, options = {} } = {}) {
+  async function start({ conf = {}, prepare = () => {}, options = {}, statusIntervalMs = 3600_000 } = {}) {
     prepare(fake.obs)
     obs = new ObsManager(
       fakeNconf({ obs_hub_ws_address: fake.url, tt_transition_direction: 'advance', blur_state_file: path.join(dir, 'blur.json'), ...conf }),
       () => manager?.priorityUpdate(), { reconnectIntervalMs: 50, ...options })
     await waitFor(() => obs.isConnected && obs.previewSources.length > 0 && obs.programSources.length > 0, { message: 'obs connected' })
-    manager = new CommandManager(fakeNconf({}), obs, { streamListMsg: 'None' }, { statusIntervalMs: 3600_000 })
+    manager = new CommandManager(fakeNconf({}), obs, { streamListMsg: 'None' }, { statusIntervalMs })
     manager.ready(channel)
     await waitFor(() => channel.lastMessage?.of('edit').length >= 1, { message: 'status box' })
     // The media states follow the sources.
@@ -279,4 +279,182 @@ describe('#23 media and timetable presses', () => {
     assert.match(await noticeOf(await press('prevReload')), /Partly done: OBS accepted the restart, but did not answer/)
   })
 
+  describe('#32 the timetable row', () => {
+    // Made-up offsets: row 1 is at 40, each row is 25 further up.
+    const SCENE = 'Synthetic Timetable', ITEM = 'Synthetic List'
+    const ROWS = { tt_row_scene: SCENE, tt_row_item: ITEM, tt_row_first_offset: 40, tt_row_height: -25, timetable_move_ms: 300 }
+    const at = (row) => 40 - 25 * (row - 1)
+    let list, target, timers, startDelayMs, lastRow
+
+    const lineOf = (value) => value.match(/Timetable: `([^`]*)`/)?.[1]
+    const line = () => lineOf(field('OBS Hub'))
+    const shows = (want) => waitFor(() => line() === want, { message: `${want}, not ${line()}` })
+    const everShown = () => channel.lastMessage.of('edit')
+      .map((e) => lineOf(e.args[0].embeds[0].data.fields.find((f) => f.name === 'OBS Hub').value))
+
+    /** A hotkey moves the item one row, frame by frame after a delay, like a script in OBS. */
+    function prepare(o) {
+      o.scenes[SCENE] = [{ sourceName: ITEM, sceneItemId: 7, transform: { positionY: at(1) } }]
+      list = o.scenes[SCENE][0]
+      target = at(1)
+      const call = o.call.bind(o)
+      o.call = async (req, data) => {
+        const answer = await call(req, data)
+        if (req === 'TriggerHotkeyByKeySequence') move(data.keyId === 'OBS_KEY_NUMMINUS' ? -25 : 25)
+        return answer
+      }
+    }
+    function move(by) {
+      const to = Math.max(at(lastRow), Math.min(at(1), target + by))
+      if (to === target) return // the end of the list
+      target = to
+      timers.forEach(clearTimeout)
+      const from = list.transform.positionY
+      timers = Array.from({ length: 10 }, (_, i) =>
+        setTimeout(() => { list.transform.positionY = from + (to - from) * (i + 1) / 10 }, startDelayMs + 20 * i))
+    }
+
+    beforeEach(() => { timers = []; startDelayMs = 20; lastRow = 9 })
+    afterEach(() => timers.forEach(clearTimeout))
+
+    for (const [arrow, row] of [['ttAdvance', 2], ['ttRetract', 1]]) {
+      it(`${arrow}: shows the row OBS reports after a movement that starts late, never the old one`, async () => {
+        const from = row === 2 ? 1 : 2
+        startDelayMs = 200
+        await start({ conf: { ...ROWS, timetable_move_ms: undefined }, prepare })
+        list.transform.positionY = target = at(from)
+        obs.refreshTimetable()
+        await shows(`row ${from}`)
+        const before = channel.lastMessage.of('edit').length
+        await press(arrow)
+        await shows(`row ${row}`)
+        assert.deepEqual(everShown().slice(before).filter((r) => r !== 'N/A' && r !== `row ${row}`), [])
+      })
+    }
+
+    it('a press that does not move it (end of the list) shows the row it is on', async () => {
+      lastRow = 1
+      await start({ conf: ROWS, prepare })
+      await shows('row 1')
+      await press('ttAdvance')
+      await waitFor(() => fake.requestsOf('GetSceneItemTransform').length >= 2, { message: 'the reads after the key' })
+      await shows('row 1')
+    })
+
+    it('a transition that advances the timetable shows the new row, and does not wait for the read', async () => {
+      await start({ conf: ROWS, prepare })
+      obs.transitionCrossfadeDurationSecs = 0
+      obs.transitionVisualDelaySecs = 0
+      await shows('row 1')
+      const held = hold('GetSceneItemTransform')
+      await press('transition')
+      await waitFor(() => fake.requestsOf('TriggerStudioModeTransition').length === 1 && held.length === 1, { message: 'held read' })
+      await waitFor(async () => !(await obs.transition()).ignored, { message: 'transition over, the read still held' })
+      const release = setInterval(() => held.forEach((r) => r()), 20)
+      try {
+        await shows('row 3')
+      } finally {
+        clearInterval(release)
+      }
+    })
+
+    it('a move made outside the bot is shown after the next press', async () => {
+      await start({ conf: ROWS, prepare })
+      await shows('row 1')
+      list.transform.positionY = target = at(5)
+      await press('ttAdvance')
+      await shows('row 6')
+    })
+
+    it('a move made outside the bot is shown at the next status refresh', async () => {
+      await start({ conf: ROWS, prepare, statusIntervalMs: 100 })
+      await shows('row 1')
+      list.transform.positionY = at(4)
+      await shows('row 4')
+    })
+
+    it('two quick presses end on the position OBS is left in', async () => {
+      await start({ conf: ROWS, prepare })
+      await shows('row 1')
+      await press('ttAdvance')
+      await press('ttAdvance')
+      await shows('row 3')
+      assert.equal(list.transform.positionY, at(3))
+    })
+
+    it('the next press does not wait for a held read, and that read is void', async () => {
+      await start({ conf: ROWS, prepare })
+      await shows('row 1')
+      const held = hold('GetSceneItemTransform')
+      await press('ttAdvance')
+      await waitFor(() => held.length === 1, { message: 'held read' })
+      await press('ttAdvance')
+      await waitFor(() => held.length === 2, { message: 'newer read' })
+      assert.equal(fake.requestsOf('TriggerHotkeyByKeySequence').length, 2)
+      const release = setInterval(() => held.slice(1).forEach((r) => r()), 20)
+      try {
+        await shows('row 3')
+        const reads = held.length
+        held[0]()
+        await tick(300)
+        assert.equal(held.length, reads)
+        assert.equal(line(), 'row 3')
+      } finally {
+        clearInterval(release)
+      }
+    })
+
+    it('a position is a row only within a quarter of one, and never below row 1', async () => {
+      await start({ conf: ROWS, prepare })
+      for (const [rows, want] of [[2.2, 'row 3'], [1.8, 'row 3'], [2.3, 'not on a row'], [1.5, 'not on a row'],
+        [-0.2, 'row 1'], [-1, 'not on a row']]) {
+        list.transform.positionY = 40 - 25 * rows
+        obs.refreshTimetable()
+        await waitFor(() => obs.timetableStatus === want, { message: `${rows}: ${want}, not ${obs.timetableStatus}` })
+      }
+    })
+
+    it('a position that never settles: the last read is shown at the limit, and the reading stops', async () => {
+      await start({ conf: ROWS, prepare })
+      await shows('row 1')
+      let y = 0
+      const call = fake.obs.call.bind(fake.obs)
+      // Every read differs from the one before.
+      fake.obs.call = async (req, data) => req === 'GetSceneItemTransform'
+        ? { sceneItemTransform: { positionY: at(1.5) + (y++ % 2) * 2 } } : call(req, data)
+      const pressed = Date.now()
+      await press('ttAdvance')
+      await waitFor(() => line() === 'not on a row', { timeout: 6000, message: 'last read' })
+      assert.ok(Date.now() - pressed >= 3000)
+      const reads = fake.requestsOf('GetSceneItemTransform').length
+      await tick(300)
+      assert.equal(fake.requestsOf('GetSceneItemTransform').length, reads)
+    })
+
+    for (const [what, conf, break_] of [
+      ['an item OBS does not have', { tt_row_item: 'Synthetic Other' }, () => {}],
+      ['a refused read', {}, () => fake.failRequest('GetSceneItemTransform', 703, UPSTREAM)],
+    ]) {
+      it(`${what} is not readable, and the arrow works without a notice`, async () => {
+        await start({ conf: { ...ROWS, ...conf }, prepare })
+        break_()
+        const click = await press('ttAdvance')
+        await waitFor(() => fake.requestsOf('TriggerHotkeyByKeySequence').length === 1, { message: 'hotkey' })
+        await shows('not readable')
+        assert.equal(click.of('followUp').length, 0)
+      })
+    }
+
+    for (const [what, conf] of Object.entries({ 'no settings': {}, 'no scene and item': { tt_row_first_offset: 40, tt_row_height: -25 } })) {
+      it(`${what}: no line, no reads, and the arrows work`, async () => {
+        await start({ conf, prepare, statusIntervalMs: 100 })
+        const click = await press('ttAdvance')
+        await tick(400)
+        assert.doesNotMatch(field('OBS Hub'), /Timetable/)
+        assert.equal(fake.requestsOf('TriggerHotkeyByKeySequence').length, 1)
+        assert.equal(fake.requestsOf('GetSceneItemId').length + fake.requestsOf('GetSceneItemTransform').length, 0)
+        assert.equal(click.of('followUp').length, 0)
+      })
+    }
+  })
 })

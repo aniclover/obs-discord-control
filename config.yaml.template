@@ -11,6 +11,17 @@ tt_transition_direction: advance
 # Whether a transition also triggers the timetable advance (true | false). Defaults to true.
 transition_advance_enabled: true
 
+# Timetable row in the status box (optional). All of the first four are needed; without them no row is shown.
+# The scene and the source the timetable arrows move, the item's vertical position (positionY, in pixels) on
+# row 1, and the change in that position from one row to the next (negative when the item moves up).
+# The values below are placeholders.
+# tt_row_scene: Example Timetable Scene
+# tt_row_item: Example Timetable Item
+# tt_row_first_offset: 0
+# tt_row_height: -100
+# How long the movement takes, in milliseconds: the position is read after that. Defaults to 1000.
+# timetable_move_ms: 1000
+
 # obs-websocket password. Leave empty when OBS WebSocket authentication is off.
 obs_hub_ws_password: ""
 

@@ -11,7 +11,7 @@ Discord bot that controls an OBS hub (via obs-websocket v5) and shows RTMP strea
 ## Files
 
 - `app.js`: entry point. Loads config, creates the managers, logs the discord.js client in, and routes interactions from the control channel to `CommandManager`.
-- `obs.cjs`: `ObsManager`. Holds the obs-websocket connection (with auto-reconnect), tracks program/preview scenes and their media sources, and implements every OBS action (volume nudges, crossfade transition, media controls, timetable hotkeys).
+- `obs.cjs`: `ObsManager`. Holds the obs-websocket connection (with auto-reconnect), tracks program/preview scenes and their media sources, and implements every OBS action (volume nudges, crossfade transition, media controls, timetable hotkeys and the timetable row).
 - `srs.cjs`: `SrsManager`. Polls the SRS HTTP API for published RTMP streams.
 - `commands.cjs`: `CommandManager`. Registers the `/obs` slash command, owns the status box message, and maps slash commands, buttons and select menus to `ObsManager` calls.
 - `dev-spark.cjs` (`npm run dev:spark`): runs the bot on spark with the prod config (the bot is one instance that always runs as prod), with the fake OBS and SRS (or `--obs ws://obs-hub:4455` for a hub that is already up). Reads the config from outside the worktree (default `/home/jkao/dev/unison-manager/secrets/obs-discord-control.config.yaml`, mode 600; never printed, logged or copied). Takes a lock and prints a reminder: never run it while the bot is started on linux-azure. Needs devDependencies (it serves `test/fakes`).
