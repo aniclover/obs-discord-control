@@ -150,6 +150,26 @@ test('bounds ruling: on-canvas fails, scale 0 fails, disabled and off-canvas are
       note: /NOTE  not checked: Scene B \/ RTMP 2 \(outside the canvas\)/,
     },
     {
+      name: 'idle source, anchor at x=2500 left-aligned', passed: true,
+      overrides: { alignment: 5, positionX: 2500, positionY: 100, sourceWidth: 0, sourceHeight: 0, width: 0, height: 0 },
+      note: /NOTE  not checked: Scene B \/ RTMP 2 \(outside the canvas, no picture size yet\)/,
+    },
+    {
+      name: 'idle source, anchor at x=-1920 left-aligned', passed: true,
+      overrides: { alignment: 5, positionX: -1920, positionY: 100, sourceWidth: 0, sourceHeight: 0, width: 0, height: 0 },
+      note: /NOTE  not checked: Scene B \/ RTMP 2 \(outside the canvas, no picture size yet\)/,
+    },
+    {
+      name: 'idle source, anchor inside canvas', passed: false,
+      overrides: { alignment: 5, positionX: 100, positionY: 100, sourceWidth: 0, sourceHeight: 0, width: 0, height: 0 },
+      fail: /Scene B \/ RTMP 2/,
+    },
+    {
+      name: 'rotated 180 at the right edge is treated as on the canvas', passed: false,
+      overrides: { alignment: 5, positionX: 1920, positionY: 1080, rotation: 180 },
+      fail: /Scene B \/ RTMP 2/,
+    },
+    {
       name: 'cropped', overrides: { cropLeft: 10 }, passed: true,
       note: /NOTE  look at this one: Scene B \/ RTMP 2 \(cropped\)/,
     },
@@ -178,15 +198,17 @@ test('no enabled filter after Blur fails, naming the source, and leaves pre-exis
   assert.equal(fake.count('CreateSourceFilter'), 0)
 })
 
-test('an enabled audio filter after Blur does not count as the helper', async () => {
-  const fake = fresh()
-  const sources = ['RTMP 1', 'RTMP 2', 'REC 1']
-  fake.filters = Object.fromEntries(sources.map((s) => [s, { Blur: false, Limiter: true }]))
-  fake.filterKinds = Object.fromEntries(sources.map((s) => [s, { Blur: 'scale_filter', Limiter: 'limiter_filter' }]))
-  const { result, lines } = await run(fake)
-  assert.equal(result.passed, false)
-  assert.match(lines.find((l) => l.startsWith('FAIL  an enabled filter follows Blur')) ?? '', /RTMP 1/)
-  assert.equal(fake.count('CreateSourceFilter'), 0)
+test('enabled filters without video rendering after Blur do not count as the helper', async () => {
+  for (const kind of ['limiter_filter', 'vst_filter', 'async_delay_filter']) {
+    const fake = fresh()
+    const sources = ['RTMP 1', 'RTMP 2', 'REC 1']
+    fake.filters = Object.fromEntries(sources.map((s) => [s, { Blur: false, Passthrough: true }]))
+    fake.filterKinds = Object.fromEntries(sources.map((s) => [s, { Blur: 'scale_filter', Passthrough: kind }]))
+    const { result, lines } = await run(fake)
+    assert.equal(result.passed, false, kind)
+    assert.match(lines.find((l) => l.startsWith('FAIL  an enabled filter follows Blur')) ?? '', /RTMP 1/, kind)
+    assert.equal(fake.count('CreateSourceFilter'), 0, kind)
+  }
 })
 
 test('a disabled filter after Blur does not count; filters created elsewhere are still removed', async () => {
@@ -280,6 +302,65 @@ test('restore retries a failed scene read and a failed preview restore', async (
   }
 })
 
+const spawnBlur = async (setup) => {
+  const server = new FakeObsServer()
+  server.obs.filters = {}
+  await server.start()
+  const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-blur.cjs')],
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url } })
+  let out = ''
+  child.stdout.on('data', (d) => { out += d })
+  const call = server.obs.call.bind(server.obs)
+  await setup({ server, child, call })
+  try {
+    const code = await new Promise((resolve) => child.on('close', resolve))
+    return { code, out, server }
+  } finally {
+    child.kill('SIGKILL')
+    await server.stop()
+  }
+}
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  test(`${sig} while the transition request is unanswered restores OBS and exits 1`, { timeout: 60000 }, async () => {
+    const { code, out, server } = await spawnBlur(async ({ server, child, call }) => {
+      let interrupted = false
+      server.obs.call = async (req, data) => {
+        if (!interrupted && req === 'TriggerStudioModeTransition') {
+          interrupted = true
+          setTimeout(() => child.kill(sig), 50)
+          await new Promise((resolve) => setTimeout(resolve, 400))
+        }
+        return call(req, data)
+      }
+    })
+    assert.equal(code, 1, out)
+    assert.match(out, /RESULT: FAIL/)
+    assert.ok(noFilters(server.obs), JSON.stringify(server.obs.filters))
+    assert.equal(server.obs.program, 'Scene A')
+    assert.equal(server.obs.preview, 'Scene B')
+  })
+}
+
+test('a dropped connection while the transition request is unanswered reconnects, restores OBS and exits 1', { timeout: 60000 }, async () => {
+  const { code, out, server } = await spawnBlur(async ({ server, call }) => {
+    let dropped = false
+    server.obs.call = async (req, data) => {
+      if (!dropped && req === 'TriggerStudioModeTransition') {
+        dropped = true
+        setTimeout(() => server.dropClients(), 50)
+        await new Promise((resolve) => setTimeout(resolve, 400))
+      }
+      return call(req, data)
+    }
+  })
+  assert.equal(code, 1, out)
+  assert.match(out, /RESULT: FAIL/)
+  assert.ok(noFilters(server.obs), JSON.stringify(server.obs.filters))
+  assert.equal(server.obs.program, 'Scene A')
+  assert.equal(server.obs.preview, 'Scene B')
+})
+
 for (const sig of ['SIGINT', 'SIGTERM']) {
   test(`${sig} just after blur on restores OBS and exits 1`, { timeout: 60000 }, async () => {
     const server = new FakeObsServer()
@@ -342,6 +423,30 @@ test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 6
     child.kill('SIGKILL')
     await server.stop()
   }
+})
+
+test('a connection lost during the restore reconnects once and reruns the restore', { timeout: 60000 }, async () => {
+  const { code, out, server } = await spawnBlur(async ({ server, call }) => {
+    let dropped = false
+    server.obs.call = async (req, data) => {
+      const result = await call(req, data)
+      if (req === 'TriggerStudioModeTransition') {
+        setImmediate(() => server.emitEvent('SceneTransitionEnded', {}))
+      }
+      if (!dropped && req === 'RemoveSourceFilter') {
+        dropped = true
+        server.dropClients()
+      }
+      return result
+    }
+  })
+  assert.equal(code, 0, out)
+  assert.match(out, /RESULT: PASS/)
+  assert.ok(!/still changed in OBS/.test(out), out)
+  assert.ok(noFilters(server.obs), JSON.stringify(server.obs.filters))
+  assert.equal(server.obs.program, 'Scene A')
+  assert.equal(server.obs.preview, 'Scene B')
+  assert.ok(server.identifyCount >= 2, `identifyCount ${server.identifyCount}`)
 })
 
 test('a lost connection that cannot reconnect lists what is still changed and exits 1', { timeout: 60000 }, async () => {

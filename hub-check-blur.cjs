@@ -28,12 +28,14 @@ const DETAIL_RANGE = 8 // a tile has detail at this luma range (0..255)
 const NOT_FLAT_RANGE = 1
 const DETAIL_KEEP = 0.95 // at least this share of the blur-off detail tiles must still have detail
 
-// Outside: OBS built-in audio-only filter kinds (plugins/obs-filters, output_flags OBS_SOURCE_AUDIO);
-// they do not render video, so a filter of one of these kinds does not come after Blur in the picture chain.
-const AUDIO_FILTER_KINDS = new Set([
+// Filter kinds without video rendering: OBS built-in audio-only filters (output_flags OBS_SOURCE_AUDIO) and
+// filters that only pass frames through (`vst_filter`, `async_delay_filter` has filter_video but no video_render).
+// They do not come after Blur in the picture chain.
+const NON_RENDERING_FILTER_KINDS = new Set([
   'basic_eq_filter', 'compressor_filter', 'expander_filter', 'gain_filter',
   'invert_polarity_filter', 'limiter_filter', 'noise_gate_filter',
   'noise_suppress_filter', 'noise_suppress_filter_v2', 'upward_compressor_filter',
+  'vst_filter', 'async_delay_filter',
 ])
 
 const envNumber = (value, fallback) => {
@@ -218,18 +220,26 @@ function gate(client, signal) {
     for (const [event, listener] of listeners) client.off(event, listener)
     await Promise.allSettled([...inFlight])
   }
-  return { send, on, close, botClient: { call: send, on, disconnect() {} } }
+  // The bot manager must never reconnect through this shared client: its timer gets a rejecting connect().
+  const botClient = {
+    call: send, on, disconnect() {},
+    connect: () => Promise.reject(new Error('hub check client is not reconnectable')),
+  }
+  return { send, on, close, botClient }
 }
 
 // A client whose pending calls reject when the connection closes, with one explicit reconnect attempt.
-function connectionClient(client, { reconnect } = {}) {
+// onLost runs once on the first close, so checks can end their waits through the same signal as Ctrl-C.
+function connectionClient(client, { reconnect, onLost } = {}) {
   let closed = null
   let reconnectTried = false
   const waiters = new Set()
   const onClosed = () => {
-    if (!closed) closed = Object.assign(new Error('connection closed'), { connectionLost: true })
+    const first = !closed
+    if (first) closed = Object.assign(new Error('connection closed'), { connectionLost: true })
     for (const reject of waiters) reject(closed)
     waiters.clear()
+    if (first) onLost?.()
   }
   client.on('ConnectionClosed', onClosed)
   const call = (request, data) => {
@@ -239,11 +249,11 @@ function connectionClient(client, { reconnect } = {}) {
       const finish = (fn, value) => {
         if (settled) return
         settled = true
-        waiters.delete(onLost)
+        waiters.delete(onLostWaiter)
         fn(value)
       }
-      const onLost = (err) => finish(reject, err)
-      waiters.add(onLost)
+      const onLostWaiter = (err) => finish(reject, err)
+      waiters.add(onLostWaiter)
       Promise.resolve().then(() => client.call(request, data)).then(
         (value) => finish(resolve, value),
         (err) => finish(reject, err)
@@ -261,9 +271,10 @@ function connectionClient(client, { reconnect } = {}) {
       throw Object.assign(new Error(`connection lost and reconnect failed: ${err?.message ?? err}`), { connectionLost: true })
     }
   }
+  const canReconnect = () => !!closed && !reconnectTried
   const on = (event, listener) => client.on(event, listener)
   const off = (event, listener) => client.off(event, listener)
-  return { call, on, off, reconnectOnce, disconnect() {} }
+  return { call, on, off, reconnectOnce, canReconnect, disconnect() {} }
 }
 
 // --- OBS state -------------------------------------------------------------------------------------------
@@ -319,8 +330,16 @@ function itemRect(t) {
 
 function whollyOutsideCanvas(t, baseWidth, baseHeight) {
   if (!(baseWidth > 0 && baseHeight > 0)) return false
+  const rotation = Number.isFinite(t.rotation) ? t.rotation : 0
+  // Ruling: a rotated item is treated as on the canvas; no corner maths.
+  if (rotation % 360 !== 0) return false
   const { left, right, top, bottom, width, height } = itemRect(t)
-  if (!(width > 0 && height > 0)) return false
+  if (!(width > 0 && height > 0)) {
+    // An idle async source has no picture size yet; decide by the item's anchor position.
+    const posX = Number.isFinite(t.positionX) ? t.positionX : 0
+    const posY = Number.isFinite(t.positionY) ? t.positionY : 0
+    return posX < 0 || posX > baseWidth || posY < 0 || posY > baseHeight
+  }
   return right <= 0 || left >= baseWidth || bottom <= 0 || top >= baseHeight
 }
 
@@ -350,7 +369,11 @@ async function boundsProblems(client, sources) {
       const where = `${sceneName} / ${item.sourceName}`
       if (item.sceneItemEnabled === false) { out.notChecked.push(`${where} (disabled)`); continue }
       if (t.scaleX === 0 || t.scaleY === 0) { out.failed.push(`${where} (scale 0)`); continue }
-      if (whollyOutsideCanvas(t, baseWidth, baseHeight)) { out.notChecked.push(`${where} (outside the canvas)`); continue }
+      const idle = !(itemRect(t).width > 0 && itemRect(t).height > 0)
+      if (whollyOutsideCanvas(t, baseWidth, baseHeight)) {
+        out.notChecked.push(`${where} (outside the canvas${idle ? ', no picture size yet' : ''})`)
+        continue
+      }
       if (isCropped(t)) { out.warnings.push(`${where} (cropped)`); continue }
       out.failed.push(where)
     }
@@ -366,7 +389,7 @@ async function blurChainProblems(client, sources) {
     const blur = filters.find((f) => f.filterName === BLUR_FILTER_NAME)
     const follows = blur && filters.some((f) =>
       f.filterName !== BLUR_FILTER_NAME && f.filterEnabled === true &&
-      !AUDIO_FILTER_KINDS.has(f.filterKind) && f.filterIndex > blur.filterIndex)
+      !NON_RENDERING_FILTER_KINDS.has(f.filterKind) && f.filterIndex > blur.filterIndex)
     if (!follows) problems.push(sourceName)
   }
   return problems
@@ -395,6 +418,8 @@ async function studioTransition(client, sceneName, timeoutMs = TRANSITION_DEADLI
     client.on('ConnectionClosed', onClosed)
     signal?.addEventListener?.('abort', onAbort, { once: true })
   })
+  // The transition request is awaited first: an abort, close or timeout can reject this before it is awaited.
+  ended.catch(() => {})
   try {
     await client.call('TriggerStudioModeTransition')
     await ended
@@ -572,17 +597,30 @@ async function restoreState(client, { recorded, sources, created = [] }) {
 }
 
 // One restore path for both checks: reconnect once after a lost connection, then restore every part and report.
+// If the connection drops during the restore and the reconnect was not used yet, reconnect and run the restore again.
+async function restoreOnce(client, parts) {
+  const steps = []
+  for (const part of parts) {
+    try {
+      steps.push(...await restoreState(client, part))
+    } catch (err) {
+      steps.push({ name: 'restore ran without an exception', ok: false, detail: err?.message ?? String(err) })
+    }
+  }
+  return steps
+}
+
 async function restoreAfterRun(client, { parts, check }) {
   if (client?.reconnectOnce) {
     try { await client.reconnectOnce() } catch {}
   }
-  for (const part of parts) {
+  let steps = await restoreOnce(client, parts)
+  if (client?.canReconnect?.()) {
     try {
-      for (const s of await restoreState(client, part)) check(s.name, s.ok, s.detail)
-    } catch (err) {
-      check('restore ran without an exception', false, err?.message ?? String(err))
-    }
+      if (await client.reconnectOnce()) steps = await restoreOnce(client, parts)
+    } catch {}
   }
+  for (const s of steps) check(s.name, s.ok, s.detail)
 }
 
 // --- the check -------------------------------------------------------------------------------------------
@@ -746,7 +784,8 @@ async function main(run = runCheck) {
     console.log('RESULT: FAIL (0/1 steps)')
     process.exit(1)
   }
-  const client = connectionClient(raw, { reconnect: connect })
+  // A lost connection ends the check's waits through the same signal as Ctrl-C, then finally restores.
+  const client = connectionClient(raw, { reconnect: connect, onLost: () => interrupt.abort() })
   let passed = false
   try {
     passed = (await run(client, { signal: interrupt.signal }))?.passed === true

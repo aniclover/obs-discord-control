@@ -5,7 +5,7 @@ const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { FakeObsServer } = require('./test/fakes/obs-server.cjs')
 const { runCheck } = require('./hub-check-cover.cjs')
-const { FakeObs } = require('./fake-obs.cjs')
+const { FakeObs, encodePng } = require('./fake-obs.cjs')
 
 // What OBS announces after a Studio Mode transition. ended: 'late' | 'never' | a delay in ms.
 function hub(ended = 0) {
@@ -40,6 +40,34 @@ test('a good hub passes every step and nothing is left behind', async () => {
   const { result, lines } = await run(fake)
   assert.equal(result.passed, true, lines.join('\n'))
   assert.equal(lines.at(-1), 'RESULT: PASS (19/19 steps)')
+  untouched(fake)
+})
+
+test('an item without a bounding box fails the cover check before changing filters', async () => {
+  const fake = hub()
+  const item = fake.scenes['Scene B'][0]
+  item.sceneItemTransform = { ...item.sceneItemTransform, boundsType: 'OBS_BOUNDS_NONE' }
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  assert.match(line(lines, 'every RTMP All scene item has a bounding box'), /^FAIL .*Scene B \/ RTMP 2/)
+  assert.equal(fake.count('CreateSourceFilter'), 0)
+  untouched(fake)
+})
+
+test('a thumbnail on an empty frame fails the cover check and is still restored', async () => {
+  const fake = hub()
+  const W = 480, H = 270
+  const sharp = encodePng(W, H, (x, y) => ((x + y) % 2 ? 255 : 0))
+  const thumbnail = encodePng(W, H, (x, y) => x < 96 && y < 54 ? Math.round(x * 255 / 95) : 255)
+  const call = fake.call.bind(fake)
+  fake.call = async (req, data) => {
+    if (req !== 'GetSourceScreenshot') return call(req, data)
+    const blurred = (fake.scenes[data.sourceName] || []).some((i) => fake.filters[i.sourceName]?.Blur)
+    return { imageData: 'data:image/png;base64,' + (blurred ? thumbnail : sharp).toString('base64') }
+  }
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  assert.match(line(lines, 'program picture still fills the frame'), /^FAIL /)
   untouched(fake)
 })
 
@@ -134,6 +162,73 @@ test('an interruption in the middle of a scene step: detached first, then scenes
   const writes = fake.log.slice(at).map(([r]) => r).filter((r) => !r.startsWith('Get'))
   assert.equal(writes[0], 'SetCurrentProgramScene', writes.join())
   assert.ok(writes.slice(1).every((r) => r === 'RemoveSourceFilter'), writes.join())
+})
+
+test('the manager reconnect timer does not fire while a slow restore runs after a drop', { timeout: 60000 }, async () => {
+  const server = new FakeObsServer()
+  server.obs.filters = {}
+  await server.start()
+  const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3' } })
+  let out = ''
+  child.stdout.on('data', (d) => { out += d })
+  const call = server.obs.call.bind(server.obs)
+  let blurOn = false, dropped = false, delayed = false
+  server.obs.call = async (req, data) => {
+    if (blurOn && !dropped && req === 'GetInputMute' && data.inputName === 'REC 1') {
+      dropped = true
+      setTimeout(() => server.dropClients(), 50)
+    }
+    if (dropped && server.identifyCount >= 2 && !delayed) {
+      delayed = true
+      await new Promise((resolve) => setTimeout(resolve, 5500))
+    }
+    const result = await call(req, data)
+    if (req === 'SetSourceFilterEnabled' && data.filterName === 'Blur' && data.filterEnabled === true) blurOn = true
+    return result
+  }
+  try {
+    const code = await new Promise((resolve) => child.on('close', resolve))
+    assert.equal(code, 1, out)
+    assert.ok(!/Error connecting to OBS/.test(out), out)
+    assert.match(out, /RESULT: FAIL/)
+    untouched(server.obs)
+  } finally {
+    child.kill('SIGKILL')
+    await server.stop()
+  }
+})
+
+test('a dropped connection while twoPolls waits longer than the reconnect interval restores OBS and exits 1', { timeout: 60000 }, async () => {
+  const server = new FakeObsServer()
+  server.obs.filters = {}
+  await server.start()
+  const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3' } })
+  let out = ''
+  child.stdout.on('data', (d) => { out += d })
+  const call = server.obs.call.bind(server.obs)
+  let blurOn = false, dropped = false
+  server.obs.call = async (req, data) => {
+    const result = await call(req, data)
+    if (req === 'SetSourceFilterEnabled' && data.filterName === 'Blur' && data.filterEnabled === true) blurOn = true
+    // The last OBS request before the first twoPolls; the drop lands while it waits for two 3 s polls.
+    if (blurOn && !dropped && req === 'GetInputMute' && data.inputName === 'REC 1') {
+      dropped = true
+      setTimeout(() => server.dropClients(), 50)
+    }
+    return result
+  }
+  try {
+    const code = await new Promise((resolve) => child.on('close', resolve))
+    assert.equal(code, 1, out)
+    assert.ok(!/Error connecting to OBS/.test(out), out)
+    assert.match(out, /RESULT: FAIL/)
+    untouched(server.obs)
+  } finally {
+    child.kill('SIGKILL')
+    await server.stop()
+  }
 })
 
 test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 60000 }, async () => {
