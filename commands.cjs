@@ -185,6 +185,7 @@ module.exports.CommandManager = class {
   message = null;
 
   #ready = false;
+  #statusInterval = null;
   
   async #updateStatusTick() {
     if (this.#ready && this.message && this.message.editable) {
@@ -502,8 +503,9 @@ module.exports.CommandManager = class {
   /**
    * @param nconf
    * @param {ObsManager} obsManager
+   * @param {{rest?: {put: Function}, statusIntervalMs?: number}} [options] test seams; defaults match production
    */
-  constructor(nconf, obsManager, srsManager) {
+  constructor(nconf, obsManager, srsManager, options = {}) {
     this.obs = obsManager;
     this.srs = srsManager;
 
@@ -513,7 +515,7 @@ module.exports.CommandManager = class {
 
     // Without Discord settings (hub-check.cjs) the buttons still work; only the slash commands are unregistered.
     if (BOT_TOKEN && CLIENT_ID && GUILD_ID) {
-      const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
+      const rest = options.rest ?? new REST({ version: '10' }).setToken(BOT_TOKEN);
 
       (async () => {
         try {
@@ -531,7 +533,12 @@ module.exports.CommandManager = class {
       })();
     }
 
-    setInterval(() => { this.#updateStatusTick() }, STATUSBOX_UPDATE_INTERVAL_MS);
+    this.#statusInterval = setInterval(() => { this.#updateStatusTick() }, options.statusIntervalMs ?? STATUSBOX_UPDATE_INTERVAL_MS);
+  }
+
+  /** Stops the status refresh timer. Used by tests; the bot itself never calls it. */
+  close() {
+    clearInterval(this.#statusInterval)
   }
   
 }

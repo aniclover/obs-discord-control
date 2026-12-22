@@ -1,10 +1,13 @@
 const nconf = require('nconf')
 // const axios = require('axios')
 
-nconf.file({
-  file: 'config.yaml',
-  format: require('nconf-yaml')
-});
+// dev-spark.cjs configures the file store (and overrides) before requiring this file
+if (!nconf.stores.file) {
+  nconf.file({
+    file: 'config.yaml',
+    format: require('nconf-yaml')
+  });
+}
 
 const { ObsManager } = require('./obs.cjs')
 const obs = new ObsManager(nconf, priorityUpdate)

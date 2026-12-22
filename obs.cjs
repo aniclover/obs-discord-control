@@ -59,6 +59,8 @@ module.exports.ObsManager = class {
   #lastPriorityUpdateTS = 0
   #ttTransitionDirection = "none"
   #transitionAdvanceEnabled = true
+  #reconnectIntervalMs = RECONNECT_INTERVAL_MS
+  #closed = false
 
   // Blur: one switch for the program picture. blurOn is the committed state.
   // blurSource: who set it. 'manual' (a press) holds until auto or the next scene;
@@ -688,7 +690,13 @@ module.exports.ObsManager = class {
     }
   }
 
+  /**
+   * @param nconf
+   * @param {Function} priorityUpdateFunc
+   * @param {{reconnectIntervalMs?: number, client?: object, autoConnect?: boolean}} [options] test seams; defaults match production
+   */
   constructor(nconf, priorityUpdateFunc, options = {}) {
+    this.#reconnectIntervalMs = options.reconnectIntervalMs ?? RECONNECT_INTERVAL_MS
     // options.client / options.autoConnect exist so tests can inject a fake OBS client
     if (options.client) this.obs = options.client
     const blurWidth = nconf.get('blur_width') || 96
@@ -702,7 +710,7 @@ module.exports.ObsManager = class {
     // Defaults to true when unset, preserving the original behavior
     this.#transitionAdvanceEnabled = nconf.get('transition_advance_enabled') !== false
     if (options.autoConnect !== false) {
-      this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, RECONNECT_INTERVAL_MS)
+      this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, this.#reconnectIntervalMs)
     }
     
     // this.obs.on('ConnectionOpened', () => { this.#onOBSConnected() })
@@ -915,14 +923,23 @@ module.exports.ObsManager = class {
     this.#priorityUpdate();
   }
 
+  /** Stops reconnecting and disconnects. Used by tests; the bot itself never calls it. */
+  close() {
+    this.#closed = true
+    clearInterval(this.#reconnectInterval)
+    clearTimeout(this.#priorityUpdateTimeout)
+    this.#initOBS()
+  }
+
   async #onOBSDisconnected() {
     clearInterval(this.#reconnectInterval)
+    if (this.#closed) return
     if (this.isConnected == true) {
       this.isConnected = false
       this.previewSceneName = "unknown"
       this.programSceneName = "unknown"
       this.#priorityUpdate();
     }
-    this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, RECONNECT_INTERVAL_MS)
+    this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, this.#reconnectIntervalMs)
   }
 }
