@@ -81,6 +81,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
     it('loads scenes, program and preview scenes and their ffmpeg sources', async () => {
       newManager()
       await connected()
+      await quiet() // the media states are read after the sources are published
 
       assert.deepEqual(manager.scenes.map((s) => s.sceneName), ['RTMP All', 'Scene A', 'Scene B', 'Scene C', 'DSK 1'])
       assert.equal(manager.programSceneName, 'Scene A')
@@ -94,11 +95,11 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       assert.equal(prog.dB, -6)
       assert.equal(prog.muted, false)
       assert.equal(prog.isLocal, false)
-      assert.equal(prog.status, 'RTMP 1\n-6.0 dB\nAudible')
+      assert.equal(prog.status, 'RTMP 1\n-6.0 dB\nAudible\nMedia: playing')
 
       const [prev] = manager.previewSources
       assert.equal(prev.sourceName, 'RTMP 2')
-      assert.equal(prev.status, 'RTMP 2\n-12.0 dB\nAudible')
+      assert.equal(prev.status, 'RTMP 2\n-12.0 dB\nAudible\nMedia: paused')
       // The transition target follows the preview source's volume
       assert.equal(manager.transitionTargetDB, -12)
     })
@@ -135,7 +136,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
 
     it('starts the transition target at 0 dB when the preview source is at -inf', async () => {
       await startConnected({}, (obs) => { obs.inputs['RTMP 2'].volumeDb = -100 })
-      assert.equal(manager.previewSources[0].status, 'RTMP 2\n-inf dB\nSilent')
+      assert.equal(manager.previewSources[0].status, 'RTMP 2\n-inf dB\nSilent\nMedia: paused')
       assert.equal(manager.transitionTargetDB, 0)
     })
 
@@ -266,7 +267,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       updates = 0
       fake.emitEvent('InputVolumeChanged', { inputName: 'RTMP 2', inputVolumeDb: -9.5 })
       await waitFor(() => manager.previewSources[0].dB === -9.5, { message: 'preview dB' })
-      assert.equal(manager.previewSources[0].status, 'RTMP 2\n-9.5 dB\nAudible')
+      assert.equal(manager.previewSources[0].status, 'RTMP 2\n-9.5 dB\nAudible\nMedia: paused')
       // Does not move the transition target (that would make a crossfade chase itself)
       assert.equal(manager.transitionTargetDB, -12)
 
@@ -284,7 +285,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       await startConnected()
       fake.emitEvent('InputMuteStateChanged', { inputName: 'RTMP 2', inputMuted: true })
       await waitFor(() => manager.previewSources[0].muted === true, { message: 'preview muted' })
-      assert.equal(manager.previewSources[0].status, 'RTMP 2\n-12.0 dB\nAudible\nOBS mute on (does not silence the stream)')
+      assert.equal(manager.previewSources[0].status, 'RTMP 2\n-12.0 dB\nAudible\nMedia: paused\nOBS mute on (does not silence the stream)')
 
       fake.emitEvent('InputMuteStateChanged', { inputName: 'RTMP 1', inputMuted: true })
       await waitFor(() => manager.programSources[0].muted === true, { message: 'program muted' })
@@ -420,7 +421,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
         { inputName: 'RTMP 2', mediaAction: PAUSE },
         { inputName: 'RTMP 2', mediaAction: PLAY },
       ])
-      assert.equal(fake.requestsOf('GetMediaInputStatus').length, 2)
+      assert.ok(fake.requestsOf('GetMediaInputStatus').length >= 2)
     })
 
     it('playPauseProgramSource acts on the program source', async () => {
@@ -435,7 +436,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
         await startConnected()
         await manager[method]()
         await waitFor(() => fake.requestsOf('SetInputSettings').length === 1)
-        assert.deepEqual(fake.requests.map((r) => r.requestType), ['GetInputSettings', 'TriggerMediaInputAction', 'SetInputSettings'])
+        assert.deepEqual(fake.requests.map((r) => r.requestType).filter((t) => t !== 'GetMediaInputStatus'), ['GetInputSettings', 'TriggerMediaInputAction', 'SetInputSettings'])
         assert.deepEqual(fake.requestsOf('TriggerMediaInputAction')[0].requestData, { inputName: source, mediaAction: RESTART })
         assert.deepEqual(fake.requestsOf('SetInputSettings')[0].requestData, {
           inputName: source,

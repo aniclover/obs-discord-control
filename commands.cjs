@@ -167,6 +167,16 @@ const programDBSelectRow = new ActionRowBuilder()
   )
 
 
+// The buttons that report why a press did nothing, as the operator knows them.
+const BUTTON_NAMES = {
+  prevPlayPause: 'Preview play/pause (⏯️)',
+  prevReload: 'Preview reload (🔃)',
+  progPlayPause: 'Program play/pause (⏯️)',
+  progReload: 'Program reload (🔃)',
+  ttAdvance: 'Timetable advance (➡️)',
+  ttRetract: 'Timetable retract (⬅️)'
+}
+
 // An OBS request can fail where nobody waits for the outcome: log it, do not crash.
 const logFailure = (err) => console.log('OBS request failed: '+err)
 
@@ -326,25 +336,25 @@ module.exports.CommandManager = class {
         this.obs.nudgePreviewSofter();
         break;
       case "prevPlayPause":
-        this.obs.playPausePreviewSource();
+        failure = this.#named(interaction, this.obs.playPausePreviewSource());
         break;
       case "prevReload":
-        this.obs.reloadPreviewSource();
+        failure = this.#named(interaction, this.obs.reloadPreviewSource());
         break;
       case "prevRetransform":
         this.obs.retransformPreviewSource()?.catch(logFailure);
         break;
       case "progPlayPause":
-        this.obs.playPauseProgramSource();
+        failure = this.#named(interaction, this.obs.playPauseProgramSource());
         break;
       case "progReload":
-        this.obs.reloadProgramSource();
+        failure = this.#named(interaction, this.obs.reloadProgramSource());
         break;
       case "ttAdvance":
-        this.obs.ttAdvance();
+        failure = this.#named(interaction, this.obs.ttAdvance());
         break;
       case "ttRetract":
-        this.obs.ttRetract();
+        failure = this.#named(interaction, this.obs.ttRetract());
         break;
       case "blur":
         this.#blur(interaction, null);
@@ -362,6 +372,12 @@ module.exports.CommandManager = class {
 
     await this.#notify(interaction, notice)
     if (failure) await this.#notify(interaction, await failure)
+  }
+
+  // Not awaited before the click is acknowledged: OBS may take longer than Discord waits.
+  async #named(interaction, outcome) {
+    const why = await outcome
+    return why ? `${BUTTON_NAMES[interaction.customId]}: ${why}` : null
   }
 
   async #notify(interaction, notice) {
