@@ -945,6 +945,54 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       assert.equal((await press({ delaySecs: 0 })).ignored, false)
     })
 
+    // OBS answers the final program read (the second after the press) at once; the reply arrives on release.
+    function holdFinalRead() {
+      const call = fake.obs.call.bind(fake.obs)
+      const held = { release: null }
+      let reads = 0
+      fake.obs.call = async (req, data) => {
+        const answer = await call(req, data)
+        if (req === 'GetCurrentProgramScene' && ++reads === 2) await new Promise((resolve) => { held.release = resolve })
+        return answer
+      }
+      return held
+    }
+
+    it('one cut while the final program read is pending: the scene on air is up, one notice', async () => {
+      await startConnected({ tt_transition_direction: 'advance' })
+      const held = holdFinalRead()
+      const { failure } = await press({ fadeSecs: 0.2, delaySecs: 0.05 })
+      await waitFor(() => held.release)
+      assert.equal(level('RTMP 1'), -100)
+      changeProgram('Scene A')
+      await waitFor(() => manager.programSceneName === 'Scene A')
+      held.release()
+      assert.match(await failure, /^Transition stopped: the program is not on the incoming scene\. RTMP 1 and RTMP 2 are both up/)
+      assert.equal(level('RTMP 1'), -6)
+      assert.equal(level('RTMP 2'), -10)
+    })
+
+    it('the program event for the incoming scene arrives while the final read is pending: no raise, no notice', async () => {
+      await startConnected({ tt_transition_direction: 'advance' })
+      const call = fake.obs.call.bind(fake.obs)
+      // OBS switches, and its event comes later.
+      fake.obs.call = async (req, data) => {
+        if (req !== 'TriggerStudioModeTransition') return call(req, data)
+        fake.obs.program = fake.obs.preview
+        return {}
+      }
+      const held = holdFinalRead()
+      const { failure } = await press({ fadeSecs: 0.2, delaySecs: 0.05 })
+      await waitFor(() => held.release)
+      const writes = fake.requestsOf('SetInputVolume').length
+      fake.emitEvent('CurrentProgramSceneChanged', { sceneName: 'Scene B' })
+      await waitFor(() => manager.programSceneName === 'Scene B')
+      held.release()
+      assert.equal(await failure, null)
+      assert.equal(fake.requestsOf('SetInputVolume').length, writes)
+      assert.equal(level('RTMP 1'), -100)
+    })
+
     it('a preview change after the trigger changes nothing', async () => {
       const { failure } = await press({ fadeSecs: 0.5, delaySecs: 0.05 })
       await waitFor(() => triggers() === 1)

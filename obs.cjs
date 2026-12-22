@@ -723,8 +723,11 @@ module.exports.ObsManager = class {
   async #lookAtProgram(press, connection) {
     if (connection.aborted || press.programScene === press.previewScene) return null
     try {
+      const read = this.#reads.program
       const {currentProgramSceneName} = await this.#call('GetCurrentProgramScene')
-      return currentProgramSceneName === press.previewScene ? null : {why: 'the program is not on the incoming scene.'}
+      // A program event that arrived meanwhile is newer than the answer. Without one the cached name may lag.
+      const program = read === this.#reads.program ? currentProgramSceneName : this.programSceneName
+      return program === press.previewScene ? null : {why: 'the program is not on the incoming scene.'}
     } catch (err) {
       console.log('Transition: could not read the program scene: '+err)
       return {why: 'the bot could not ask OBS which scene is on program.'}
