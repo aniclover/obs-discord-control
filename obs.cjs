@@ -90,6 +90,8 @@ module.exports.ObsManager = class {
   #notRead = {program: false, preview: false}
   #reads = {program: 0, preview: 0} // reads started, to tell an overtaken one
   #reading = {program: 0, preview: 0} // reads in flight
+  #mediaStates = new Map() // input name -> what OBS last answered to GetMediaInputStatus
+  #mediaReads = new Map() // input name -> reads started, to tell an overtaken one
 
   // Blur: one switch for the program picture. blurOn is the committed state.
   // blurSource: who set it. 'manual' (a press) holds until auto or the program settles on another scene;
@@ -499,28 +501,40 @@ module.exports.ObsManager = class {
     return { sourceName: source.sourceName, movedTo, currentDB: source.dB, muteCleared }
   }
 
+  // The media and timetable buttons resolve to null once OBS has accepted the press, otherwise to why nothing
+  // happened. They never reject. What the press did reaches the status box through OBS's media events.
   async playPausePreviewSource() {
-    if (!this.isConnected || this.previewSources.length < 1) return;
-
-    this.#logFailure(this.#togglePlayPause(this.previewSources[0].sourceName))
+    return this.#pressSource('preview', (name) => this.#togglePlayPause(name))
   }
 
   async playPauseProgramSource() {
-    if (!this.isConnected || this.programSources.length < 1) return;
-
-    this.#logFailure(this.#togglePlayPause(this.programSources[0].sourceName))
+    return this.#pressSource('program', (name) => this.#togglePlayPause(name))
   }
 
   async reloadPreviewSource() {
-    if (!this.isConnected || this.previewSources.length < 1) return;
-
-    this.#logFailure(this.#reloadSource(this.previewSources[0].sourceName));
+    return this.#pressSource('preview', (name) => this.#reloadSource(name))
   }
 
   async reloadProgramSource() {
-    if (!this.isConnected || this.programSources.length < 1) return;
+    return this.#pressSource('program', (name) => this.#reloadSource(name))
+  }
 
-    this.#logFailure(this.#reloadSource(this.programSources[0].sourceName));
+  async #pressSource(side, act) {
+    if (!this.isConnected) return 'OBS is not connected.'
+    if (this.#notRead[side]) return `the bot has not read the ${side} scene from OBS yet.`
+    const source = this[`${side}Sources`][0]
+    if (!source) return `there is no ${side} media source.`
+    return this.#refusal(act(source.sourceName))
+  }
+
+  async #refusal(request) {
+    try {
+      await request
+      return null
+    } catch (err) {
+      console.log('OBS request failed: '+err)
+      return `OBS did not take the request: ${err?.message ?? err}`
+    }
   }
 
   async retransformPreviewSource() {
@@ -815,22 +829,18 @@ module.exports.ObsManager = class {
   }
 
   async ttAdvance() {
-    if (!this.isConnected) return;
-
-    if (this.#ttTransitionDirection === 'advance') {
-      this.#logFailure(this.#timetable('advance'))  
-    } else if (this.#ttTransitionDirection === 'retract') {
-      this.#logFailure(this.#timetable('retract'))
-    }
+    return this.#pressTimetable({advance: 'advance', retract: 'retract'})
   }
 
   async ttRetract() {
-    if (!this.isConnected) return;
-    if (this.#ttTransitionDirection === 'advance') {
-      this.#logFailure(this.#timetable('retract'))  
-    } else if (this.#ttTransitionDirection === 'retract') {
-      this.#logFailure(this.#timetable('advance'))
-    }
+    return this.#pressTimetable({advance: 'retract', retract: 'advance'})
+  }
+
+  async #pressTimetable(directions) {
+    if (!this.isConnected) return 'OBS is not connected.'
+    const direction = directions[this.#ttTransitionDirection]
+    if (!direction) return 'there is no timetable direction configured (tt_transition_direction).'
+    return this.#refusal(this.#timetable(direction))
   }
 
   // Returns a notice for the presser when nothing was written, null otherwise.
@@ -1111,6 +1121,11 @@ module.exports.ObsManager = class {
       }
       this.#priorityUpdate()
     })
+    // Outside: OBS queues a media action and answers the request before performing it, so a read right after the
+    // answer can show the old state. These events come after the state has changed (libobs process_media_actions).
+    for (const event of ['MediaInputActionTriggered', 'MediaInputPlaybackStarted', 'MediaInputPlaybackEnded']) {
+      this.obs.on(event, ({inputName}) => { this.#readMedia(inputName) })
+    }
     // this.obs.on('error', err => {
     //   this.#onOBSError(err)
     // })
@@ -1196,6 +1211,8 @@ module.exports.ObsManager = class {
     try {
       const sources = await this.#fetchSources(sceneName)
       if (read !== this.#reads[side] || connection.aborted) return false
+      // A media event during the read found no source to update: compose the lines again.
+      for (const s of sources) s.status = this.#makeSourceStatus(s)
       this[`${side}Sources`] = sources
       this.#notRead[side] = false
       return true
@@ -1294,7 +1311,9 @@ module.exports.ObsManager = class {
     for (const s of sources) {
       let volData = await this.#call('GetInputVolume', {inputName: s.sourceName})
       let muteData = await this.#call('GetInputMute', {inputName: s.sourceName})
-      let sourceSettings = await this.#call('GetInputSettings', {inputName: s.sourceName});
+      // Alongside the settings: the media state costs no extra round trip.
+      let [sourceSettings] = await Promise.all([
+        this.#call('GetInputSettings', {inputName: s.sourceName}), this.#readMedia(s.sourceName)])
       // console.log(sourceSettings);
 
       s.dB = volData.inputVolumeDb;
@@ -1307,7 +1326,29 @@ module.exports.ObsManager = class {
 
   #makeSourceStatus(s) {
     const level = isAtInf(s) ? "-inf dB\nSilent" : `${s.dB.toFixed(1)} dB\nAudible`
-    return `${s.sourceName}\n${level}${s.muted?"\nOBS mute on (does not silence the stream)":""}`
+    const media = this.#mediaStates.get(s.sourceName)?.replace('OBS_MEDIA_STATE_', '').toLowerCase()
+    return `${s.sourceName}\n${level}${media ? `\nMedia: ${media}` : ''}${s.muted?"\nOBS mute on (does not silence the stream)":""}`
+  }
+
+  /**
+   * Ask OBS for a source's media state and update the lines that show it. Only the latest read of a source, on
+   * the connection it started on, counts. It belongs to the source, so a scene change does not void it.
+   */
+  async #readMedia(name) {
+    const read = (this.#mediaReads.get(name) ?? 0) + 1
+    this.#mediaReads.set(name, read)
+    const connection = this.#connection.signal
+    let state // stays unknown, and unshown, when OBS does not answer
+    try {
+      state = (await this.#call('GetMediaInputStatus', {inputName: name})).mediaState
+    } catch (err) {
+      console.log(`Could not read the media state of ${name}: ${err}`)
+    }
+    if (read !== this.#mediaReads.get(name) || connection.aborted || state === this.#mediaStates.get(name)) return
+    this.#mediaStates.set(name, state)
+    const shown = [...this.programSources, ...this.previewSources].filter((s) => s.sourceName === name)
+    for (const s of shown) s.status = this.#makeSourceStatus(s)
+    if (shown.length > 0) this.#priorityUpdate()
   }
 
   #onOBSError(err) {

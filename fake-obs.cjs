@@ -72,6 +72,7 @@ class FakeObs extends EventEmitter {
     this.filters = { 'RTMP 1': { Blur: false }, 'RTMP 2': { Blur: false }, 'REC 1': { Blur: false } }
     this.log = []
     this.delayMs = 0
+    this.mediaDelayMs = 0
     this.failIf = null // (req, data) => true makes that call throw a non-"missing" OBS error
   }
   async call(req, data = {}) {
@@ -129,7 +130,15 @@ class FakeObs extends EventEmitter {
           OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE: 'OBS_MEDIA_STATE_PAUSED',
           OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART: 'OBS_MEDIA_STATE_PLAYING',
         }[data.mediaAction]
-        if (next) this.#input(data.inputName).mediaState = next
+        if (!next) return {}
+        const input = this.#input(data.inputName)
+        const apply = () => {
+          input.mediaState = next
+          this.#event('MediaInputActionTriggered', { inputName: data.inputName, mediaAction: data.mediaAction })
+        }
+        // OBS queues the action: with mediaDelayMs the request is accepted while the state is still the old one.
+        if (this.mediaDelayMs) setTimeout(apply, this.mediaDelayMs)
+        else apply()
         return {}
       }
       case 'GetCurrentSceneTransition': return { transitionName: 'Fade', transitionFixed: false, transitionDuration: 50 }
