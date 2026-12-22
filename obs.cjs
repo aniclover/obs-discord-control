@@ -528,8 +528,10 @@ module.exports.ObsManager = class {
       console.log('Transition: could not start the preview source: '+err)
     }
 
-    // Crossfade audio in NUDGE_DB increments to the target over the fade time
-    const crossfade = this.#crossfadeTransitionToTarget(press);
+    // Crossfade audio in NUDGE_DB increments to the target over the fade time. Refused volume writes end up
+    // in `refused`, by source name.
+    const refused = new Map()
+    const crossfade = this.#crossfadeTransitionToTarget(press, refused);
 
     // Delay by the visual delay before triggering OBS transition
     const trigger = new Promise((resolve) => setTimeout(async () => {
@@ -547,14 +549,16 @@ module.exports.ObsManager = class {
     }, press.visualDelayMs))
 
     // However the fade ends, the next press is allowed again.
-    Promise.allSettled([crossfade, trigger]).then((results) => {
+    const failure = Promise.allSettled([crossfade, trigger]).then((results) => {
       for (const r of results) {
         if (r.status === 'rejected') console.log('Transition: crossfade failed: '+r.reason)
       }
       this.#transitionRunning = false
       this.#giveUpOnTransitionEnd().catch((err) => console.log('Blur transition check failed: '+err))
+      return this.#refusedNotice(refused)
     })
-    return { ignored: false }
+    // failure resolves once the transition is over: null, or the one message for the operator.
+    return { ignored: false, failure }
   }
 
   async ttAdvance() {
@@ -612,7 +616,28 @@ module.exports.ObsManager = class {
     }
   }
 
-  async #crossfadeTransitionToTarget({ programSource, previewSource, targetDB, fadeMs }) {
+  #refusedNotice(refused) {
+    if (refused.size === 0) return null
+    const list = [...refused].map(([name, {err, silencing}]) =>
+      `${name} (${err?.message ?? err})${silencing ? ', which may still be audible' : ''}`)
+    return `OBS rejected a volume write during the transition for ${list.join(' and ')}. Check the level.`
+  }
+
+  // A volume write of the transition. A write OBS refuses is noted and not retried, and the transition goes on.
+  // With the connection gone it throws, which stops that fade.
+  async #transitionWrite(source, refused, write, {silencing = false} = {}) {
+    try {
+      await write()
+      return true
+    } catch (err) {
+      if (!this.isConnected) throw err
+      if (!refused.has(source.sourceName)) console.log(`Transition: volume write for ${source.sourceName} failed: ${err}`)
+      if (silencing || !refused.has(source.sourceName)) refused.set(source.sourceName, {err, silencing})
+      return false
+    }
+  }
+
+  async #crossfadeTransitionToTarget({ programSource, previewSource, targetDB, fadeMs }, refused) {
     if (!this.isConnected || !programSource || !previewSource) return;
 
     // OBS mute silences nothing on the stream (#4) and only hides the meter: clear one someone set.
@@ -625,16 +650,18 @@ module.exports.ObsManager = class {
     // lifting it otherwise would put it on the stream without a fade.
     const previewAtFloor = isAtFadeFloor(previewSource)
     const liftPreview = previewAtFloor && targetDB > MUTE_DB
-    if (liftPreview) {
-      await this.#changeDB(previewSource.sourceName, MUTE_DB)
+    if (liftPreview && await this.#transitionWrite(previewSource, refused,
+      () => this.#changeDB(previewSource.sourceName, MUTE_DB))) {
       previewSource.dB = MUTE_DB
     }
+    // Also after a refused lift: the fade goes up from the floor.
+    const previewStartDB = liftPreview ? MUTE_DB : previewSource.dB
 
     // The preview only moves up: one already at or above the target is left alone, as before #4.
-    const previewFades = (!previewAtFloor || liftPreview) && previewSource.dB < targetDB
+    const previewFades = (!previewAtFloor || liftPreview) && previewStartDB < targetDB
     // The program only moves down: one already at or below the floor gets the -inf write and no fade.
     const programFades = programSource.dB > MUTE_DB
-    const previewSteps = previewFades ? fadeSteps(previewSource.dB, targetDB) : 0
+    const previewSteps = previewFades ? fadeSteps(previewStartDB, targetDB) : 0
     const programSteps = programFades ? fadeSteps(programSource.dB, MUTE_DB) : 0
     console.log(`Crossfade: ${previewSteps} nudges of ${previewSource.sourceName}, ${programSteps} of ${programSource.sourceName}`)
     if (!previewFades) {
@@ -642,19 +669,20 @@ module.exports.ObsManager = class {
     }
 
     const fades = []
-    if (previewSteps > 0) fades.push(this.#fadeSource(previewSource, targetDB, fadeMs))
-    if (programSteps > 0) fades.push(this.#fadeSource(programSource, MUTE_DB, fadeMs))
-    await Promise.all(fades)
+    if (previewSteps > 0) fades.push(this.#fadeSource(previewSource, previewStartDB, targetDB, fadeMs, refused))
+    if (programSteps > 0) fades.push(this.#fadeSource(programSource, programSource.dB, MUTE_DB, fadeMs, refused))
+    // Both fades stop before the transition counts as ended (#25).
+    const failed = (await Promise.allSettled(fades)).find((r) => r.status === 'rejected')
+    if (failed) throw failed.reason
     // The old program ends at -inf and stays there: muted at 0 dB it would still be heard (#4). A fader
     // between the floor and -inf is not silent either, so it is silenced here too.
-    await this.#silenceProgram(programSource)
+    await this.#transitionWrite(programSource, refused, () => this.#silenceProgram(programSource), {silencing: true})
   }
 
   // One fade step per tick, and the next tick waits for OBS to answer. A tick that comes due while OBS is
   // still answering is dropped, so two writes never overlap. Callers pass one direction; every write is
   // clamped to the target, so the last step lands on it and none goes past it.
-  async #fadeSource(source, targetDB, durationMs) {
-    const startDB = source.dB
+  async #fadeSource(source, startDB, targetDB, durationMs, refused) {
     const steps = fadeSteps(startDB, targetDB)
     if (steps < 1) return
     const stepDB = targetDB > startDB ? NUDGE_DB : -NUDGE_DB
@@ -663,8 +691,9 @@ module.exports.ObsManager = class {
       const tickStart = Date.now()
       const nextDB = startDB + step * stepDB
       const valueDB = stepDB > 0 ? Math.min(nextDB, targetDB) : Math.max(nextDB, targetDB)
-      await this.#changeDB(source.sourceName, valueDB)
-      source.dB = valueDB
+      if (await this.#transitionWrite(source, refused, () => this.#changeDB(source.sourceName, valueDB))) {
+        source.dB = valueDB
+      }
       const remainingMs = intervalMs - (Date.now() - tickStart)
       if (remainingMs > 0) await sleep(remainingMs)
     }

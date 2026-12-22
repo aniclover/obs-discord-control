@@ -589,13 +589,13 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       manager.programSources[0].dB = -79
       const first = await manager.transition()
       const second = await manager.transition()
-      assert.deepEqual(first, { ignored: false })
+      assert.equal(first.ignored, false)
       assert.deepEqual(second, { ignored: true, notice: 'A transition is already running.' })
       await settled()
       await waitFor(() => fake.requestsOf('TriggerHotkeyByKeySequence').length === 1)
       await new Promise((r) => setTimeout(r, 50)) // let the running flag clear
       assert.equal(fake.requestsOf('TriggerStudioModeTransition').length, 1)
-      assert.deepEqual(await manager.transition(), { ignored: false })
+      assert.equal((await manager.transition()).ignored, false)
       await waitFor(() => fake.requestsOf('TriggerStudioModeTransition').length === 2)
       await new Promise((r) => setTimeout(r, 100))
     })

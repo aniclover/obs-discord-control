@@ -67,7 +67,7 @@ test('#6 a failing fade does not leave the transition lock on', async () => {
   const real = m.obs.call
   m.obs.call = async () => { throw new Error('OBS went away') }
   await m.transition()
-  await wait(100)
+  await wait(700) // the guard holds until the fade has run its 0.3 s (#25)
   m.obs.call = real
   const again = await m.transition()
   assert.ok(!again || again.ignored !== true)

@@ -5,6 +5,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { ObsManager } = require('./obs.cjs')
 const { FakeObs, SRC } = require('./fake-obs.cjs')
+const { CommandManager } = require('./commands.cjs')
 
 function setup(cfg = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blur-test-'))
@@ -393,3 +394,122 @@ for (const [changed, during, check] of [
     await check({ t, ...studioState })
   })
 }
+
+// #25: OBS refuses one source's volume write while the connection stays up. RTMP 1 goes out, RTMP 2 comes in.
+const volumeWrites = (fake, name) => fake.log.filter(([r, d]) => r === 'SetInputVolume' && (!name || d.inputName === name)).map(([, d]) => d)
+
+/** failIf for the 30th dB write of one source (about 2 s into the fade), and every later one when `lasting`. */
+function refuse(sourceName, { lasting = false, nth = 30 } = {}) {
+  let count = 0
+  return (req, data) => {
+    if (req !== 'SetInputVolume' || data.inputName !== sourceName || data.inputVolumeDb === undefined) return false
+    count++
+    return lasting ? count >= nth : count === nth
+  }
+}
+
+for (const [side, refused] of [['outgoing', 'RTMP 1'], ['incoming', 'RTMP 2']]) {
+  for (const lasting of [false, true]) {
+    const name = `#25 a ${lasting ? 'lasting' : 'single'} refused write on the ${side} source`
+
+    test(`${name}: the guard holds until both fades have stopped`, async (t) => {
+      const { m, fake } = await studio(t)
+      fake.failIf = refuse(refused, { lasting })
+      const pressed = await m.transition()
+      let writesAtClear = null
+      pressed.failure?.then(() => { writesAtClear = volumeWrites(fake).length })
+      await advance(t, 7000) // past the refusal and the visual delay, the fades still have 3 s to run
+      assert.equal((await m.transition()).ignored, true)
+      await advance(t, 8000)
+      assert.equal(writesAtClear, volumeWrites(fake).length, 'no write after the guard cleared')
+      assert.deepEqual(volumeWrites(fake, 'RTMP 1').at(-1), { inputName: 'RTMP 1', inputVolumeMul: 0 })
+      assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+      // Refused for good, the incoming source stays where OBS last accepted it: 28 steps up from the -80 dB lift.
+      assert.equal(fake.inputs['RTMP 2'].volumeDb, lasting && side === 'incoming' ? -66 : 0)
+      assert.equal((await m.transition()).ignored, false)
+      await advance(t, 13000)
+    })
+
+    test(`${name}: one error that names the source`, async (t) => {
+      const { m, fake } = await studio(t)
+      fake.failIf = refuse(refused, { lasting })
+      const { failure } = await m.transition()
+      await advance(t, 15000)
+      const text = await failure
+      assert.match(text, new RegExp(`rejected a volume write.*${refused}`))
+      assert.doesNotMatch(text, new RegExp(side === 'incoming' ? 'RTMP 1' : 'RTMP 2'))
+    })
+  }
+}
+
+test('#25 a refused lift of an incoming source at -inf: both fades still run', async (t) => {
+  const { m, fake } = await studio(t)
+  fake.failIf = refuse('RTMP 2', { nth: 1 })
+  const { failure } = await m.transition()
+  await advance(t, 15000)
+  assert.match(await failure, /RTMP 2/)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  assert.equal(fake.inputs['RTMP 2'].volumeDb, 0)
+})
+
+test('#25 a refused silencing write says the old program source may still be audible', async (t) => {
+  const { m, fake } = await studio(t)
+  fake.failIf = (req, data) => req === 'SetInputVolume' && data.inputVolumeMul === 0
+  const { failure } = await m.transition()
+  await advance(t, 15000)
+  assert.match(await failure, /RTMP 1.*may still be audible/)
+  assert.equal((await m.transition()).ignored, false)
+  await advance(t, 15000)
+})
+
+test('#25 a transition with every write accepted reports no error', async (t) => {
+  const { m } = await studio(t)
+  const { failure } = await m.transition()
+  await advance(t, 15000)
+  assert.equal(await failure, null)
+})
+
+test('#25 a refused write does not release the blur; SceneTransitionEnded still does', async (t) => {
+  const { m, fake } = await studio(t)
+  await m.setBlur(true)
+  fake.failIf = refuse('RTMP 1')
+  await m.transition()
+  await advance(t, 7000)
+  assert.equal(m.blurSource, 'manual', 'no end event yet and the fade still runs')
+  await m.setBlur(false, 'auto')
+  assert.equal(m.blurOn, true)
+  fake.emit('SceneTransitionEnded', {})
+  await advance(t, 100)
+  assert.equal(m.blurSource, 'auto')
+  assert.equal(m.blurOn, false)
+  await advance(t, 8000)
+})
+
+test('#25 a refused write and no end event: the blur is released only after both fades have stopped', async (t) => {
+  const { m, fake } = await studio(t)
+  await m.setBlur(true)
+  fake.failIf = refuse('RTMP 1')
+  await m.transition()
+  await advance(t, 7000)
+  assert.equal(m.blurOn, true)
+  await advance(t, 8000)
+  assert.equal(m.blurSource, 'auto')
+  assert.equal(m.blurOn, false)
+})
+
+test('#25 the presser of the transition button gets the error once', async (t) => {
+  const { m, fake } = await studio(t)
+  const commands = new CommandManager({ get: () => undefined }, m, { streamListMsg: '' })
+  t.after(() => commands.close())
+  fake.failIf = refuse('RTMP 1', { lasting: true })
+  const followUps = []
+  commands.ready({ send: async () => ({ edit: async () => {}, createdAt: Date.now(), editable: false }) })
+  commands.interact({
+    customId: 'transition', isCommand: () => false, isButton: () => true,
+    deferUpdate: async () => {}, followUp: async (payload) => followUps.push(payload),
+  })
+  await advance(t, 15000)
+  assert.equal(followUps.length, 1)
+  assert.equal(followUps[0].ephemeral, true)
+  assert.match(followUps[0].content, /RTMP 1/)
+})
