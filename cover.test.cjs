@@ -33,9 +33,14 @@ async function setup(cfg = {}, { url = true, saved = null } = {}) {
 
 test('polling: with a url it polls on its interval with the bearer token; without one it never requests', async () => {
   const a = await setup()
+  // A fetch already on its way can reach the endpoint after stop(): count once it has settled.
+  const poll = a.w.poll.bind(a.w)
+  let polled
+  a.w.poll = () => (polled = poll())
   a.w.start()
   await tick(150)
   a.w.stop()
+  await polled
   assert.ok(a.endpoint.requests.length >= 2)
   assert.ok(a.endpoint.requests.every(r => r.auth === 'Bearer test-token'))
   const n = a.endpoint.requests.length
