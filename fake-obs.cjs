@@ -6,17 +6,22 @@ const { EventEmitter } = require('node:events')
 const zlib = require('node:zlib')
 
 const SRC = (name) => ({ sourceName: name, inputKind: 'ffmpeg_source', sceneItemId: 1, sceneItemEnabled: true,
-  sceneItemTransform: { boundsType: 'OBS_BOUNDS_STRETCH' } })
+  sceneItemTransform: {
+    boundsType: 'OBS_BOUNDS_STRETCH', boundsAlignment: 0, boundsWidth: 1920, boundsHeight: 1080,
+    positionX: 960, positionY: 540, alignment: 0, rotation: 0,
+    scaleX: 1, scaleY: 1, sourceWidth: 1920, sourceHeight: 1080, width: 1920, height: 1080,
+    cropLeft: 0, cropRight: 0, cropTop: 0, cropBottom: 0,
+  } })
 
-/** 8-bit grayscale-as-RGB PNG from a (x, y) => 0..255 function. */
-function encodePng(width, height, pixel) {
-  const raw = Buffer.alloc(height * (1 + width * 3))
+function encodeImage(width, height, channels, colorType, pixel) {
+  const raw = Buffer.alloc(height * (1 + width * channels))
   let o = 0
   for (let y = 0; y < height; y++) {
     raw[o++] = 0
     for (let x = 0; x < width; x++) {
-      const v = pixel(x, y)
-      raw[o++] = v; raw[o++] = v; raw[o++] = v
+      const value = pixel(x, y)
+      const rgba = Array.isArray(value) ? value : [value, value, value, 255]
+      for (let c = 0; c < channels; c++) raw[o++] = rgba[c]
     }
   }
   const chunk = (type, data) => {
@@ -30,11 +35,21 @@ function encodePng(width, height, pixel) {
   const ihdr = Buffer.alloc(13)
   ihdr.writeUInt32BE(width, 0)
   ihdr.writeUInt32BE(height, 4)
-  ihdr[8] = 8; ihdr[9] = 2
+  ihdr[8] = 8; ihdr[9] = colorType
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))
   ])
+}
+
+/** 8-bit grayscale-as-RGB PNG from a (x, y) => 0..255 function. */
+function encodePng(width, height, pixel) {
+  return encodeImage(width, height, 3, 2, pixel)
+}
+
+/** 8-bit RGBA PNG from a (x, y) => [r, g, b, a] function. */
+function encodeRgbaPng(width, height, pixel) {
+  return encodeImage(width, height, 4, 6, pixel)
 }
 
 /** An ffmpeg input as the audio tests see it. */
@@ -69,7 +84,10 @@ class FakeObs extends EventEmitter {
     }
     this.streaming = false
     this.recording = false
+    this.groups = {}
+    this.video = { baseWidth: 1920, baseHeight: 1080 }
     this.filters = { 'RTMP 1': { Blur: false }, 'RTMP 2': { Blur: false }, 'REC 1': { Blur: false } }
+    this.filterKinds = {}
     this.log = []
     this.delayMs = 0
     this.mediaDelayMs = 0
@@ -83,7 +101,18 @@ class FakeObs extends EventEmitter {
     }
     switch (req) {
       case 'GetSceneItemList': return { sceneItems: structuredClone(this.scenes[data.sceneName]) } // fresh objects, as over the wire
+      case 'GetGroupSceneItemList': {
+        const items = this.groups[data.sceneName]
+        if (!items) throw this.#notFound(`group ${data.sceneName}`)
+        return { sceneItems: structuredClone(items) }
+      }
       case 'GetSceneList': return { scenes: Object.keys(this.scenes).map(sceneName => ({ sceneName })) }
+      case 'GetGroupList': return { groups: Object.keys(this.groups) }
+      case 'GetVideoSettings': return {
+        baseWidth: this.video.baseWidth, baseHeight: this.video.baseHeight,
+        outputWidth: this.video.baseWidth, outputHeight: this.video.baseHeight,
+        fpsNumerator: 60, fpsDenominator: 1
+      }
       case 'GetCurrentProgramScene': return { currentProgramSceneName: this.program }
       case 'GetCurrentPreviewScene':
         if (!this.studioMode) throw Object.assign(new Error('506 studio mode is not active'), { code: 506 })
@@ -155,13 +184,16 @@ class FakeObs extends EventEmitter {
       case 'GetRecordStatus': return { outputActive: this.recording }
       case 'GetSourceFilterList':
         return { filters: Object.entries(this.filters[data.sourceName] || {}).map(([filterName, filterEnabled], filterIndex) =>
-          ({ filterName, filterEnabled, filterIndex, filterKind: 'scale_filter', filterSettings: {} })) }
+          ({ filterName, filterEnabled, filterIndex, filterKind: this.#filterKind(data.sourceName, filterName), filterSettings: {} })) }
       case 'CreateSourceFilter':
         this.filters[data.sourceName] ??= {}
         this.filters[data.sourceName][data.filterName] = true
+        this.filterKinds[data.sourceName] ??= {}
+        this.filterKinds[data.sourceName][data.filterName] = data.filterKind ?? 'scale_filter'
         return {}
       case 'RemoveSourceFilter':
         delete this.filters[data.sourceName]?.[data.filterName]
+        delete this.filterKinds[data.sourceName]?.[data.filterName]
         return {}
       case 'SetSourceFilterEnabled': {
         const f = this.filters[data.sourceName]
@@ -185,6 +217,10 @@ class FakeObs extends EventEmitter {
       default: return {}
     }
   }
+  #filterKind(sourceName, filterName) {
+    return this.filterKinds[sourceName]?.[filterName] ??
+      (filterName === 'Blur' ? 'scale_filter' : filterName === 'Blur helper (keep on)' ? 'color_filter_v2' : 'scale_filter')
+  }
   /** Notifies the websocket server wrapper; deliberately not an event ObsManager listens to. */
   #event(eventType, eventData) { this.emit('obsEvent', eventType, eventData) }
   #notFound(what) { return Object.assign(new Error(`600 ${what} not found`), { code: 600 }) }
@@ -199,4 +235,4 @@ class FakeObs extends EventEmitter {
   enabled() { return Object.fromEntries(Object.entries(this.filters).map(([k, v]) => [k, v.Blur])) }
 }
 
-module.exports = { FakeObs, SRC, INPUT, SILENT_DB, encodePng, dataUri, SHARP_PNG, SOFT_PNG }
+module.exports = { FakeObs, SRC, INPUT, SILENT_DB, encodePng, encodeRgbaPng, dataUri, SHARP_PNG, SOFT_PNG }

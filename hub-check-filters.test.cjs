@@ -65,6 +65,21 @@ test('a helper that is already there is kept and Blur is moved ahead of it', asy
   assert.equal(fake.count('SetSourceFilterIndex'), 1)
 })
 
+test('a create that took effect then returned an error is still recorded as ours', async () => {
+  const fake = new FakeObs()
+  fake.filters = {}
+  const call = fake.call.bind(fake)
+  fake.call = async (req, data) => {
+    const out = await call(req, data)
+    if (req === 'CreateSourceFilter') throw Object.assign(new Error('500 response lost'), { code: 500 })
+    return out
+  }
+  const created = []
+  await assert.rejects(addBlurFilters(fake, ['RTMP 1'], { created }))
+  assert.deepEqual(created, [{ sourceName: 'RTMP 1', filterName: 'Blur' }])
+  assert.equal(fake.filters['RTMP 1'].Blur, true)
+})
+
 test('refuses while the stream is active and changes nothing', async () => {
   const fake = new FakeObs()
   fake.streaming = true

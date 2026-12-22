@@ -136,6 +136,35 @@ test('an interruption in the middle of a scene step: detached first, then scenes
   assert.ok(writes.slice(1).every((r) => r === 'RemoveSourceFilter'), writes.join())
 })
 
+test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 60000 }, async () => {
+  const server = new FakeObsServer()
+  server.obs.filters = {}
+  await server.start()
+  const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05' } })
+  let out = ''
+  child.stdout.on('data', (d) => { out += d })
+  const call = server.obs.call.bind(server.obs)
+  let dropped = false
+  server.obs.call = async (req, data) => {
+    const result = await call(req, data)
+    if (!dropped && req === 'SetSourceFilterEnabled' && data.filterName === 'Blur' && data.filterEnabled === true) {
+      dropped = true
+      setImmediate(() => server.dropClients())
+    }
+    return result
+  }
+  try {
+    const code = await new Promise((resolve) => child.on('close', resolve))
+    assert.equal(code, 1, out)
+    assert.match(out, /RESULT: FAIL/)
+    untouched(server.obs)
+  } finally {
+    child.kill('SIGKILL')
+    await server.stop()
+  }
+})
+
 // The real script over a real obs-websocket connection, signalled while it waits in a scene step.
 for (const sig of ['SIGINT', 'SIGTERM']) {
   test(`${sig} in the middle of a scene step restores OBS and exits 1`, { timeout: 60000 }, async () => {

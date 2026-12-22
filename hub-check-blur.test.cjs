@@ -1,8 +1,11 @@
 // hub-check-blur.cjs against the fake OBS client.
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const path = require('node:path')
+const { spawn } = require('node:child_process')
+const { FakeObsServer } = require('./test/fakes/obs-server.cjs')
 const { runCheck, sharpness, decodePng } = require('./hub-check-blur.cjs')
-const { FakeObs, SRC, encodePng, SHARP_PNG, SOFT_PNG } = require('./fake-obs.cjs')
+const { FakeObs, SRC, encodePng, encodeRgbaPng, SHARP_PNG, SOFT_PNG } = require('./fake-obs.cjs')
 
 async function run(fake, env = {}) {
   const lines = []
@@ -26,6 +29,42 @@ const fresh = () => {
   return f
 }
 const noFilters = (f) => Object.values(f.filters).every((v) => Object.keys(v).length === 0)
+const noBoundsItem = (overrides = {}) => {
+  const base = SRC('RTMP 2')
+  return { ...base, sceneItemTransform: { ...base.sceneItemTransform, boundsType: 'OBS_BOUNDS_NONE', ...overrides } }
+}
+const W = 480, H = 270
+const sharpFull = encodePng(W, H, (x, y) => ((x + y) % 2 ? 255 : 0))
+const ramp = (x) => Math.round(x * 255 / (W - 1))
+const thumbnail = (x, y) => x < 96 && y < 54 ? Math.round(x * 255 / 95) : null
+const thumbOn = (surround) => encodePng(W, H, (x, y) => {
+  const v = thumbnail(x, y)
+  return v === null ? surround(x, y) : v
+})
+const checker = (x, y) => ((x + y) % 2 ? 255 : 0)
+const thumbWhite = thumbOn(() => 255)
+const thumbTransparent = encodeRgbaPng(W, H, (x, y) => {
+  const v = thumbnail(x, y)
+  return v === null ? [checker(x, y), checker(x, y), checker(x, y), 0] : [v, v, v, 255]
+})
+const thumbStripTicker = encodePng(W, H, (x, y) => {
+  const v = thumbnail(x, y)
+  if (v !== null) return v
+  if (y < 20 || y >= 250) return checker(x, y)
+  return 0
+})
+const thumbOverlays = encodePng(W, H, (x, y) => {
+  const v = thumbnail(x, y)
+  if (v !== null) return v
+  if ((x >= W - 60 && y < 40) || (x < 60 && y >= H - 40)) return checker(x, y)
+  return 0
+})
+const clip = (x, y) => y >= 35 && y < 235
+const sharp239 = encodePng(W, H, (x, y) => clip(x, y) ? checker(x, y) : 0)
+const soft239 = encodePng(W, H, (x, y) => clip(x, y) ? ramp(x) : 0)
+const lit = (x, y) => x >= 140 && x < 340 && y >= 75 && y < 195
+const sharpDark = encodePng(W, H, (x, y) => lit(x, y) ? checker(x, y) : 10)
+const softDark = encodePng(W, H, (x, y) => lit(x, y) ? 10 + Math.round((x - 140) * 245 / 199) : 10)
 
 test('sharpness: a checkerboard is sharper than a ramp; PNG filters decode', () => {
   assert.ok(sharpness(SHARP_PNG) > 100)
@@ -46,20 +85,31 @@ test('a good hub passes, every step has a PASS line, and nothing is left behind'
   assert.equal(fake.preview, 'Scene B')
 })
 
-test('a thumbnail on an empty frame fails even though it is soft', async () => {
-  const fake = fresh()
-  const thumb = encodePng(32, 18, (x, y) => x < 8 && y < 4 ? 128 : 0)
-  const call = fake.call.bind(fake)
-  fake.call = async (req, data) => {
-    if (req !== 'GetSourceScreenshot') return call(req, data)
-    const blurred = (fake.scenes[data.sourceName] || []).some((i) => fake.filters[i.sourceName]?.Blur)
-    return { imageData: 'data:image/png;base64,' + (blurred ? thumb : SHARP_PNG).toString('base64') }
-  }
-  const { result, lines } = await run(fake)
-  assert.equal(result.passed, false)
-  assert.match(lines.find((l) => l.startsWith('FAIL  program picture still fills the frame')) ?? '', /fill/i)
-  assert.ok(noFilters(fake))
-})
+const pictureCases = [
+  ['thumbnail, white surround', sharpFull, thumbWhite, false],
+  ['thumbnail, transparent surround', sharpFull, thumbTransparent, false],
+  ['thumbnail, black surround, strip on top and ticker below', sharpFull, thumbStripTicker, false],
+  ['thumbnail, black surround, overlays in two opposite corners', sharpFull, thumbOverlays, false],
+  ['full frame, 2.39:1 clip with black bars', sharp239, soft239, true],
+  ['full frame, dark clip with a 200x120 lit area', sharpDark, softDark, true],
+]
+for (const [name, offPng, onPng, want] of pictureCases) {
+  test(`picture verdict: ${name}`, async () => {
+    const fake = fresh()
+    const call = fake.call.bind(fake)
+    fake.call = async (req, data) => {
+      if (req !== 'GetSourceScreenshot') return call(req, data)
+      const blurred = (fake.scenes[data.sourceName] || []).some((i) => fake.filters[i.sourceName]?.Blur)
+      return { imageData: 'data:image/png;base64,' + (blurred ? onPng : offPng).toString('base64') }
+    }
+    const { result, lines } = await run(fake)
+    assert.equal(result.passed, want, lines.join('\n'))
+    if (!want) {
+      assert.ok(lines.some((l) => l.startsWith('FAIL  program picture still fills the frame')), lines.join('\n'))
+    }
+    assert.ok(noFilters(fake))
+  })
+}
 
 test('an item without a bounding box in any scene fails, naming scene and item, before changing filters', async () => {
   const fake = fresh()
@@ -69,6 +119,53 @@ test('an item without a bounding box in any scene fails, naming scene and item, 
   assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
     /Scene B.*RTMP 2/)
   assert.equal(fake.count('CreateSourceFilter'), 0)
+  assert.ok(!lines.some((l) => /Program pane/.test(l)))
+})
+
+test('an item without bounds inside a group fails, naming group and item', async () => {
+  const fake = fresh()
+  fake.groups = { 'Group 1': [noBoundsItem()] }
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
+    /Group 1.*RTMP 2/)
+  assert.equal(fake.count('CreateSourceFilter'), 0)
+})
+
+test('bounds ruling: on-canvas fails, scale 0 fails, disabled and off-canvas are not checked, cropped warns', async () => {
+  const cases = [
+    {
+      name: 'enabled on canvas', overrides: {}, passed: false, fail: /Scene B \/ RTMP 2/,
+    },
+    {
+      name: 'enabled scale 0 off canvas', overrides: { scaleX: 0, scaleY: 0, positionX: -5000, positionY: -5000 },
+      passed: false, fail: /Scene B \/ RTMP 2.*scale 0/,
+    },
+    {
+      name: 'disabled', overrides: {}, enabled: false, passed: true,
+      note: /NOTE  not checked: Scene B \/ RTMP 2 \(disabled\)/,
+    },
+    {
+      name: 'wholly outside canvas', overrides: { positionX: -2000 }, passed: true,
+      note: /NOTE  not checked: Scene B \/ RTMP 2 \(outside the canvas\)/,
+    },
+    {
+      name: 'cropped', overrides: { cropLeft: 10 }, passed: true,
+      note: /NOTE  look at this one: Scene B \/ RTMP 2 \(cropped\)/,
+    },
+  ]
+  for (const c of cases) {
+    const fake = fresh()
+    fake.scenes['Scene B'] = [noBoundsItem(c.overrides)]
+    if (c.enabled === false) fake.scenes['Scene B'][0].sceneItemEnabled = false
+    const { result, lines } = await run(fake)
+    assert.equal(result.passed, c.passed, `${c.name}: ${lines.join('\n')}`)
+    if (c.fail) {
+      assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
+        c.fail, c.name)
+    }
+    if (c.note) assert.ok(lines.some((l) => c.note.test(l)), `${c.name}: ${lines.join('\n')}`)
+  }
 })
 
 test('no enabled filter after Blur fails, naming the source, and leaves pre-existing filters alone', async () => {
@@ -78,6 +175,17 @@ test('no enabled filter after Blur fails, naming the source, and leaves pre-exis
   assert.equal(result.passed, false)
   assert.match(lines.find((l) => l.startsWith('FAIL  an enabled filter follows Blur')) ?? '', /RTMP 1/)
   assert.deepEqual(fake.filters, { 'RTMP 1': { Blur: false }, 'RTMP 2': { Blur: false }, 'REC 1': { Blur: false } })
+  assert.equal(fake.count('CreateSourceFilter'), 0)
+})
+
+test('an enabled audio filter after Blur does not count as the helper', async () => {
+  const fake = fresh()
+  const sources = ['RTMP 1', 'RTMP 2', 'REC 1']
+  fake.filters = Object.fromEntries(sources.map((s) => [s, { Blur: false, Limiter: true }]))
+  fake.filterKinds = Object.fromEntries(sources.map((s) => [s, { Blur: 'scale_filter', Limiter: 'limiter_filter' }]))
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  assert.match(lines.find((l) => l.startsWith('FAIL  an enabled filter follows Blur')) ?? '', /RTMP 1/)
   assert.equal(fake.count('CreateSourceFilter'), 0)
 })
 
@@ -120,6 +228,157 @@ test('one Studio Mode transition to the program scene before the picture, previe
   assert.equal(fake.preview, 'Scene B')
 })
 
+test('a CreateSourceFilter that took effect then returned an error is still removed', async () => {
+  for (let failAt = 1; failAt <= 6; failAt++) {
+    const fake = fresh()
+    let n = 0
+    const call = fake.call.bind(fake)
+    fake.call = async (req, data) => {
+      const out = await call(req, data)
+      if (req === 'CreateSourceFilter' && ++n === failAt) {
+        throw Object.assign(new Error('500 response lost'), { code: 500 })
+      }
+      return out
+    }
+    const { result, lines } = await run(fake)
+    assert.equal(result.passed, false, `failAt ${failAt}: ${lines.join('\n')}`)
+    assert.ok(noFilters(fake), `failAt ${failAt}: ${JSON.stringify(fake.filters)}`)
+    assert.ok(lines.some((l) => l.startsWith('PASS  filters created by the check removed')),
+      `failAt ${failAt}: ${lines.join('\n')}`)
+  }
+})
+
+test('restore tries each filter on its own and names what is left', async () => {
+  const fake = fresh()
+  fake.failIf = (req, d) => req === 'RemoveSourceFilter' && d.sourceName === 'RTMP 1' && d.filterName === 'Blur'
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  assert.equal(fake.filters['RTMP 1']['Blur helper (keep on)'], undefined)
+  const failed = lines.find((l) => l.startsWith('FAIL  filters restored on RTMP 1')) ?? ''
+  assert.match(failed, /Blur/)
+  assert.ok(!/helper/.test(failed), failed)
+  assert.match(lines.find((l) => l.startsWith('FAIL  still changed in OBS')) ?? '', /RTMP 1.*Blur/)
+})
+
+test('restore retries a failed scene read and a failed preview restore', async () => {
+  for (const which of ['GetCurrentProgramScene', 'SetCurrentPreviewScene']) {
+    const fake = fresh()
+    const call = fake.call.bind(fake)
+    let armed = false, failed = false
+    fake.call = async (req, data) => {
+      if (req === 'RemoveSourceFilter') armed = true
+      if (armed && req === which && !failed) {
+        failed = true
+        throw Object.assign(new Error('500 transient'), { code: 500 })
+      }
+      return call(req, data)
+    }
+    const { result, lines } = await run(fake)
+    assert.equal(result.passed, true, `${which}: ${lines.join('\n')}`)
+    assert.equal(fake.program, 'Scene A')
+    assert.equal(fake.preview, 'Scene B')
+  }
+})
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  test(`${sig} just after blur on restores OBS and exits 1`, { timeout: 60000 }, async () => {
+    const server = new FakeObsServer()
+    server.obs.filters = {}
+    await server.start()
+    const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-blur.cjs')],
+      { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url } })
+    let out = ''
+    child.stdout.on('data', (d) => { out += d })
+    const call = server.obs.call.bind(server.obs)
+    let killed = false
+    server.obs.call = async (req, data) => {
+      const result = await call(req, data)
+      if (!killed && req === 'SetSourceFilterEnabled' && data.filterName === 'Blur' && data.filterEnabled === true) {
+        killed = true
+        setTimeout(() => child.kill(sig), 50)
+      }
+      return result
+    }
+    try {
+      const code = await new Promise((resolve) => child.on('close', resolve))
+      assert.equal(code, 1, out)
+      assert.match(out, /RESULT: FAIL/)
+      assert.ok(noFilters(server.obs), JSON.stringify(server.obs.filters))
+      assert.equal(server.obs.program, 'Scene A')
+      assert.equal(server.obs.preview, 'Scene B')
+    } finally {
+      child.kill('SIGKILL')
+      await server.stop()
+    }
+  })
+}
+
+test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 60000 }, async () => {
+  const server = new FakeObsServer()
+  server.obs.filters = {}
+  await server.start()
+  const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-blur.cjs')],
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url } })
+  let out = ''
+  child.stdout.on('data', (d) => { out += d })
+  const call = server.obs.call.bind(server.obs)
+  let dropped = false
+  server.obs.call = async (req, data) => {
+    const result = await call(req, data)
+    if (!dropped && req === 'SetSourceFilterEnabled' && data.filterName === 'Blur' && data.filterEnabled === true) {
+      dropped = true
+      setImmediate(() => server.dropClients())
+    }
+    return result
+  }
+  try {
+    const code = await new Promise((resolve) => child.on('close', resolve))
+    assert.equal(code, 1, out)
+    assert.match(out, /RESULT: FAIL/)
+    assert.ok(noFilters(server.obs), JSON.stringify(server.obs.filters))
+    assert.equal(server.obs.program, 'Scene A')
+    assert.equal(server.obs.preview, 'Scene B')
+  } finally {
+    child.kill('SIGKILL')
+    await server.stop()
+  }
+})
+
+test('a lost connection that cannot reconnect lists what is still changed and exits 1', { timeout: 60000 }, async () => {
+  const server = new FakeObsServer()
+  server.obs.filters = {}
+  await server.start()
+  const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-blur.cjs')],
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url } })
+  let out = ''
+  child.stdout.on('data', (d) => { out += d })
+  const call = server.obs.call.bind(server.obs)
+  let dropped = false
+  server.obs.call = async (req, data) => {
+    const result = await call(req, data)
+    if (!dropped && req === 'SetSourceFilterEnabled' && data.filterName === 'Blur' && data.filterEnabled === true) {
+      dropped = true
+      setImmediate(async () => {
+        server.dropClients()
+        await server.stop()
+      })
+    }
+    return result
+  }
+  try {
+    const code = await new Promise((resolve) => child.on('close', resolve))
+    assert.equal(code, 1, out)
+    assert.match(out, /RESULT: FAIL/)
+    assert.match(out, /FAIL  still changed in OBS/)
+    assert.match(out, /source "RTMP 1" filter "Blur"/)
+    assert.match(out, /filter "Blur helper \(keep on\)"/)
+    assert.match(out, /scene preview "Scene B"/)
+  } finally {
+    child.kill('SIGKILL')
+    await server.stop()
+  }
+})
+
 test('pre-existing filters are kept and put back to their recorded state', async () => {
   const fake = fresh() // each source already has a disabled Blur; RTMP 2 has it enabled
   const helper = 'Blur helper (keep on)'
@@ -148,6 +407,7 @@ test('refuses while streaming or recording, and changes nothing', async () => {
     assert.match(lines.at(-1), /^RESULT: FAIL/)
     assert.equal(fake.count('CreateSourceFilter'), 0)
     assert.equal(fake.count('SetSourceFilterEnabled'), 0)
+    assert.ok(!lines.some((l) => /Program pane/.test(l)))
   }
 })
 
