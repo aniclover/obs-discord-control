@@ -411,3 +411,55 @@ test('a checkedAt that is not a timestamp is not repeated in the stale post', as
   await w.poll()
   assert.deepEqual(posts, ['Copyright watch stale since unknown; blur stays as it is.'])
 })
+
+// A manager driven through the real connect path, with the reconnect timer fired by hand.
+async function connecting(failIf, { saved = null } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-'))
+  const stateFile = path.join(dir, 'state.json')
+  if (saved) fs.writeFileSync(stateFile, JSON.stringify(saved))
+  const endpoint = new FakeCover()
+  await endpoint.listen()
+  test.after(() => endpoint.close())
+  const conf = { blur_state_file: stateFile, unison_cover_url: endpoint.url, unison_cover_token: 'test-token' }
+  const fake = new FakeObs()
+  fake.connect = async () => {}
+  fake.disconnect = () => {}
+  fake.failIf = failIf
+  mock.timers.enable({ apis: ['setInterval'] })
+  const m = new ObsManager({ get: k => conf[k] }, null, { client: fake })
+  const w = new CoverWatcher({ get: k => conf[k] }, m, async () => {})
+  mock.timers.tick(5000)
+  await tick(50)
+  mock.timers.reset()
+  return { m, fake, w, endpoint }
+}
+
+test('a connect that fails half-way does not leave the cover blocked', async () => {
+  // The bot itself has no handler for this rejection; here it is only collected, to look at the state after it.
+  const ours = process.listeners('unhandledRejection')
+  const rejected = []
+  process.removeAllListeners('unhandledRejection')
+  process.on('unhandledRejection', err => rejected.push(err))
+  try {
+    const { m, fake, w, endpoint } = await connecting(req => req === 'GetCurrentProgramScene')
+    assert.equal(rejected.length, 1, 'the connect failed')
+    fake.failIf = null
+    m.programSceneName = 'Scene A'
+    endpoint.set({ cover: true })
+    await w.poll()
+    assert.deepEqual(fake.enabled(), ON_A)
+  } finally {
+    process.removeAllListeners('unhandledRejection')
+    ours.forEach(l => process.on('unhandledRejection', l))
+  }
+})
+
+test('the first answer re-checks the filters again if its switch failed', async () => {
+  const { fake, w } = await connecting(null)
+  fake.filters['RTMP 1'].Blur = true // left on by a crash; no saved state
+  fake.failIf = req => req === 'SetSourceFilterEnabled'
+  await w.poll() // cover:false, the switch fails
+  fake.failIf = null
+  await w.poll()
+  assert.deepEqual(fake.enabled(), OFF)
+})

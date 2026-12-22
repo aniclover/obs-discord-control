@@ -213,9 +213,10 @@ module.exports.ObsManager = class {
     const target = this.#autoTarget()
     if (target === null) return
     const force = this.#unreconciled
-    if (force && this.isConnected) this.#unreconciled = false
     if (!force && target === this.blurOn && (!target || this.blurScene === this.programSceneName)) return
     await this.setBlur(target, 'auto')
+    // Only now: a switch that failed is re-checked by the next answer.
+    if (force && this.isConnected) this.#unreconciled = false
   }
 
   /** The cover endpoint's latest fresh answer. A manual hold keeps it for later. */
@@ -893,33 +894,35 @@ module.exports.ObsManager = class {
     clearInterval(this.#reconnectInterval)
     this.#awaitingReconcile = true
     this.isConnected = true
-
-    this.scenes = await this.fetchSceneList();
-    for (const scene of this.scenes) {
-      if (scene.sceneName == "RTMP All") {
-        this.rtmpAllSources = await this.#fetchSources(scene.sceneName);
-        console.log("Fetched RTMP All sources. Count: "+this.rtmpAllSources.length)
-        this.rtmpAllMap = new Map(this.rtmpAllSources.map((s) => [s.sourceName, s]));
-        for (const s of this.rtmpAllSources) {
-          // console.log(s)
-          await this.obs.call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: s.sceneItemId, sceneItemEnabled: false});
+    try {
+      this.scenes = await this.fetchSceneList();
+      for (const scene of this.scenes) {
+        if (scene.sceneName == "RTMP All") {
+          this.rtmpAllSources = await this.#fetchSources(scene.sceneName);
+          console.log("Fetched RTMP All sources. Count: "+this.rtmpAllSources.length)
+          this.rtmpAllMap = new Map(this.rtmpAllSources.map((s) => [s.sourceName, s]));
+          for (const s of this.rtmpAllSources) {
+            // console.log(s)
+            await this.obs.call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: s.sceneItemId, sceneItemEnabled: false});
+          }
         }
       }
+      let programScene = await this.obs.call('GetCurrentProgramScene');
+      await this.#updateProgramScene(programScene.currentProgramSceneName)
+      try {
+        let previewScene = await this.obs.call('GetCurrentPreviewScene');
+        await this.#updatePreviewScene(previewScene.currentPreviewSceneName)
+      } catch (err) {
+        console.log(err);
+      }
+      try {
+        await this.reconcileBlur()
+      } catch (err) {
+        console.log('Blur reconcile failed; filters may be left on until the next connect or switch: '+err)
+      }
+    } finally {
+      this.#awaitingReconcile = false
     }
-    let programScene = await this.obs.call('GetCurrentProgramScene');
-    await this.#updateProgramScene(programScene.currentProgramSceneName)
-    try {
-      let previewScene = await this.obs.call('GetCurrentPreviewScene');
-      await this.#updatePreviewScene(previewScene.currentPreviewSceneName)
-    } catch (err) {
-      console.log(err);
-    }
-    try {
-      await this.reconcileBlur()
-    } catch (err) {
-      console.log('Blur reconcile failed; filters may be left on until the next connect or switch: '+err)
-    }
-    this.#awaitingReconcile = false
     this.#priorityUpdate();
   }
 
