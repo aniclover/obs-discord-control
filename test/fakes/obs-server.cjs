@@ -19,6 +19,8 @@ class FakeObsServer {
   /** Number of completed Identify handshakes (one per successful connection). */
   identifyCount = 0
   port = null
+  /** When true, accept connections but never answer the handshake or any request. */
+  frozen = false
   #wss = null
   #clients = new Set()
   #failures = new Map()
@@ -88,6 +90,12 @@ class FakeObsServer {
   }
 
   #onConnection(ws) {
+    ws.on('close', () => this.#clients.delete(ws))
+    ws.on('error', () => {})
+    if (this.frozen) {
+      this.#clients.add(ws)
+      return
+    }
     send(ws, { op: OP.Hello, d: { obsWebSocketVersion: '5.5.0', rpcVersion: 1 } }) // no `authentication`: no password
     ws.on('message', (raw) => {
       const msg = ws.protocol === 'obswebsocket.msgpack' ? decode(raw) : JSON.parse(raw.toString())
@@ -99,12 +107,11 @@ class FakeObsServer {
         this.#onRequest(ws, msg.d)
       }
     })
-    ws.on('close', () => this.#clients.delete(ws))
-    ws.on('error', () => {})
   }
 
   async #onRequest(ws, { requestType, requestId, requestData }) {
     this.requests.push({ requestType, requestData })
+    if (this.frozen) return
     let status = { result: true, code: 100 }
     let responseData
     try {

@@ -61,6 +61,34 @@ function failDetail(err, signal) {
   return err?.message ?? String(err)
 }
 
+function requestTimeout(value) {
+  const parsed = envNumber(value, REQUEST_TIMEOUT_MS)
+  return parsed > 0 ? parsed : REQUEST_TIMEOUT_MS
+}
+
+function connectWithLimit(connect, timeoutMs, signal) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let timer = null
+    const done = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener?.('abort', onAbort)
+      fn(value)
+    }
+    const onAbort = () => done(reject, new Interrupted())
+    if (signal?.aborted) { onAbort(); return }
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+    timer = setTimeout(() => done(reject,
+      Object.assign(new Error(`connection timed out after ${timeoutMs} ms`), { connectionLost: true })), timeoutMs)
+    Promise.resolve().then(connect).then(
+      (value) => done(resolve, value),
+      (err) => done(reject, err)
+    )
+  })
+}
+
 // --- PNG and picture measure ------------------------------------------------------------------------------
 
 // Minimal PNG decoder: 8-bit RGB or RGBA, not interlaced (what GetSourceScreenshot returns).
@@ -237,15 +265,20 @@ function gate(client, signal) {
 
 // A client whose pending calls reject when the connection closes or a request goes unanswered, with one
 // explicit reconnect attempt. onLost runs once on the first loss, so checks end their waits through the
-// same signal as Ctrl-C.
+// same signal as Ctrl-C. Writes unanswered at a timeout are kept: their state in OBS is unknown.
 function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  const limit = requestTimeout(timeoutMs)
   let closed = null
   let reconnectTried = false
   const waiters = new Set()
-  const lose = (message) => {
+  const timedOut = []
+  const lose = (message, timedOutLoss = false) => {
     if (closed) return
     closed = Object.assign(new Error(message), { connectionLost: true })
-    for (const reject of waiters) reject(closed)
+    for (const waiter of waiters) {
+      if (timedOutLoss && waiter.write) timedOut.push(waiter.write)
+      waiter.reject(closed)
+    }
     waiters.clear()
     onLost?.()
   }
@@ -255,18 +288,17 @@ function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEO
     return new Promise((resolve, reject) => {
       let settled = false
       let timer = null
+      const waiter = { write: request.startsWith('Get') ? null : { request, data }, reject: null }
       const finish = (fn, value) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
-        waiters.delete(onLostWaiter)
+        waiters.delete(waiter)
         fn(value)
       }
-      const onLostWaiter = (err) => finish(reject, err)
-      waiters.add(onLostWaiter)
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => lose(`connection lost (request timed out after ${timeoutMs} ms)`), timeoutMs)
-      }
+      waiter.reject = (err) => finish(reject, err)
+      waiters.add(waiter)
+      timer = setTimeout(() => lose(`connection lost (request timed out after ${limit} ms)`, true), limit)
       Promise.resolve().then(() => client.call(request, data)).then(
         (value) => finish(resolve, value),
         (err) => finish(reject, err)
@@ -277,7 +309,7 @@ function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEO
     if (!closed || reconnectTried) return false
     reconnectTried = true
     try {
-      await reconnect()
+      await connectWithLimit(reconnect, limit)
       closed = null
       return true
     } catch (err) {
@@ -287,7 +319,9 @@ function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEO
   const canReconnect = () => !!closed && !reconnectTried
   const on = (event, listener) => client.on(event, listener)
   const off = (event, listener) => client.off(event, listener)
-  return { call, on, off, reconnectOnce, canReconnect, disconnect() {} }
+  return {
+    call, on, off, reconnectOnce, canReconnect, timedOutWrites: () => timedOut.slice(), disconnect() {}
+  }
 }
 
 // --- OBS state -------------------------------------------------------------------------------------------
@@ -482,11 +516,23 @@ async function retry(fn) {
   throw last
 }
 
+const FILTER_WRITES = new Set(['CreateSourceFilter', 'RemoveSourceFilter', 'SetSourceFilterEnabled', 'SetSourceFilterIndex'])
+const SCENE_WRITES = new Set(['TriggerStudioModeTransition', 'SetCurrentProgramScene', 'SetCurrentPreviewScene'])
+
+function describeWrite({ request, data = {} }) {
+  const source = data.sourceName ?? data.sceneName ?? data.inputName
+  if (data.filterName) return `${request} "${data.filterName}"${source !== undefined ? ` on "${source}"` : ''}`
+  if (source !== undefined) return `${request} "${source}"`
+  return request
+}
+
 // Restore one source: remove the filters the check created, and put Blur's recorded enabled flag back.
 // Filters that were neither recorded nor created are left alone. Each filter is tried on its own; reads and
-// writes are retried, and when the read keeps failing the writes are still attempted blind.
+// writes are retried, and when the read keeps failing the writes are still attempted blind. A timed-out write
+// is undone blindly too: its change may still land in OBS after the read.
 // Returns { problem, left } where left names the filters still changed on this source.
-async function restoreSource(client, source, recordedFilters, createdFilters = new Set()) {
+async function restoreSource(client, source, recordedFilters, createdFilters = new Set(),
+  { forceRemove = new Set(), forceWrite = new Set() } = {}) {
   const recorded = recordedFilters.get(source) ?? new Map()
   const targets = []
   if (createdFilters.has(BLUR_FILTER_NAME) || recorded.has(BLUR_FILTER_NAME)) targets.push(BLUR_FILTER_NAME)
@@ -499,11 +545,12 @@ async function restoreSource(client, source, recordedFilters, createdFilters = n
   }
   const writeOne = async (name, current) => {
     if (createdFilters.has(name)) {
-      if (current === undefined || current.has(name)) {
+      const missing = current === undefined || !current.has(name)
+      if (current === undefined || current.has(name) || forceRemove.has(name)) {
         try {
           await retry(() => client.call('RemoveSourceFilter', { sourceName: source, filterName: name }))
         } catch (err) {
-          if (current !== undefined || err?.code !== 600) {
+          if (!(missing && err?.code === 600)) {
             problems.push(`${name} remove failed: ${err?.message ?? err}`)
             left.add(name)
           }
@@ -511,7 +558,7 @@ async function restoreSource(client, source, recordedFilters, createdFilters = n
       }
     } else {
       const target = recorded.get(name)
-      if (target !== undefined && (current === undefined || current.get(name) !== target)) {
+      if (target !== undefined && (current === undefined || current.get(name) !== target || forceWrite.has(name))) {
         try {
           await retry(() => client.call('SetSourceFilterEnabled', { sourceName: source, filterName: name, filterEnabled: target }))
         } catch (err) {
@@ -557,18 +604,33 @@ async function restoreSource(client, source, recordedFilters, createdFilters = n
 
 // Undo everything: restore the filters of every source one by one (a failure on one never skips the others),
 // then put the program and preview scenes back. A failure leaves an explicit list of what is still changed.
-async function restoreState(client, { recorded, sources, created = [] }) {
+// A write that timed out may still land after the restore reads OBS: undo it blindly and never call the
+// affected restore clean.
+async function restoreState(client, { recorded, sources, created = [], timedOut = [] }) {
   const steps = []
   const step = (name, ok, detail = '') => steps.push({ name, ok, detail })
   const left = []
+  const anyTimedOut = timedOut.length > 0
+  const filterTimedOut = timedOut.filter((w) => FILTER_WRITES.has(w.request))
+  const sceneTimedOut = timedOut.filter((w) => SCENE_WRITES.has(w.request))
 
   if (recorded?.filters) {
     const failed = []
     for (const source of sources) {
-      const createdFilters = new Set(created.filter((c) => c.sourceName === source).map((c) => c.filterName))
+      const sourceTimedOut = filterTimedOut.filter((w) => w.data?.sourceName === source)
+      const createdNames = created.filter((c) => c.sourceName === source).map((c) => c.filterName)
+      for (const w of sourceTimedOut) {
+        if (w.request === 'CreateSourceFilter' && w.data?.filterName) createdNames.push(w.data.filterName)
+      }
+      const createdFilters = new Set(createdNames)
+      const forceRemove = new Set(sourceTimedOut
+        .filter((w) => w.request === 'CreateSourceFilter' || w.request === 'RemoveSourceFilter')
+        .map((w) => w.data?.filterName).filter(Boolean))
+      const forceWrite = new Set(sourceTimedOut.filter((w) => w.request === 'SetSourceFilterEnabled')
+        .map((w) => w.data?.filterName).filter(Boolean))
       let result
       try {
-        result = await restoreSource(client, source, recorded.filters, createdFilters)
+        result = await restoreSource(client, source, recorded.filters, createdFilters, { forceRemove, forceWrite })
       } catch (err) {
         result = { problem: err?.message ?? String(err), left: [...createdFilters] }
       }
@@ -578,23 +640,29 @@ async function restoreState(client, { recorded, sources, created = [] }) {
         for (const name of result.left) left.push(`source "${source}" filter "${name}"`)
       }
     }
-    step('filters created by the check removed, recorded filters restored', failed.length === 0,
-      failed.length ? `left unrestored: ${failed.join(', ')}` : `${sources.length} sources (${created.length} filters created)`)
+    const detail = failed.length ? `left unrestored: ${failed.join(', ')}`
+      : anyTimedOut ? 'a timed-out write may still take effect: check it'
+        : `${sources.length} sources (${created.length} filters created)`
+    step('filters created by the check removed, recorded filters restored', failed.length === 0 && !anyTimedOut, detail)
   }
 
   if (recorded?.scenes) {
+    const forceScenes = sceneTimedOut.length > 0
     try {
       const now = await retry(() => currentScenes(client))
-      if (now.program !== recorded.scenes.program) {
+      if (forceScenes || now.program !== recorded.scenes.program) {
         await retry(() => client.call('SetCurrentProgramScene', { sceneName: recorded.scenes.program }))
       }
-      if (recorded.scenes.preview && now.preview !== recorded.scenes.preview) {
+      if (recorded.scenes.preview && (forceScenes || now.preview !== recorded.scenes.preview)) {
         await retry(() => client.call('SetCurrentPreviewScene', { sceneName: recorded.scenes.preview }))
       }
       const after = await retry(() => currentScenes(client))
-      const ok = after.program === recorded.scenes.program && after.preview === recorded.scenes.preview
-      step('program and preview scenes restored', ok, `program "${after.program}", preview "${after.preview}"`)
-      if (!ok) {
+      const scenesOk = after.program === recorded.scenes.program && after.preview === recorded.scenes.preview
+      const ok = scenesOk && !anyTimedOut
+      step('program and preview scenes restored', ok,
+        `program "${after.program}", preview "${after.preview}"` +
+        (scenesOk && anyTimedOut ? ', a timed-out write may still take effect: check it' : ''))
+      if (!scenesOk) {
         if (after.program !== recorded.scenes.program) {
           left.push(`scene program "${after.program}" (expected "${recorded.scenes.program}")`)
         }
@@ -615,11 +683,11 @@ async function restoreState(client, { recorded, sources, created = [] }) {
 
 // One restore path for both checks: reconnect once after a lost connection, then restore every part and report.
 // If the connection drops during the restore and the reconnect was not used yet, reconnect and run the restore again.
-async function restoreOnce(client, parts) {
+async function restoreOnce(client, parts, timedOut = []) {
   const steps = []
   for (const part of parts) {
     try {
-      steps.push(...await restoreState(client, part))
+      steps.push(...await restoreState(client, { ...part, timedOut }))
     } catch (err) {
       steps.push({ name: 'restore ran without an exception', ok: false, detail: err?.message ?? String(err) })
     }
@@ -628,16 +696,27 @@ async function restoreOnce(client, parts) {
 }
 
 async function restoreAfterRun(client, { parts, check }) {
+  const readTimedOut = () => client?.timedOutWrites?.() ?? []
+  let timedOut = readTimedOut()
   if (client?.reconnectOnce) {
     try { await client.reconnectOnce() } catch {}
   }
-  let steps = await restoreOnce(client, parts)
+  let steps = await restoreOnce(client, parts, timedOut)
   if (client?.canReconnect?.()) {
     try {
-      if (await client.reconnectOnce()) steps = await restoreOnce(client, parts)
+      timedOut = readTimedOut()
+      if (await client.reconnectOnce()) steps = await restoreOnce(client, parts, timedOut)
     } catch {}
   }
+  timedOut = readTimedOut()
+  for (const s of steps) {
+    if (timedOut.length > 0 && s.ok && /restored/.test(s.name)) {
+      s.ok = false
+      s.detail = `${s.detail}${s.detail ? '; ' : ''}a timed-out write may still take effect: check it`
+    }
+  }
   for (const s of steps) check(s.name, s.ok, s.detail)
+  for (const w of timedOut) check(describeWrite(w), false, 'may still take effect: check it')
 }
 
 // --- the check -------------------------------------------------------------------------------------------
@@ -794,15 +873,15 @@ async function main(run = runCheck) {
   const password = process.env.OBS_HUB_WS_PASSWORD
   const raw = new OBSWebSocket()
   const connect = () => raw.connect(address, password)
+  const timeoutMs = requestTimeout(process.env.HUB_CHECK_REQUEST_TIMEOUT_MS)
   try {
-    await connect()
+    await connectWithLimit(connect, timeoutMs, interrupt.signal)
   } catch (err) {
-    console.log(`FAIL  connected over obs-websocket  — ${err?.message ?? err}`)
+    console.log(`FAIL  connected over obs-websocket  — ${failDetail(err, interrupt.signal)}`)
     console.log('RESULT: FAIL (0/1 steps)')
     process.exit(1)
   }
   // A lost connection ends the check's waits through the same signal as Ctrl-C, then finally restores.
-  const timeoutMs = envNumber(process.env.HUB_CHECK_REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS)
   const client = connectionClient(raw, {
     reconnect: connect,
     onLost: () => interrupt.abort(Object.assign(new Error('connection lost'), { connectionLost: true })),

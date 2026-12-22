@@ -6,6 +6,10 @@ const { spawn } = require('node:child_process')
 const { FakeObsServer } = require('./test/fakes/obs-server.cjs')
 const { runCheck, sharpness, decodePng } = require('./hub-check-blur.cjs')
 const { FakeObs, SRC, encodePng, encodeRgbaPng, SHARP_PNG, SOFT_PNG } = require('./fake-obs.cjs')
+const {
+  spawnCheck, assertSweep, assertSigintWhileUnanswered, assertFrozenConnect, assertFrozenConnectSigint,
+  assertFrozenReconnect, assertLateCreate, assertLateTransition
+} = require('./test/hub-check-helpers.cjs')
 
 async function run(fake, env = {}) {
   const lines = []
@@ -312,24 +316,7 @@ test('restore retries a failed scene read and a failed preview restore', async (
   }
 })
 
-const spawnBlur = async (setup, env = {}) => {
-  const server = new FakeObsServer()
-  server.obs.filters = {}
-  await server.start()
-  const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-blur.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, ...env } })
-  let out = ''
-  child.stdout.on('data', (d) => { out += d })
-  const call = server.obs.call.bind(server.obs)
-  await setup({ server, child, call })
-  try {
-    const code = await new Promise((resolve) => child.on('close', resolve))
-    return { code, out, server }
-  } finally {
-    child.kill('SIGKILL')
-    await server.stop()
-  }
-}
+const spawnBlur = (setup, env = {}) => spawnCheck('hub-check-blur.cjs', setup, env)
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
   test(`${sig} while the transition request is unanswered restores OBS and exits 1`, { timeout: 60000 }, async () => {
@@ -496,66 +483,20 @@ test('a lost connection that cannot reconnect lists what is still changed and ex
   }
 })
 
-const REQUEST_TYPES = ['GetStreamStatus', 'GetRecordStatus', 'GetCurrentProgramScene', 'GetCurrentPreviewScene',
-  'GetSceneItemList', 'GetSourceFilterList', 'GetSceneList', 'GetSourceScreenshot', 'GetVideoSettings', 'GetGroupList',
-  'CreateSourceFilter', 'SetSourceFilterEnabled', 'SetCurrentPreviewScene', 'TriggerStudioModeTransition',
-  'GetInputVolume', 'GetInputMute', 'GetInputSettings', 'GetMediaInputStatus', 'RemoveSourceFilter']
+test('a fake OBS that stops answering at any request ends the check, restores or lists what is left, never PASS', { timeout: 120000 }, () => assertSweep('hub-check-blur.cjs'))
 
-const pool = async (items, limit, fn) => {
-  const results = []
-  let next = 0
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const i = next++
-      results[i] = await fn(items[i])
-    }
-  }))
-  return results
-}
+test('SIGINT while a request is unanswered ends the check and restores OBS', { timeout: 60000 }, () => assertSigintWhileUnanswered('hub-check-blur.cjs', 'GetSceneList'))
 
-test('a fake OBS that stops answering at any request ends the check, restores or lists what is left, never PASS', { timeout: 120000 }, async () => {
-  const results = await pool(REQUEST_TYPES, 4, async (type) => {
-    const { code, out, server } = await spawnBlur(async ({ server, call }) => {
-      let stopped = false
-      server.obs.call = async (req, data) => {
-        if (!stopped && req === type) stopped = true
-        if (stopped) return new Promise(() => {})
-        return call(req, data)
-      }
-    }, { HUB_CHECK_REQUEST_TIMEOUT_MS: '150' })
-    return { type, code, out, server }
-  })
-  for (const { type, code, out, server } of results) {
-    assert.equal(code, 1, `${type}: ${out}`)
-    assert.match(out, /RESULT: FAIL/, `${type}: ${out}`)
-    assert.ok(!/RESULT: PASS/.test(out), `${type}: ${out}`)
-    const restored = noFilters(server.obs) && server.obs.program === 'Scene A' && server.obs.preview === 'Scene B'
-    assert.ok(restored || /FAIL  still changed in OBS/.test(out), `${type}: ${out}`)
-  }
+test('a frozen fake that never answers the handshake ends connect and reconnect within the limit', { timeout: 60000 }, async () => {
+  await assertFrozenConnect('hub-check-blur.cjs')
+  await assertFrozenReconnect('hub-check-blur.cjs')
 })
 
-test('SIGINT while a request is unanswered ends the check and restores OBS', { timeout: 60000 }, async () => {
-  let killedAt = null
-  const { code, out, server } = await spawnBlur(async ({ server, child, call }) => {
-    let hung = false
-    server.obs.call = async (req, data) => {
-      if (!hung && req === 'GetSceneList') {
-        hung = true
-        setTimeout(() => { killedAt = Date.now(); child.kill('SIGINT') }, 50)
-        return new Promise(() => {})
-      }
-      return call(req, data)
-    }
-  }, { HUB_CHECK_REQUEST_TIMEOUT_MS: '150' })
-  const elapsed = Date.now() - killedAt
-  assert.equal(code, 1, out)
-  assert.match(out, /RESULT: FAIL/)
-  assert.ok(!/RESULT: PASS/.test(out), out)
-  assert.ok(elapsed < 3000, `took ${elapsed} ms`)
-  assert.ok(noFilters(server.obs), JSON.stringify(server.obs.filters))
-  assert.equal(server.obs.program, 'Scene A')
-  assert.equal(server.obs.preview, 'Scene B')
-})
+test('SIGINT ends a frozen initial connect', { timeout: 60000 }, () => assertFrozenConnectSigint('hub-check-blur.cjs'))
+
+test('a create that takes effect after the limit is named may still take effect', { timeout: 60000 }, () => assertLateCreate('hub-check-blur.cjs'))
+
+test('a transition that takes effect after the limit is named may still take effect', { timeout: 60000 }, () => assertLateTransition('hub-check-blur.cjs'))
 
 test('pre-existing filters are kept and put back to their recorded state', async () => {
   const fake = fresh() // each source already has a disabled Blur; RTMP 2 has it enabled
