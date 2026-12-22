@@ -35,6 +35,7 @@ function stubObs() {
     previewSources: [{ status: 'RTMP 2\n-12.0 dB\nAudible' }],
     programSources: [{ status: 'RTMP 1\n-6.0 dB\nAudible' }],
     blurOn: false,
+    blurSource: 'auto',
     blurResult: { on: true, missing: [] },
     muteResult: { sourceName: 'RTMP 2' },
     unmuteResult: { sourceName: 'RTMP 2', movedTo: -12.5, currentDB: -12.5, muteCleared: false },
@@ -150,7 +151,7 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.equal(fields['RTMP Server'], 'None')
       assert.match(fields['OBS Hub'], /Connected: `false`/)
       assert.match(fields['OBS Hub'], /Transition Target Volume: `-10 dB`/)
-      assert.match(fields['OBS Hub'], /Blur: `off`/)
+      assert.match(fields['OBS Hub'], /Blur: `off \(auto\)`/)
       assert.equal(fields['Preview Scene'], 'Scene C\n`REC 1\n-20.0 dB\nSilent`')
       assert.equal(fields['Program Scene'], 'Scene A\n`RTMP 1\n-6.0 dB\nAudible`')
     })

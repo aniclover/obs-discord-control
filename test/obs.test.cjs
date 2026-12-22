@@ -128,7 +128,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       await waitFor(() => Object.values(fake.obs.enabled()).every((on) => on === false), { message: 'Blur filters off' })
       await quiet()
       assert.deepEqual(fake.obs.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
-      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmpDir, 'blur-state.json'), 'utf8')), { on: false, scene: null })
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmpDir, 'blur-state.json'), 'utf8')), { on: false, scene: 'Scene A', source: 'auto' })
     })
 
     it('starts the transition target at 0 dB when the preview source is at -inf', async () => {

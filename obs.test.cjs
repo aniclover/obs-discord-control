@@ -123,7 +123,7 @@ test('state file: saved on for the current scene is restored; otherwise everythi
   const a = setup()
   await a.m.setBlur(true)
   const saved = JSON.parse(fs.readFileSync(a.stateFile, 'utf8'))
-  assert.deepEqual(saved, { on: true, scene: 'Scene A' })
+  assert.deepEqual(saved, { on: true, scene: 'Scene A', source: 'manual' })
 
   // restart with saved on, same scene -> on
   const b = setup()

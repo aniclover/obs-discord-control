@@ -63,8 +63,15 @@ module.exports.ObsManager = class {
   #closed = false
 
   // Blur: one switch for the program picture. blurOn is the committed state.
+  // blurSource: who set it. 'manual' (a press) holds until auto or the next scene;
+  // 'auto' follows the cover endpoint (see cover.cjs).
   blurOn = false
   blurScene = null
+  blurSource = 'auto'
+  coverConfigured = false
+  coverState = null // last fresh endpoint answer: true | false | null (none yet)
+  #awaitingReconcile = false // set from connect until reconcileBlur finishes: auto must not act on a stale state
+  #unreconciled = false // connected without an endpoint answer: the first answer re-checks every filter
   #blurResolution = '96x54'
   #blurStateFile = 'blur-state.json'
   #blurInFlight = null
@@ -80,9 +87,9 @@ module.exports.ObsManager = class {
     return [...new Set(resp.sceneItems.filter(s => s.inputKind === 'ffmpeg_source').map(s => s.sourceName))]
   }
 
-  #saveBlurState(on, scene) {
+  #saveBlurState(on, scene, source = this.blurSource) {
     try {
-      fs.writeFileSync(this.#blurStateFile, JSON.stringify({on, scene}))
+      fs.writeFileSync(this.#blurStateFile, JSON.stringify({on, scene, source}))
     } catch (err) {
       console.log('Could not save blur state: '+err)
     }
@@ -90,9 +97,10 @@ module.exports.ObsManager = class {
 
   #loadBlurState() {
     try {
-      return JSON.parse(fs.readFileSync(this.#blurStateFile, 'utf8'))
+      // State files from before the cover have no source: those were all manual.
+      return {source: 'manual', ...JSON.parse(fs.readFileSync(this.#blurStateFile, 'utf8'))}
     } catch (err) {
-      return {on: false, scene: null}
+      return {on: false, scene: null, source: 'auto'}
     }
   }
 
@@ -102,17 +110,25 @@ module.exports.ObsManager = class {
    * Requests that agree with the switch in flight share it; others queue behind it.
    * Resolves to {on, missing} where missing names sources without a Blur filter.
    */
-  async setBlur(on) {
+  async setBlur(on, source = 'manual') {
     on = !!on
     if (!this.isConnected) return {on: this.blurOn, missing: []}
 
     while (this.#blurInFlight) {
-      if (this.#blurInFlightTarget === on) return this.#blurInFlight
+      if (this.#blurInFlightTarget === on) {
+        const joined = await this.#blurInFlight
+        // A press that joins an automatic switch still takes the hold.
+        if (source === 'manual' && this.blurSource !== 'manual') {
+          this.blurSource = 'manual'
+          this.#saveBlurState(this.blurOn, this.blurScene)
+        }
+        return joined
+      }
       await this.#blurInFlight.catch(() => {})
     }
 
     this.#blurInFlightTarget = on
-    const run = this.#applyBlur(on).finally(() => {
+    const run = this.#applyBlur(on, source).finally(() => {
       this.#blurInFlight = null
       this.#blurInFlightTarget = null
     })
@@ -125,7 +141,7 @@ module.exports.ObsManager = class {
     return this.setBlur(!this.blurOn)
   }
 
-  async #applyBlur(on) {
+  async #applyBlur(on, source) {
     const listed = await this.#listBlurSources()
     const scene = this.programSceneName
     let inProgram = new Set()
@@ -138,7 +154,7 @@ module.exports.ObsManager = class {
       // Off is saved first: a crash half-way must not leave a saved "on".
       // blurOn itself only changes once every filter is off, so the toggle
       // target stays stable while the switch is in flight.
-      this.#saveBlurState(false, null)
+      this.#saveBlurState(false, scene, source)
     }
 
     const results = await Promise.allSettled(listed.map(name =>
@@ -175,30 +191,99 @@ module.exports.ObsManager = class {
     }
 
     this.blurOn = on
-    this.blurScene = on ? scene : null
+    this.blurScene = scene
+    this.blurSource = source
     this.#saveBlurState(this.blurOn, this.blurScene)
     this.#priorityUpdate()
     return {on: this.blurOn, missing}
   }
 
-  /** Manual blur belongs to the scene it was pressed on: end it once a transition lands elsewhere. */
+  /** What auto wants: the endpoint's answer, or off when there is no cover endpoint; null = do nothing. */
+  #autoTarget() {
+    if (this.coverState !== null) return this.coverState
+    return this.coverConfigured ? null : false
+  }
+
+  /**
+   * Apply the endpoint's state while blur is on auto: switch when it differs, and
+   * while cover is on, follow the program to the scene it is now on.
+   */
+  async #applyAuto() {
+    if (this.blurSource !== 'auto' || this.#awaitingReconcile) return
+    const target = this.#autoTarget()
+    if (target === null) return
+    const force = this.#unreconciled
+    if (!force && target === this.blurOn && (!target || this.blurScene === this.programSceneName)) return
+    await this.setBlur(target, 'auto')
+    // Only now: a switch that failed is re-checked by the next answer.
+    if (force && this.isConnected) this.#unreconciled = false
+  }
+
+  /** The cover endpoint's latest fresh answer. A manual hold keeps it for later. */
+  async setCoverState(cover) {
+    this.coverState = cover
+    await this.#applyAuto()
+  }
+
+  /** /obs blur state:auto: drop the manual hold; the endpoint's state applies. */
+  async releaseBlurHold() {
+    if (this.blurSource === 'manual') {
+      this.blurSource = 'auto'
+      this.#saveBlurState(this.blurOn, this.blurScene)
+    }
+    await this.#applyAuto()
+    this.#priorityUpdate()
+  }
+
+  /** A manual press belongs to the scene it was made on: a transition landing elsewhere releases it. */
   async #onTransitionEnded() {
     if (this.#blurInFlight) await this.#blurInFlight.catch(() => {})
-    if (!this.blurOn) return
     try {
       const cur = await this.obs.call('GetCurrentProgramScene')
-      if (cur.currentProgramSceneName !== this.blurScene) {
-        await this.setBlur(false)
+      const scene = cur.currentProgramSceneName
+      if (scene !== this.programSceneName) this.programSceneName = scene
+      if (this.blurSource === 'manual') {
+        if (scene === this.blurScene) return
+        this.blurSource = 'auto'
+        this.#saveBlurState(this.blurOn, this.blurScene)
       }
+      await this.#applyAuto()
     } catch (err) {
       console.log('Blur transition check failed: '+err)
     }
   }
 
-  /** On connect: all Blur filters off unless the saved state says on for the current program scene. */
+  /**
+   * On connect. A saved manual state for the current scene is kept. Otherwise the
+   * endpoint decides; with no answer yet (or none configured) nothing is switched
+   * off, unless there is no cover endpoint at all.
+   */
   async reconcileBlur() {
+    try {
+      await this.#reconcileBlur()
+    } finally {
+      this.#awaitingReconcile = false
+    }
+  }
+
+  async #reconcileBlur() {
     const saved = this.#loadBlurState()
-    await this.setBlur(saved.on && saved.scene === this.programSceneName)
+    if (saved.source === 'manual' && saved.scene === this.programSceneName) {
+      this.blurSource = 'manual'
+      await this.setBlur(saved.on, 'manual')
+      return
+    }
+    this.blurSource = 'auto'
+    if (this.coverConfigured && this.coverState === null) {
+      // Nothing known about the endpoint: leave the filters as they are.
+      this.blurOn = !!saved.on
+      this.blurScene = saved.on ? saved.scene : null
+      this.#unreconciled = true
+      return
+    }
+    // Startup re-checks every filter, even when memory already agrees.
+    const target = this.#autoTarget()
+    if (target !== null) await this.setBlur(target, 'auto')
   }
 
   /**
@@ -807,32 +892,36 @@ module.exports.ObsManager = class {
 
   async #onOBSConnected() {
     clearInterval(this.#reconnectInterval)
+    this.#awaitingReconcile = true
     this.isConnected = true
-
-    this.scenes = await this.fetchSceneList();
-    for (const scene of this.scenes) {
-      if (scene.sceneName == "RTMP All") {
-        this.rtmpAllSources = await this.#fetchSources(scene.sceneName);
-        console.log("Fetched RTMP All sources. Count: "+this.rtmpAllSources.length)
-        this.rtmpAllMap = new Map(this.rtmpAllSources.map((s) => [s.sourceName, s]));
-        for (const s of this.rtmpAllSources) {
-          // console.log(s)
-          await this.obs.call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: s.sceneItemId, sceneItemEnabled: false});
+    try {
+      this.scenes = await this.fetchSceneList();
+      for (const scene of this.scenes) {
+        if (scene.sceneName == "RTMP All") {
+          this.rtmpAllSources = await this.#fetchSources(scene.sceneName);
+          console.log("Fetched RTMP All sources. Count: "+this.rtmpAllSources.length)
+          this.rtmpAllMap = new Map(this.rtmpAllSources.map((s) => [s.sourceName, s]));
+          for (const s of this.rtmpAllSources) {
+            // console.log(s)
+            await this.obs.call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: s.sceneItemId, sceneItemEnabled: false});
+          }
         }
       }
-    }
-    let programScene = await this.obs.call('GetCurrentProgramScene');
-    await this.#updateProgramScene(programScene.currentProgramSceneName)
-    try {
-      let previewScene = await this.obs.call('GetCurrentPreviewScene');
-      await this.#updatePreviewScene(previewScene.currentPreviewSceneName)
-    } catch (err) {
-      console.log(err);
-    }
-    try {
-      await this.reconcileBlur()
-    } catch (err) {
-      console.log('Blur reconcile failed; filters may be left on until the next connect or switch: '+err)
+      let programScene = await this.obs.call('GetCurrentProgramScene');
+      await this.#updateProgramScene(programScene.currentProgramSceneName)
+      try {
+        let previewScene = await this.obs.call('GetCurrentPreviewScene');
+        await this.#updatePreviewScene(previewScene.currentPreviewSceneName)
+      } catch (err) {
+        console.log(err);
+      }
+      try {
+        await this.reconcileBlur()
+      } catch (err) {
+        console.log('Blur reconcile failed; filters may be left on until the next connect or switch: '+err)
+      }
+    } finally {
+      this.#awaitingReconcile = false
     }
     this.#priorityUpdate();
   }
