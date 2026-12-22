@@ -6,6 +6,10 @@ const { spawn } = require('node:child_process')
 const { FakeObsServer } = require('./test/fakes/obs-server.cjs')
 const { runCheck } = require('./hub-check-cover.cjs')
 const { FakeObs, encodePng } = require('./fake-obs.cjs')
+const {
+  assertSweep, assertSigintWhileUnanswered, assertFrozenConnect, assertFrozenConnectSigint,
+  assertFrozenReconnect, assertLateCreate, assertLateTransition
+} = require('./test/hub-check-helpers.cjs')
 
 // What OBS announces after a Studio Mode transition. ended: 'late' | 'never' | a delay in ms.
 function hub(ended = 0) {
@@ -169,7 +173,7 @@ test('the manager reconnect timer does not fire while a slow restore runs after 
   server.obs.filters = {}
   await server.start()
   const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3' } })
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3', HUB_CHECK_REQUEST_TIMEOUT_MS: '10000' } })
   let out = ''
   child.stdout.on('data', (d) => { out += d })
   const call = server.obs.call.bind(server.obs)
@@ -253,6 +257,8 @@ test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 6
     const code = await new Promise((resolve) => child.on('close', resolve))
     assert.equal(code, 1, out)
     assert.match(out, /RESULT: FAIL/)
+    assert.match(out, /FAIL  check ran without an exception  — connection lost/)
+    assert.ok(!/interrupted/.test(out), out)
     untouched(server.obs)
   } finally {
     child.kill('SIGKILL')
@@ -287,3 +293,18 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     }
   })
 }
+
+test('a fake OBS that stops answering at any request ends the check, restores or lists what is left, never PASS', { timeout: 120000 }, () => assertSweep('hub-check-cover.cjs'))
+
+test('SIGINT while a request is unanswered ends the check and restores OBS', { timeout: 60000 }, () => assertSigintWhileUnanswered('hub-check-cover.cjs', 'GetSourceFilterList'))
+
+test('a frozen fake that never answers the handshake ends connect and reconnect within the limit', { timeout: 60000 }, async () => {
+  await assertFrozenConnect('hub-check-cover.cjs')
+  await assertFrozenReconnect('hub-check-cover.cjs')
+})
+
+test('SIGINT ends a frozen initial connect', { timeout: 60000 }, () => assertFrozenConnectSigint('hub-check-cover.cjs'))
+
+test('a create that takes effect after the limit is named may still take effect', { timeout: 60000 }, () => assertLateCreate('hub-check-cover.cjs'))
+
+test('a transition that takes effect after the limit is named may still take effect', { timeout: 60000 }, () => assertLateTransition('hub-check-cover.cjs'))

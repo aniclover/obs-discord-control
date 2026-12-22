@@ -17,7 +17,7 @@ const { FakeCover } = require('./fake-cover.cjs')
 const { addBlurFilters } = require('./hub-check-filters.cjs')
 const {
   snapshotFilters, listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil,
-  boundsProblems, blurChainProblems, detailKept, gate, waitFor, restoreAfterRun, main, envNumber,
+  boundsProblems, blurChainProblems, detailKept, gate, waitFor, restoreAfterRun, failDetail, main, envNumber,
   BLUR_RATIO, RESTORE_TOLERANCE, DETAIL_KEEP
 } = require('./hub-check-blur.cjs')
 
@@ -218,7 +218,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       `${start.sharpness.toFixed(2)} -> ${sharp.sharpness.toFixed(2)}`)
   } catch (err) {
     // An interruption can surface as any error from a wait or call it cut short.
-    check('check ran without an exception', false, signal?.aborted ? 'interrupted' : err?.message ?? String(err))
+    check('check ran without an exception', false, failDetail(err, signal))
   } finally {
     // The one restore path: normal end, failure, Ctrl-C and a lost connection. Stop the poll and detach the bot
     // first, then put the scenes back, then the filters.

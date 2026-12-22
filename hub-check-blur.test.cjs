@@ -6,6 +6,10 @@ const { spawn } = require('node:child_process')
 const { FakeObsServer } = require('./test/fakes/obs-server.cjs')
 const { runCheck, sharpness, decodePng } = require('./hub-check-blur.cjs')
 const { FakeObs, SRC, encodePng, encodeRgbaPng, SHARP_PNG, SOFT_PNG } = require('./fake-obs.cjs')
+const {
+  spawnCheck, assertSweep, assertSigintWhileUnanswered, assertFrozenConnect, assertFrozenConnectSigint,
+  assertFrozenReconnect, assertLateCreate, assertLateTransition
+} = require('./test/hub-check-helpers.cjs')
 
 async function run(fake, env = {}) {
   const lines = []
@@ -188,6 +192,16 @@ test('bounds ruling: on-canvas fails, scale 0 fails, disabled and off-canvas are
   }
 })
 
+test('a flipped item crossing the canvas edge is checked, not skipped', async () => {
+  const fake = fresh()
+  fake.scenes['Scene B'] = [noBoundsItem({ alignment: 5, positionX: 2020, positionY: 0, scaleX: -1, width: -1920 })]
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false, lines.join('\n'))
+  assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
+    /Scene B \/ RTMP 2/)
+  assert.ok(!lines.some((l) => /not checked.*Scene B \/ RTMP 2/.test(l)), lines.join('\n'))
+})
+
 test('no enabled filter after Blur fails, naming the source, and leaves pre-existing filters alone', async () => {
   const fake = fresh()
   fake.filters = { 'RTMP 1': { Blur: false }, 'RTMP 2': { Blur: false }, 'REC 1': { Blur: false } }
@@ -302,24 +316,7 @@ test('restore retries a failed scene read and a failed preview restore', async (
   }
 })
 
-const spawnBlur = async (setup) => {
-  const server = new FakeObsServer()
-  server.obs.filters = {}
-  await server.start()
-  const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-blur.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url } })
-  let out = ''
-  child.stdout.on('data', (d) => { out += d })
-  const call = server.obs.call.bind(server.obs)
-  await setup({ server, child, call })
-  try {
-    const code = await new Promise((resolve) => child.on('close', resolve))
-    return { code, out, server }
-  } finally {
-    child.kill('SIGKILL')
-    await server.stop()
-  }
-}
+const spawnBlur = (setup, env = {}) => spawnCheck('hub-check-blur.cjs', setup, env)
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
   test(`${sig} while the transition request is unanswered restores OBS and exits 1`, { timeout: 60000 }, async () => {
@@ -416,6 +413,8 @@ test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 6
     const code = await new Promise((resolve) => child.on('close', resolve))
     assert.equal(code, 1, out)
     assert.match(out, /RESULT: FAIL/)
+    assert.match(out, /FAIL  check ran without an exception  — connection lost/)
+    assert.ok(!/interrupted/.test(out), out)
     assert.ok(noFilters(server.obs), JSON.stringify(server.obs.filters))
     assert.equal(server.obs.program, 'Scene A')
     assert.equal(server.obs.preview, 'Scene B')
@@ -483,6 +482,21 @@ test('a lost connection that cannot reconnect lists what is still changed and ex
     await server.stop()
   }
 })
+
+test('a fake OBS that stops answering at any request ends the check, restores or lists what is left, never PASS', { timeout: 120000 }, () => assertSweep('hub-check-blur.cjs'))
+
+test('SIGINT while a request is unanswered ends the check and restores OBS', { timeout: 60000 }, () => assertSigintWhileUnanswered('hub-check-blur.cjs', 'GetSceneList'))
+
+test('a frozen fake that never answers the handshake ends connect and reconnect within the limit', { timeout: 60000 }, async () => {
+  await assertFrozenConnect('hub-check-blur.cjs')
+  await assertFrozenReconnect('hub-check-blur.cjs')
+})
+
+test('SIGINT ends a frozen initial connect', { timeout: 60000 }, () => assertFrozenConnectSigint('hub-check-blur.cjs'))
+
+test('a create that takes effect after the limit is named may still take effect', { timeout: 60000 }, () => assertLateCreate('hub-check-blur.cjs'))
+
+test('a transition that takes effect after the limit is named may still take effect', { timeout: 60000 }, () => assertLateTransition('hub-check-blur.cjs'))
 
 test('pre-existing filters are kept and put back to their recorded state', async () => {
   const fake = fresh() // each source already has a disabled Blur; RTMP 2 has it enabled
