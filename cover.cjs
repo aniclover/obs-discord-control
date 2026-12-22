@@ -2,6 +2,8 @@
 // The cover never touches OBS itself: it only calls setBlur through the manager.
 
 const DEFAULT_TIMEOUT_SECS = 4
+// The endpoint's text is posted only if it is a timestamp: a wrong URL could echo the request headers back.
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:?\d{2})?$/
 
 module.exports.CoverWatcher = class {
   #url
@@ -87,7 +89,7 @@ module.exports.CoverWatcher = class {
     if (body.stale) {
       if (!this.#stale) {
         this.#stale = true
-        await this.#say(`Copyright watch stale since ${body.checkedAt ?? 'unknown'}; blur stays as it is.`)
+        await this.#say(`Copyright watch stale since ${TIMESTAMP.test(body.checkedAt) ? body.checkedAt : 'unknown'}; blur stays as it is.`)
       }
       return
     }

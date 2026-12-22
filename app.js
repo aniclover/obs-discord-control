@@ -3,10 +3,17 @@ const nconf = require('nconf')
 
 // dev-spark.cjs configures the file store (and overrides) before requiring this file
 if (!nconf.stores.file) {
-  nconf.file({
-    file: 'config.yaml',
-    format: require('nconf-yaml')
-  });
+  try {
+    nconf.file({
+      file: 'config.yaml',
+      format: require('nconf-yaml')
+    });
+  } catch (err) {
+    // The parser's message quotes the file around the mistake, tokens included: print only the position.
+    const at = /line \d+, column \d+/.exec(err?.message)?.[0]
+    console.error(`Could not load config.yaml${at ? ` (check ${at})` : ''}.`)
+    process.exit(1)
+  }
 }
 
 const { ObsManager } = require('./obs.cjs')

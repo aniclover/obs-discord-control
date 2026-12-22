@@ -313,12 +313,12 @@ test('stop() mid-poll reschedules nothing and applies nothing', async () => {
 
 test('a malformed answer and a non-2xx with a JSON body are outages that change nothing', async () => {
   const { m, w, endpoint, posts } = await setup()
-  await m.setBlur(true, 'auto')
-  endpoint.set({ cover: false })
-  endpoint.raw = JSON.stringify({ cover: 'no', stale: false })
+  endpoint.raw = JSON.stringify({ cover: 'no', stale: false }) // truthy, but not an answer
   await w.poll()
-  assert.equal(m.blurOn, true)
+  assert.equal(m.blurOn, false)
+  await m.setBlur(true, 'auto')
   endpoint.raw = null
+  endpoint.set({ cover: false })
   endpoint.status = 503
   await w.poll()
   assert.equal(m.blurOn, true, 'a 503 carrying cover:false is not an answer')
@@ -383,4 +383,31 @@ test('auto does not act while OBS is still reconciling after a connect', async (
     assert.deepEqual(fake.enabled(), OFF)
     assert.equal(m.blurSource, 'manual')
   } finally { mock.timers.reset() }
+})
+
+const BAD_URLS = [
+  'SECRETURL123',                               // not a URL
+  'http://user:SECRETURL123@127.0.0.1:1/x',     // credentials, which fetch refuses by quoting the URL
+  'ftp://127.0.0.1/SECRETURL123',
+  'http://127.0.0.1:1/SECRETURL123',            // refused connection (error with a cause)
+]
+
+test('a bad URL never puts the URL or the token in the channel or the log', async () => {
+  const logs = []
+  const spies = ['log', 'error', 'warn'].map(f => mock.method(console, f, (...a) => logs.push(a.join(' '))))
+  try {
+    for (const url of BAD_URLS) {
+      const { w, posts } = await setup({ unison_cover_url: url, unison_cover_token: 'SECRETTOKEN123' })
+      await w.poll()
+      assert.equal(unreachable(posts).length, 1, url)
+      assert.ok(![...posts, ...logs].some(l => /SECRET/.test(l)), `leaked for ${url}`)
+    }
+  } finally { spies.forEach(s => s.mock.restore()) }
+})
+
+test('a checkedAt that is not a timestamp is not repeated in the stale post', async () => {
+  const { w, endpoint, posts } = await setup()
+  endpoint.set({ stale: true, checkedAt: 'Bearer SECRETTOKEN123' }) // e.g. a URL that echoes headers
+  await w.poll()
+  assert.deepEqual(posts, ['Copyright watch stale since unknown; blur stays as it is.'])
 })
