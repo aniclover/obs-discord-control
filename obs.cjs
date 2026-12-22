@@ -32,7 +32,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const isAtInf = (source) => source.dB <= SILENT_DB;
 
-// Target for a preview source at -inf, so its fader no longer says what level it should play at.
+// Target for a preview source whose fader does not say what level it should play at: one at -inf, or the old
+// program our own transition is still fading out.
 const DEFAULT_TARGET_DB = 0;
 
 module.exports.ObsManager = class {
@@ -562,6 +563,8 @@ module.exports.ObsManager = class {
 
     const programSource = this.programSources[0]
     const previewSource = this.previewSources[0]
+    // The swap puts the old program in preview mid-fade and sets the target for the next transition.
+    const targetDB = this.transitionTargetDB
 
     // OBS mute silences nothing on the stream (#4) and only hides the meter: clear one someone set.
     if (previewSource.muted) {
@@ -572,7 +575,7 @@ module.exports.ObsManager = class {
     // A preview source at -inf starts its fade at the floor, but only when the target is above the floor:
     // lifting it otherwise would put it on the stream without a fade.
     const previewAtFloor = isAtFadeFloor(previewSource)
-    const liftPreview = previewAtFloor && this.transitionTargetDB > MUTE_DB
+    const liftPreview = previewAtFloor && targetDB > MUTE_DB
     if (liftPreview) {
       await this.#changeDB(previewSource.sourceName, MUTE_DB)
       previewSource.dB = MUTE_DB
@@ -580,18 +583,18 @@ module.exports.ObsManager = class {
 
     const fadeMs = this.transitionCrossfadeDurationSecs * 1000
     // The preview only moves up: one already at or above the target is left alone, as before #4.
-    const previewFades = (!previewAtFloor || liftPreview) && previewSource.dB < this.transitionTargetDB
+    const previewFades = (!previewAtFloor || liftPreview) && previewSource.dB < targetDB
     // The program only moves down: one already at or below the floor gets the -inf write and no fade.
     const programFades = programSource.dB > MUTE_DB
-    const previewSteps = previewFades ? fadeSteps(previewSource.dB, this.transitionTargetDB) : 0
+    const previewSteps = previewFades ? fadeSteps(previewSource.dB, targetDB) : 0
     const programSteps = programFades ? fadeSteps(programSource.dB, MUTE_DB) : 0
     console.log(`Crossfade: ${previewSteps} nudges of ${previewSource.sourceName}, ${programSteps} of ${programSource.sourceName}`)
     if (!previewFades) {
-      console.log(`Crossfade: source ${previewSource.sourceName} is at or above ${this.transitionTargetDB}`)
+      console.log(`Crossfade: source ${previewSource.sourceName} is at or above ${targetDB}`)
     }
 
     const fades = []
-    if (previewSteps > 0) fades.push(this.#fadeSource(previewSource, this.transitionTargetDB, fadeMs))
+    if (previewSteps > 0) fades.push(this.#fadeSource(previewSource, targetDB, fadeMs))
     if (programSteps > 0) fades.push(this.#fadeSource(programSource, MUTE_DB, fadeMs))
     await Promise.all(fades)
     // The old program ends at -inf and stays there: muted at 0 dB it would still be heard (#4). A fader
@@ -833,9 +836,14 @@ module.exports.ObsManager = class {
     this.previewSceneName = name;
     this.previewSceneIndex = this.#findSceneIndex(name);
 
+    // Read and applied before the await: the transition can end while OBS answers, and a volume the
+    // operator sets meanwhile must not be overwritten.
+    const duringTransition = this.#transitionRunning
+    if (duringTransition) this.transitionTargetDB = DEFAULT_TARGET_DB
+
     this.previewSources = await this.#fetchSources(name);
 
-    if (this.previewSources.length > 0 && this.previewSources[0]) {
+    if (!duringTransition && this.previewSources.length > 0 && this.previewSources[0]) {
       this.transitionTargetDB = isAtInf(this.previewSources[0]) ? DEFAULT_TARGET_DB : this.previewSources[0].dB;
     }
     this.#syncRtmpAll();

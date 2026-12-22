@@ -215,3 +215,147 @@ test('two presses while an ON switch is in flight (second lands mid-switch) give
   assert.equal(fake.count('SetSourceFilterEnabled'), 3)
   assert.equal(m.blurOn, true)
 })
+
+// #22: the old program enters preview while the crossfade is still running. Real timings (10 s fade, 5 s
+// visual delay) on mocked timers.
+async function advance(t, ms) {
+  for (let done = 0; done < ms; done += 10) {
+    await new Promise(setImmediate)
+    t.mock.timers.tick(10)
+  }
+  await new Promise(setImmediate)
+}
+
+/** Program Scene A (RTMP 1, -6 dB), preview Scene B (RTMP 2, -inf). The fake swaps them on a transition. */
+async function studio(t, { onUpdate = null, swapOnTrigger = true } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const fake = new FakeObs()
+  fake.inputs['RTMP 2'].volumeDb = -100
+  const m = new ObsManager({ get: () => undefined }, onUpdate && (() => onUpdate(m)), { client: fake, autoConnect: false })
+  m.isConnected = true
+  const show = (program, preview) => {
+    fake.program = program
+    fake.preview = preview
+    fake.emit('CurrentProgramSceneChanged', { sceneName: program })
+    fake.emit('CurrentPreviewSceneChanged', { sceneName: preview })
+  }
+  // Real OBS reports volume changes and the swapped preview; the fake only announces them on 'obsEvent'.
+  fake.on('obsEvent', (type, data) => {
+    if (type !== 'CurrentProgramSceneChanged') return void fake.emit(type, data)
+    if (swapOnTrigger) show(fake.program, m.programSceneName)
+  })
+  show('Scene A', 'Scene B')
+  await advance(t, 10)
+  const lastWrite = (name) => fake.log.filter(([r, d]) => r === 'SetInputVolume' && d.inputName === name).at(-1)?.[1]
+  return { m, fake, show, lastWrite }
+}
+
+test('#22 A to B and straight back: A fades in to 0 dB, not to the level it had mid-fade', async (t) => {
+  const { m, lastWrite } = await studio(t)
+  await m.transition()
+  await advance(t, 5100)
+  assert.equal(m.previewSceneName, 'Scene A')
+  assert.ok(m.previewSources[0].dB > -80 && m.previewSources[0].dB < -6, 'the preview event arrived mid-fade')
+  assert.equal(m.transitionTargetDB, 0)
+  await advance(t, 8000)
+  await m.transition()
+  await advance(t, 13000)
+  assert.deepEqual(lastWrite('RTMP 1'), { inputName: 'RTMP 1', inputVolumeDb: 0 })
+})
+
+test('#22 an operator volume set between the two transitions wins', async (t) => {
+  const { m, lastWrite } = await studio(t)
+  await m.transition()
+  await advance(t, 13000)
+  await m.setPreviewSourceVolume(-12.5)
+  await m.transition()
+  await advance(t, 13000)
+  assert.deepEqual(lastWrite('RTMP 1'), { inputName: 'RTMP 1', inputVolumeDb: -12.5 })
+})
+
+for (const [when, visualDelaySecs, eventAtMs] of [
+  ['after the fade, before the guard clears', 12, 12100],
+  ['after the guard has cleared', 5, 11000],
+]) {
+  test(`#22 a preview event that arrives ${when} gives 0 dB`, async (t) => {
+    const { m, show } = await studio(t, { swapOnTrigger: false })
+    m.transitionVisualDelaySecs = visualDelaySecs
+    m.transitionTargetDB = -12.5
+    await m.transition()
+    await advance(t, eventAtMs)
+    show('Scene B', 'Scene A')
+    await advance(t, 100)
+    assert.equal(m.transitionTargetDB, 0)
+  })
+}
+
+test('#22 a transition that ends while OBS is still answering for the preview gives 0 dB', async (t) => {
+  const { m, fake } = await studio(t)
+  const call = fake.call.bind(fake)
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  // The level is read mid-fade; the answer is delivered after the transition is over.
+  fake.call = async (req, data) => {
+    const answer = await call(req, data)
+    if (req === 'GetInputMute') await gate
+    return answer
+  }
+  await m.transition()
+  await advance(t, 11000)
+  release()
+  await advance(t, 100)
+  assert.equal(m.transitionTargetDB, 0)
+})
+
+test('#22 an operator volume set while OBS is still answering for the preview wins', async (t) => {
+  const { m, fake } = await studio(t)
+  await m.transition()
+  await advance(t, 4900)
+  fake.delayMs = 100
+  await advance(t, 200)
+  const set = m.setPreviewSourceVolume(-12.5)
+  await advance(t, 1000)
+  await set
+  assert.equal(m.transitionTargetDB, -12.5)
+})
+
+test('#22 a preview event that arrived before a transition keeps its own source level', async (t) => {
+  const { m, fake, show } = await studio(t, { swapOnTrigger: false })
+  fake.scenes['Scene C'] = [SRC('REC 1')] // REC 1 is at -20 dB
+  fake.delayMs = 50
+  show('Scene A', 'Scene C')
+  await m.transition()
+  await advance(t, 1000)
+  assert.equal(m.transitionTargetDB, -20)
+})
+
+test('#22 a preview event during the lift does not redirect the running fade', async (t) => {
+  const { m, show, fake, lastWrite } = await studio(t, { swapOnTrigger: false })
+  m.transitionTargetDB = -12.5
+  fake.delayMs = 50
+  await m.transition()
+  await advance(t, 60) // the play request is done, the lift is in flight
+  show('Scene A', 'Scene B')
+  await advance(t, 30000)
+  assert.equal(m.transitionTargetDB, 0)
+  assert.deepEqual(lastWrite('RTMP 2'), { inputName: 'RTMP 2', inputVolumeDb: -12.5 })
+})
+
+test('#22 a press ignored by the running guard leaves the target alone', async (t) => {
+  const { m } = await studio(t)
+  await m.transition()
+  await advance(t, 6000)
+  await m.setPreviewSourceVolume(-12.5)
+  assert.equal((await m.transition()).ignored, true)
+  assert.equal(m.transitionTargetDB, -12.5)
+  await advance(t, 6000)
+})
+
+test('#22 the status box is refreshed with the target the next transition will use', async (t) => {
+  const shown = []
+  const { m } = await studio(t, { onUpdate: (mgr) => shown.push(mgr.transitionTargetDB) })
+  m.transitionTargetDB = -12.5
+  await m.transition()
+  await advance(t, 11000)
+  assert.equal(shown.at(-1), 0)
+})
