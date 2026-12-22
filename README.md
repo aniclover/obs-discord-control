@@ -48,7 +48,7 @@ One switch blurs the program picture: a `Blur` button on the status box's scene 
 
 ### Copyright watch
 
-With `unison_cover_url` and `unison_cover_token` set (see `config.yaml.template`), the bot polls the URL every `cover_poll_secs` (default 5) with `Authorization: Bearer <token>`. The answer is `{cover, since, checkedAt, stale}`. `cover: true` calls the same blur switch (`auto`), and blur follows the program to each new scene while it stays true; `cover: false` switches it off. `stale: true` changes nothing and posts once per episode; a failed request (including a timeout after `cover_timeout_secs`, default 4, a non-2xx answer or a malformed one) keeps the state and posts once per outage. The post and log name only a status code or a fixed reason, never the request error text, which can echo the token. SIGTERM/SIGINT stop the poll loop before the process exits. At startup the bot never switches blur off unless the endpoint says `cover: false` and no manual state is saved for the current scene. `node fake-cover.cjs [port]` serves a fake endpoint (bearer `test-token`) for trying it by hand.
+With `unison_cover_url` and `unison_cover_token` set (see `config.yaml.template`), the bot polls the URL every `cover_poll_secs` (default 5) with `Authorization: Bearer <token>`. The answer is `{cover, since, checkedAt, stale}`. `cover: true` calls the same blur switch (`auto`), and blur follows the program to each new scene while it stays true; `cover: false` switches it off. `stale: true` changes nothing and posts once per episode; a failed request (including a timeout after `cover_timeout_secs`, default 4, a non-2xx answer or a malformed one) keeps the state and posts once per outage. The post and log name only a status code or a fixed reason, never the request error text, which can echo the token. `checkedAt` is repeated only if it is a timestamp. A `config.yaml` that does not parse stops the bot with the line and column only, not the parser's quote of the file. SIGTERM/SIGINT stop the poll loop before the process exits. At startup the bot never switches blur off unless the endpoint says `cover: false` and no manual state is saved for the current scene. `node fake-cover.cjs [port]` serves a fake endpoint (bearer `test-token`) for trying it by hand.
 
 Run `/obs blur_setup` once (not while streaming) to create the disabled filter on each listed source. It replies with scene items that have no bounding box; there the filter would shrink the picture instead of smearing it.
 
@@ -65,3 +65,13 @@ OBS_HUB_WS_ADDRESS=ws://<obs-host>:4455 OBS_HUB_WS_PASSWORD=... node hub-check-b
 ```
 
 Put a clip with visible detail in program. The check refuses while streaming or recording, records the program/preview scenes and every filter under `RTMP All`, runs setup, switches blur on and off (checking the filters, the scene name, the DSK scenes and a sharpness measure of the program scene: mean absolute neighbour difference), then removes the filters it created and restores everything it recorded, so the hub keeps no collection edit. One `PASS`/`FAIL` line per step; it ends with `RESULT: PASS (n/n steps)` and exits `0` only on a pass.
+
+### Hub check (`hub-check-cover.cjs`)
+
+Runs the cover watcher and the blur switch against a real OBS, polling a fake cover endpoint that the script serves itself on localhost (issue #9). It reuses `hub-check-blur.cjs` for the picture measure and the restore. No Discord token, no `config.yaml`, no real endpoint, no stream, no recording; it refuses while streaming or recording.
+
+```
+OBS_HUB_WS_ADDRESS=ws://<obs-host>:4455 OBS_HUB_WS_PASSWORD=... node hub-check-cover.cjs
+```
+
+Stop any running bot first (it would react to the same scene changes). Put a test pattern or other detailed clip in program, and have a second scene with a different `RTMP All` media source (the preview scene is tried first; `HUB_CHECK_SECOND_SCENE` names one). Optional: `HUB_CHECK_SHOT_DIR` saves `cover-off.png` and `cover-on.png` there; `HUB_CHECK_POLL_SECS` (default `5`), `HUB_CHECK_BLUR_RATIO` and `HUB_CHECK_RESTORE_TOLERANCE` as above. The check switches the program scene to the second scene and back, then restores the program and preview scenes and the `Blur` filters. An interrupted run (Ctrl-C) is not restored. Pass: `RESULT: PASS (16/16 steps)` and exit `0`.

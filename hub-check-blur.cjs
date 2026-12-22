@@ -370,7 +370,7 @@ async function runCheck(client, { env = process.env, log = console.log, stateFil
   }
 }
 
-async function main() {
+async function main(run = runCheck) {
   const address = process.env.OBS_HUB_WS_ADDRESS
   if (!address) {
     console.log('FAIL  configuration  — OBS_HUB_WS_ADDRESS is required (see README.md)')
@@ -386,7 +386,7 @@ async function main() {
   }
   let passed = false
   try {
-    passed = (await runCheck(client))?.passed === true
+    passed = (await run(client))?.passed === true
   } finally {
     try { await client.disconnect() } catch {}
   }
@@ -395,7 +395,8 @@ async function main() {
   setTimeout(() => process.exit(process.exitCode), 5000).unref()
 }
 
-module.exports = { runCheck, decodePng, sharpness, snapshotFilters, restoreState, findDskScenes }
+module.exports = { runCheck, decodePng, sharpness, snapshotFilters, restoreState, findDskScenes,
+  listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil, main, envNumber, BLUR_RATIO, RESTORE_TOLERANCE }
 
 if (require.main === module) {
   main()
