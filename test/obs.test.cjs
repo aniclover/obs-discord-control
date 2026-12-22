@@ -272,6 +272,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
 
       fake.emitEvent('InputVolumeChanged', { inputName: 'RTMP 1', inputVolumeDb: -3 })
       await waitFor(() => manager.programSources[0].dB === -3, { message: 'program dB' })
+      await new Promise((r) => setTimeout(r, 1100)) // let the debounced update for the two events above fire
 
       const seen = updates
       fake.emitEvent('InputVolumeChanged', { inputName: 'REC 1', inputVolumeDb: -1 })
@@ -889,25 +890,15 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       assert.equal(level('RTMP 1'), -100)
     })
 
-    it('a program change to an unrelated scene before the trigger is stopped the same way', async () => {
+    it('a program change to another scene before the trigger: nothing is lowered', async () => {
       const { failure } = await press()
       await fading()
       changeProgram('Scene C')
       const notice = await failure
       assert.equal(triggers(), 0)
-      await assertStopped(notice)
-      assert.match(notice, /program scene changed/)
-    })
-
-    it('a program that moves to a scene with the incoming source keeps that source up', async () => {
-      const { failure } = await press({ prepare: (obs) => { obs.scenes['Scene B2'] = [{ ...SRC('RTMP 2'), sceneItemId: 1 }] } })
-      await fading()
-      changeProgram('Scene B2')
-      const notice = await failure
-      assert.equal(triggers(), 0)
       assert.equal(level('RTMP 1'), -6)
-      assert.ok(level('RTMP 2') > -12, `RTMP 2 at ${level('RTMP 2')}`)
-      assert.match(notice, /RTMP 2 is in the scene now on program/)
+      assert.equal(level('RTMP 2'), -10)
+      assert.match(notice, /program scene changed.*RTMP 1 and RTMP 2 are both up/)
     })
 
     it('OBS switching to the incoming scene by itself: no trigger, and the crossfade finishes', async () => {
@@ -950,27 +941,8 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       const { failure } = await press()
       const notice = await failure
       assert.match(notice, /RTMP 1 \(synthetic restore refusal\)/)
-      assert.equal(level('RTMP 2'), -12)
+      assert.equal(level('RTMP 2'), -10, 'with the program level refused, the incoming source is not lowered')
       assert.equal((await press({ delaySecs: 0 })).ignored, false)
-    })
-
-    it('OBS switching to the incoming scene while the levels are put back leaves that source up', async () => {
-      fake.failRequest('TriggerStudioModeTransition', 506)
-      const call = fake.obs.call.bind(fake.obs)
-      let release
-      fake.obs.call = async (req, data) => {
-        if (req === 'SetInputVolume' && data.inputName === 'RTMP 1' && data.inputVolumeDb === -6) {
-          await new Promise((resolve) => { release = resolve })
-        }
-        return call(req, data)
-      }
-      const { failure } = await press()
-      await waitFor(() => release)
-      changeProgram('Scene B')
-      await waitFor(() => manager.programSceneName === 'Scene B')
-      release()
-      assert.match(await failure, /RTMP 2 is in the scene now on program/)
-      assert.ok(level('RTMP 2') > -12, `RTMP 2 at ${level('RTMP 2')}`)
     })
 
     it('a preview change after the trigger changes nothing', async () => {

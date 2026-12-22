@@ -357,7 +357,9 @@ for (const [changed, during, check] of [
     async ({ t, fake, lastWrite }) => {
       await advance(t, 14000)
       assert.equal(triggers(fake), 0)
+      // Program is another scene: nothing is lowered, both of the press's sources are up.
       assert.deepEqual(lastWrite('RTMP 1'), { inputName: 'RTMP 1', inputVolumeDb: -6 })
+      assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeDb: -12.5 })
       assert.equal(lastWrite('RTMP 2'), undefined)
     }],
   ['the fade time', ({ m }) => { m.transitionCrossfadeDurationSecs = 1 },
@@ -549,16 +551,6 @@ test('#25 nothing is answered, with a local clip coming in: the guard still clea
   m.transition().then(({ failure }) => failure.then(() => { cleared = true }))
   await advance(t, 16000)
   assert.equal(cleared, true)
-})
-
-test('#30 only the trigger goes unanswered: it counts as refused, and the levels are put back', async (t) => {
-  const { m, fake } = await studio(t, { swapOnTrigger: false })
-  unanswered(fake, (req) => req === 'TriggerStudioModeTransition')
-  const { failure } = await m.transition()
-  await advance(t, 16000)
-  assert.match(await failure, /^Transition stopped: OBS did not run the studio transition \(no answer/)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-  assert.equal(fake.inputs['RTMP 2'].volumeDb, -100)
 })
 
 test('#30 an unanswered trigger that did switch the picture leaves the crossfade to finish', async (t) => {

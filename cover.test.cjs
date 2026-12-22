@@ -640,6 +640,7 @@ const OUT_A = 'RTMP 1' // the outgoing scene's source
 async function botTransition(m, fake, { fadeSecs = 0.4, change = true } = {}) {
   m.transitionVisualDelaySecs = 0.01
   m.transitionCrossfadeDurationSecs = fadeSecs
+  m.previewSceneName = fake.preview // connecting() does not read the preview
   if (fadeSecs > 0) {
     m.programSources = [{ sourceName: 'RTMP 1', dB: -6 }]
     m.previewSources = [{ sourceName: 'RTMP 2', dB: -12 }]

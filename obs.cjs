@@ -16,6 +16,9 @@ const REQUEST_TIMEOUT_MS = 5000
 // (obs-websocket, docs/generated/protocol.md).
 const MAX_TRANSITION_DURATION_MS = 20000
 
+// A stopped transition waits no longer than this after its press for OBS to answer its level writes (#25).
+const STOP_DEADLINE_MS = 16000
+
 const NUDGE_DB = 0.5;
 
 // The lowest level a fade steps through. From there the fader goes to -inf.
@@ -106,6 +109,7 @@ module.exports.ObsManager = class {
   #botAwaitingEnd = false // the bot's own transition, from the press
   #obsTransitioning = false // OBS reported a transition that has started and not ended
   #botTransitions = 0
+  #programWatch = null // the running transition's look at program scene changes, once its trigger is due
 
   /**
    * Every request to OBS goes through here, so none stays pending: it is rejected when the connection closes
@@ -320,6 +324,7 @@ module.exports.ObsManager = class {
     if (scene !== this.programSceneName) {
       this.programSceneName = scene
       this.#programMoves++
+      this.#programWatch?.(scene)
     }
     this.#releaseLeftHold()
   }
@@ -377,8 +382,14 @@ module.exports.ObsManager = class {
     try {
       const read = this.#reads.program
       const cur = await this.#call('GetCurrentProgramScene')
-      // A scene event that arrived meanwhile is newer than this answer.
-      if (read === this.#reads.program) this.#onProgramScene(cur.currentProgramSceneName)
+      const scene = cur.currentProgramSceneName
+      // A scene event that arrived meanwhile is newer than this answer. A new name takes its sources with it:
+      // the side is not read until it has both.
+      if (read === this.#reads.program && scene !== this.programSceneName) {
+        this.#onProgramScene(scene)
+        this.#updateProgramScene(scene).then(() => this.#priorityUpdate(),
+          (err) => console.log('Program scene update failed: '+err))
+      }
     } catch (err) {
       console.log('Blur transition check failed: '+err)
       return
@@ -580,84 +591,71 @@ module.exports.ObsManager = class {
       previewScene: this.previewSceneName,
       programDB: this.programSources[0]?.dB,
       previewDB: this.previewSources[0]?.dB,
+      deadline: Date.now() + STOP_DEADLINE_MS,
       fadeMs: this.transitionCrossfadeDurationSecs * 1000,
       visualDelayMs: this.transitionVisualDelaySecs * 1000,
     }
 
+    // Crossfade audio in NUDGE_DB increments to the target over the fade time. Refused volume writes end up
+    // in `refused`, by source name; `written` holds the sources a write was sent for. Every request of the
+    // transition goes through `noted`, which counts the unanswered ones.
+    const stop = new AbortController()
+    const run = {
+      refused: new Map(), written: new Set(), unanswered: 0,
+      signal: AbortSignal.any([connection, stop.signal]),
+      noted: (request) => request.catch((err) => {
+        if (err?.unanswered) run.unanswered++
+        throw err
+      }),
+    }
+
     try {
       if (press.previewSource?.isLocal) {
-        await this.#playSource(press.previewSource.sourceName);
+        await run.noted(this.#playSource(press.previewSource.sourceName));
       }
     } catch (err) {
       console.log('Transition: could not start the preview source: '+err)
       press.playUnanswered = !!err?.unanswered
     }
 
-    // Crossfade audio in NUDGE_DB increments to the target over the fade time. Refused volume writes end up
-    // in `refused`, by source name; `written` holds the sources a write was sent for.
-    const stop = new AbortController()
-    const run = {refused: new Map(), written: new Set(), signal: AbortSignal.any([connection, stop.signal])}
     const crossfade = this.#crossfadeTransitionToTarget(press, run);
 
-    // Set by the trigger step: why the transition was stopped, or what to tell about a switch the bot did not make.
+    // Why the transition was stopped; the first reason counts. `lower`: the pair's program scene is known to be
+    // on air, so the levels can be put back. Otherwise nothing is lowered (#30).
     let stopped = null
     let note = null
-    const stopFades = (why) => {
-      stopped = why
+    const stopFades = (why, {lower = false} = {}) => {
+      stopped ??= {why, lower}
       stop.abort()
     }
-    // OBS has switched to the incoming scene without the bot: the audio must go on following the picture.
-    const switched = () => press.previewScene !== press.programScene && this.programSceneName === press.previewScene
 
     // Delay by the visual delay before triggering OBS transition
-    const trigger = sleep(press.visualDelayMs, connection).then(async () => {
-      if (connection.aborted) return
-      // The trigger switches to whatever is in preview now, so it is sent only if the pair is still the same.
-      const changed = this.programSceneName !== press.programScene ? 'program'
-        : this.previewSceneName !== press.previewScene ? 'preview' : null
-      if (changed) {
-        if (switched()) {
-          note = 'OBS had already switched to the incoming scene, so the bot did not trigger again. The audio crossfade went on.'
-        } else {
-          stopFades(`the ${changed} scene changed before the switch.`)
-        }
-        return
-      }
-      try {
-        // Again: an unrelated transition may have ended since the press.
-        this.#botAwaitingEnd = true
-        await this.#call('TriggerStudioModeTransition');
-        if (this.#transitionAdvanceEnabled) {
-          this.ttAdvance();
-        }
-      } catch (err) {
-        console.log('Transition: TriggerStudioModeTransition failed: '+err)
-        // An unanswered trigger may have gone through: the scene event tells.
-        if (connection.aborted || switched()) return
-        // With other requests unanswered too, restores would go unanswered as well, and OBS may still run what
-        // it has queued: leave the fades to their final writes (#25).
-        const silentObs = err?.unanswered &&
-          (press.playUnanswered || [...run.refused.values()].some((r) => r.err?.unanswered))
-        if (silentObs) {
-          note = 'OBS is not answering, so the bot does not know whether the picture switched. Check the picture and the levels.'
-          return
-        }
-        stopFades(`OBS did not run the studio transition (${err?.message ?? err}).`)
-      }
-    })
+    const trigger = sleep(press.visualDelayMs, connection)
+      .then(() => this.#triggerPair(press, run, connection, stopFades))
+      .then((said) => { note = said })
 
-    // However the fade ends, the next press is allowed again.
-    const failure = Promise.allSettled([crossfade, trigger]).then(async (results) => {
+    // However the fade ends, the next press is allowed again. A stop is acted on at once: the fades may have
+    // writes still out, and the deadline bounds the wait for them.
+    const rest = Promise.allSettled([crossfade, trigger]).then((results) => {
       for (const r of results) {
         if (r.status === 'rejected' && !stopped) console.log('Transition: crossfade failed: '+r.reason)
       }
-      let notice
+    })
+    const aborted = new Promise((resolve) => stop.signal.addEventListener('abort', resolve))
+    const failure = Promise.race([rest, aborted]).then(async () => {
+      let notice = null
       try {
-        // Only now, with both fades at rest, so no fade write follows a restore.
-        notice = stopped
-          ? `Transition stopped: ${stopped} ${await this.#restoreLevels(press, run.written, connection)}`
-          : [note, this.#refusedNotice(run.refused)].filter(Boolean).join(' ') || null
+        if (stopped && !connection.aborted) {
+          notice = `Transition stopped: ${stopped.why} ${await this.#settleLevels(stopped, press, run, rest, connection)}`
+        } else {
+          await rest
+          notice = [note, this.#refusedNotice(run.refused)].filter(Boolean).join(' ') || null
+        }
+        if (connection.aborted && (stopped || run.written.size > 0)) {
+          notice = 'The connection to OBS closed during the transition: the levels may be left partway through the fade. Check the picture and the levels.'
+        }
       } finally {
+        this.#programWatch = null
         this.#transitionRunning = false
       }
       this.#giveUpOnTransitionEnd().catch((err) => console.log('Blur transition check failed: '+err))
@@ -668,54 +666,143 @@ module.exports.ObsManager = class {
   }
 
   /**
-   * If the program has moved off the pair's scene, lowering the incoming source could silence the scene now on air.
-   * Returns why its level has to stay, or null.
+   * The trigger switches to whatever is in preview, so it is sent only if OBS still has the pair of the press.
+   * Returns a note for the presser, or null.
    */
-  async #keepIncoming(sourceName, pairProgramScene) {
-    for (;;) {
-      const scene = this.programSceneName
-      if (scene === pairProgramScene) return null
-      try {
-        const {sceneItems} = await this.#call('GetSceneItemList', {sceneName: scene})
-        if (scene !== this.programSceneName) continue // moved again while OBS answered
-        return sceneItems.some((item) => item.sourceName === sourceName)
-          ? `${sourceName} is in the scene now on program, so its level was not lowered.`
-          : null
-      } catch (err) {
-        console.log('Transition: could not read the program scene: '+err)
-        return `The new program scene could not be read, so the level of ${sourceName} was not lowered.`
+  async #triggerPair(press, run, connection, stopFades) {
+    if (connection.aborted) return null
+    // Ask OBS: a scene event may still be on its way.
+    const [program, preview] = await Promise.allSettled([
+      run.noted(this.#call('GetCurrentProgramScene')),
+      run.noted(this.#call('GetCurrentPreviewScene')),
+    ])
+    if (connection.aborted) return null
+    // No await from here to the trigger.
+    const asked = program.value?.currentProgramSceneName
+    const pairDiffers = press.previewScene !== press.programScene
+    // OBS has taken the incoming scene without the bot: the audio must go on following the picture.
+    const switched = () => pairDiffers && this.programSceneName === press.previewScene
+    const onAir = () => this.programSceneName === press.programScene
+    // From here on, a program that lands anywhere but on the incoming scene stops the transition.
+    const watch = () => {
+      this.#programWatch = (scene) => {
+        if (scene !== press.previewScene) stopFades('the program scene changed during the transition.')
       }
     }
+
+    if (switched() || (pairDiffers && asked === press.previewScene)) {
+      watch()
+      return 'OBS had already switched to the incoming scene, so the bot did not trigger again. The audio crossfade went on.'
+    }
+    if (preview.reason?.unanswered || program.status === 'rejected') {
+      stopFades('the bot could not ask OBS which scenes are up.')
+    } else if (asked !== press.programScene || !onAir()) {
+      stopFades('the program scene changed before the switch.')
+    } else if (preview.status === 'rejected') {
+      stopFades(`OBS rejected reading the preview scene (${preview.reason?.message ?? preview.reason}).`, {lower: true})
+    } else if (preview.value.currentPreviewSceneName !== press.previewScene || this.previewSceneName !== press.previewScene) {
+      stopFades('the preview scene changed before the switch.', {lower: true})
+    } else {
+      watch()
+      try {
+        // Again: an unrelated transition may have ended since the press.
+        this.#botAwaitingEnd = true
+        await run.noted(this.#call('TriggerStudioModeTransition'));
+        if (this.#transitionAdvanceEnabled) {
+          this.ttAdvance();
+        }
+      } catch (err) {
+        console.log('Transition: TriggerStudioModeTransition failed: '+err)
+        if (connection.aborted || switched()) return null
+        if (err?.unanswered) {
+          // OBS may still run it later.
+          stopFades('OBS did not answer the studio transition, so the picture may or may not switch.')
+        } else {
+          stopFades(`OBS rejected the studio transition (${err?.message ?? err}).`, {lower: onAir()})
+        }
+      }
+    }
+    return null
   }
 
   /**
-   * After a stop: put the sources the fades wrote back to their levels from before the press.
-   * Returns what to tell the operator.
+   * The level writes of a stopped transition, on the press's connection only. With the pair's program scene on
+   * air, both sources go back to their levels from before the press, the incoming one only once OBS has accepted
+   * the program's and no request of the transition is unanswered. In every other case nothing is lowered: the
+   * program source is raised to its old level and the incoming one to the target. Returns what to tell the operator.
    */
-  async #restoreLevels({programSource, previewSource, programScene, programDB, previewDB}, written, connection) {
-    const failed = []
-    const restore = async (source, dB) => {
-      if (!source || !written.has(source)) return
+  async #settleLevels(stopped, press, run, rest, connection) {
+    const {programSource, previewSource, programScene, programDB, previewDB, targetDB, deadline} = press
+    const inTime = async (promise) => {
+      const done = new AbortController()
+      const late = sleep(Math.max(0, deadline - Date.now()), AbortSignal.any([connection, done.signal]))
       try {
-        connection.throwIfAborted()
-        if (dB <= SILENT_DB) await this.#silence(source.sourceName)
-        else await this.#changeDB(source.sourceName, dB)
-        source.dB = dB
-      } catch (err) {
-        console.log(`Transition: could not restore the level of ${source.sourceName}: ${err}`)
-        failed.push(`${source.sourceName} (${err?.message ?? err})`)
+        return await Promise.race([promise, late])
+      } finally {
+        done.abort()
       }
     }
-    // The program first: it is the one that was on air.
-    await restore(programSource, programDB)
-    // Looked at only now, so that no await lies between it and the write that lowers the incoming source.
-    const keepIncoming = written.has(previewSource) ? await this.#keepIncoming(previewSource.sourceName, programScene) : null
-    if (!keepIncoming) await restore(previewSource, previewDB)
+    const asked = new Map() // source name -> the level last sent
+    const failed = new Map() // source name -> why its level is not known to be set
+    // True once OBS has accepted the level.
+    const set = async (source, dB) => {
+      if (connection.aborted) return false
+      const name = source.sourceName
+      asked.set(name, dB)
+      failed.set(name, 'no answer from OBS')
+      try {
+        await run.noted(dB <= SILENT_DB ? this.#silence(name) : this.#changeDB(name, dB))
+        source.dB = dB
+        failed.delete(name)
+        return true
+      } catch (err) {
+        console.log(`Transition: could not set the level of ${name}: ${err}`)
+        failed.set(name, err?.message ?? err)
+        return false
+      }
+    }
 
-    const levels = failed.length > 0
-      ? `OBS rejected restoring the level of ${failed.join(' and ')}. Check the level.`
-      : keepIncoming ? 'Check the levels.' : 'The levels are as they were before the press.'
-    return [keepIncoming, levels].filter(Boolean).join(' ')
+    // Outside: obs-websocket handles each message on its own thread-pool thread (WebSocketServer::onMessage), so
+    // a fade write still out could run after a level write sent now. Wait for the fades' answers first.
+    await inTime(rest)
+
+    if (stopped.lower) {
+      // The program first: it is the one that is on air.
+      const accepted = !run.written.has(programSource) || await inTime(set(programSource, programDB))
+      const onAir = () => this.programSceneName === programScene
+      if (!connection.aborted && accepted && run.unanswered === 0 && onAir()) {
+        if (run.written.has(previewSource)) await inTime(set(previewSource, previewDB))
+        // One look: OBS may have left the pair's program scene while the levels were put back.
+        if (connection.aborted) return ''
+        try {
+          const now = await inTime(run.noted(this.#call('GetCurrentProgramScene')))
+          if (now?.currentProgramSceneName === programScene && onAir()) {
+            return failed.size === 0 ? 'The levels are back to what they were before the press.' : this.#levelsNotice(failed, [])
+          }
+        } catch (err) {
+          console.log('Transition: could not read the program scene: '+err)
+        }
+      }
+    }
+
+    // By name, the higher level winning: the two scenes may share a source.
+    const wanted = new Map()
+    for (const [source, dB] of [[programSource, programDB], [previewSource, targetDB]]) {
+      if (source && !(wanted.get(source.sourceName)?.dB >= dB)) wanted.set(source.sourceName, {source, dB})
+    }
+    // All at once, each only once.
+    await inTime(Promise.all([...wanted.values()]
+      .filter(({source, dB}) => !(source.dB > dB) && asked.get(source.sourceName) !== dB)
+      .map(({source, dB}) => set(source, dB))))
+    return this.#levelsNotice(failed, [...wanted.keys()].filter((name) => !failed.has(name)))
+  }
+
+  #levelsNotice(failed, up) {
+    const said = []
+    if (failed.size > 0) said.push(`OBS did not take a level write for ${[...failed].map(([name, why]) => `${name} (${why})`).join(' and ')}.`)
+    if (up.length > 0) said.push(`${up.join(' and ')} ${up.length > 1 ? 'are both' : 'is'} up.`)
+    said.push('Check the picture and the levels.')
+    return said.join(' ')
   }
 
   async ttAdvance() {
@@ -783,11 +870,11 @@ module.exports.ObsManager = class {
   // A volume write of the transition. A write OBS refuses is noted and not retried, and the transition goes on.
   // Once the transition is stopped or its connection has closed it throws, which stops that fade.
   // Returns 'ok', 'refused' or 'unanswered'.
-  async #transitionWrite(source, {refused, written, signal}, write, {silencing = false} = {}) {
+  async #transitionWrite(source, {refused, written, signal, noted}, write, {silencing = false} = {}) {
     signal.throwIfAborted()
     written.add(source)
     try {
-      await write()
+      await noted(write())
       return 'ok'
     } catch (err) {
       signal.throwIfAborted()
@@ -803,7 +890,7 @@ module.exports.ObsManager = class {
     // OBS mute silences nothing on the stream (#4) and only hides the meter: clear one someone set.
     if (previewSource.muted) {
       run.signal.throwIfAborted()
-      await this.#setMute(previewSource.sourceName, false)
+      await run.noted(this.#setMute(previewSource.sourceName, false))
       previewSource.muted = false
     }
 
