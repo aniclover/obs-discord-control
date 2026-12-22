@@ -14,6 +14,7 @@ const path = require('node:path')
 const { ObsManager } = require('./obs.cjs')
 const { CoverWatcher } = require('./cover.cjs')
 const { FakeCover } = require('./fake-cover.cjs')
+const { addBlurFilters } = require('./hub-check-filters.cjs')
 const {
   snapshotFilters, restoreState, listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil,
   main, envNumber, BLUR_RATIO, RESTORE_TOLERANCE
@@ -147,8 +148,8 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     manager.isConnected = true
     manager.programSceneName = scenes.program
 
-    const setup = await manager.blurSetup()
-    reportedCreated = setup.created ?? []
+    const setup = await addBlurFilters(bot.botClient, sources)
+    reportedCreated = setup.created
     const afterSetup = await snapshotFilters(client, sources)
     const missing = sources.filter((s) => !afterSetup.get(s).has('Blur'))
     if (!check('every source has the Blur filter', !setup.refused && missing.length === 0,

@@ -39,7 +39,6 @@ function stubObs() {
     blurResult: { on: true, missing: [] },
     muteResult: { sourceName: 'RTMP 2' },
     unmuteResult: { sourceName: 'RTMP 2', movedTo: -12.5, currentDB: -12.5, muteCleared: false },
-    blurSetupResult: { created: ['RTMP 1'], noBounds: [] },
     scenesToReturn: [{ sceneName: 'Scene A' }, { sceneName: 'Scene B' }],
     async fetchSceneList() {
       calls.push(['fetchSceneList'])
@@ -48,7 +47,6 @@ function stubObs() {
   }
   obs.toggleBlur = async () => { calls.push(['toggleBlur']); return obs.blurResult }
   obs.setBlur = async (on) => { calls.push(['setBlur', on]); return obs.blurResult }
-  obs.blurSetup = async () => { calls.push(['blurSetup']); return obs.blurSetupResult }
   obs.mutePreviewSource = async () => { calls.push(['mutePreviewSource']); return obs.muteResult }
   obs.unmutePreviewSource = async () => { calls.push(['unmutePreviewSource']); return obs.unmuteResult }
   obs.transition = async () => { calls.push(['transition']); return obs.transitionResult ?? { ignored: false } }
@@ -98,7 +96,7 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.equal(init.body.length, 1)
       const def = init.body[0].toJSON()
       assert.equal(def.name, 'obs')
-      assert.deepEqual(def.options.map((o) => o.name), ['reboot', 'status', 'list_scenes', 'blur', 'blur_setup', 'target_volume', 'preview_volume', 'mute_preview'])
+      assert.deepEqual(def.options.map((o) => o.name), ['reboot', 'status', 'list_scenes', 'blur', 'target_volume', 'preview_volume', 'mute_preview'])
     })
 
     it('survives command registration failing', async () => {
@@ -386,21 +384,13 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.deepEqual(on.of('reply').map((c) => c.args[0]), [{ content: 'Blur: on', ephemeral: true }])
       assert.deepEqual(channel.of('send').at(-1).args[0], { content: 'Synthetic User turned blur on.', allowedMentions: { parse: [] } })
 
-      obs.blurResult = { on: false, missing: ['REC 1'] }
+      obs.blurResult = { on: false, missing: ['RTMP 2', 'REC 1'] }
       manager.interact(slashInteraction('blur', { state: 'off' }))
       await waitFor(() => channel.of('send').length === sends + 2, { message: 'blur off post' })
       assert.deepEqual(obs.calls.at(-1), ['setBlur', false])
-      assert.match(channel.of('send').at(-1).args[0].content, /turned blur off\. No Blur filter on: REC 1/)
-    })
-
-    it('blur_setup replies with what was created', async () => {
-      await readyManager()
-      const cmd = slashInteraction('blur_setup')
-      manager.interact(cmd)
-      await waitFor(() => cmd.of('editReply').length === 1, { message: 'blur_setup reply' })
-      assert.equal(cmd.of('deferReply').length, 1)
-      assert.deepEqual(obs.calls, [['blurSetup']])
-      assert.match(cmd.of('editReply')[0].args[0].content, /Blur filter created on: RTMP 1\./)
+      const content = channel.of('send').at(-1).args[0].content
+      assert.equal(content, 'Synthetic User turned blur off. The scene collection lacks the Blur filter on: RTMP 2, REC 1.')
+      assert.doesNotMatch(content, /blur_setup/)
     })
 
     it('list_scenes fetches the scene list from OBS and replies', async () => {

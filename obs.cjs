@@ -2,7 +2,6 @@ const OBSWebSocket = require('obs-websocket-js').default
 const fs = require('fs')
 
 const BLUR_FILTER_NAME = 'Blur'
-const BLUR_FILTER_KIND = 'scale_filter'
 const RTMP_ALL_SCENE = 'RTMP All'
 const OBS_RESOURCE_NOT_FOUND = 600
 
@@ -73,7 +72,6 @@ module.exports.ObsManager = class {
   coverState = null // last fresh endpoint answer: true | false | null (none yet)
   #awaitingReconcile = false // set from connect until reconcileBlur finishes: auto must not act on a stale state
   #unreconciled = false // connected without an endpoint answer: the first answer re-checks every filter
-  #blurResolution = '96x54'
   #blurStateFile = 'blur-state.json'
   #blurInFlight = null
   #blurInFlightTarget = null
@@ -371,45 +369,6 @@ module.exports.ObsManager = class {
     // Startup re-checks every filter, even when memory already agrees.
     const target = this.#autoTarget()
     if (target !== null) await this.setBlur(target, 'auto')
-  }
-
-  /**
-   * Create the Blur filter (disabled) on each listed source that lacks it.
-   * Refuses while streaming. Reports scene items without a bounding box.
-   */
-  async blurSetup() {
-    if (!this.isConnected) return {refused: 'OBS is not connected.'}
-    const status = await this.obs.call('GetStreamStatus')
-    if (status.outputActive) return {refused: 'Refusing while the stream is active.'}
-
-    const listed = await this.#listBlurSources()
-    const created = []
-    for (const name of listed) {
-      const list = await this.obs.call('GetSourceFilterList', {sourceName: name})
-      if (list.filters.some(f => f.filterName === BLUR_FILTER_NAME)) continue
-      await this.obs.call('CreateSourceFilter', {
-        sourceName: name,
-        filterName: BLUR_FILTER_NAME,
-        filterKind: BLUR_FILTER_KIND,
-        filterSettings: {resolution: this.#blurResolution, sampling: 'bilinear'}
-      })
-      await this.obs.call('SetSourceFilterEnabled', {sourceName: name, filterName: BLUR_FILTER_NAME, filterEnabled: false})
-      created.push(name)
-    }
-
-    const noBounds = []
-    const listedSet = new Set(listed)
-    const scenes = await this.fetchSceneList()
-    for (const scene of scenes) {
-      if (scene.sceneName === RTMP_ALL_SCENE) continue
-      const resp = await this.obs.call('GetSceneItemList', {sceneName: scene.sceneName})
-      for (const item of resp.sceneItems) {
-        if (listedSet.has(item.sourceName) && item.sceneItemTransform?.boundsType === 'OBS_BOUNDS_NONE') {
-          noBounds.push({scene: scene.sceneName, source: item.sourceName})
-        }
-      }
-    }
-    return {created, noBounds}
   }
 
   async fetchSceneList() {
@@ -792,9 +751,6 @@ module.exports.ObsManager = class {
     this.#reconnectIntervalMs = options.reconnectIntervalMs ?? RECONNECT_INTERVAL_MS
     // options.client / options.autoConnect exist so tests can inject a fake OBS client
     if (options.client) this.obs = options.client
-    const blurWidth = nconf.get('blur_width') || 96
-    const blurHeight = nconf.get('blur_height') || 54
-    this.#blurResolution = `${blurWidth}x${blurHeight}`
     this.#blurStateFile = nconf.get('blur_state_file') || 'blur-state.json'
     this.obsAddress = nconf.get('obs_hub_ws_address')
     this.obsPassword = nconf.get('obs_hub_ws_password')

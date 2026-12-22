@@ -29,10 +29,6 @@ const commands = [
             .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }, { name: 'auto', value: 'auto' })))
     .addSubcommand(subcommand =>
       subcommand
-        .setName('blur_setup')
-        .setDescription('Create the Blur filter on each media source that lacks it (not while streaming)'))
-    .addSubcommand(subcommand =>
-      subcommand
         .setName('target_volume')
         .setDescription('Set transition target volume')
         .addNumberOption(option =>
@@ -283,38 +279,13 @@ module.exports.CommandManager = class {
         ? `${this.#who(interaction)} set blur to auto (now ${this.obs.blurOn ? 'on' : 'off'}).`
         : `${this.#who(interaction)} turned blur ${result.on ? 'on' : 'off'}.`
       if (result?.missing?.length > 0) {
-        text += ` No Blur filter on: ${result.missing.join(', ')} (run /obs blur_setup).`
+        text += ` The scene collection lacks the Blur filter on: ${result.missing.join(', ')}.`
       }
       await this.#post(text)
     } catch (err) {
       console.log('Blur failed: '+err)
       await this.#post(`${this.#who(interaction)} tried to turn blur ${on === null ? 'on/off' : on === 'auto' ? 'auto' : on ? 'on' : 'off'}, but the switch failed (blur is ${this.obs.blurOn ? 'on' : 'off'}): ${err.message}`).catch(() => {})
     }
-  }
-
-  /**
-   * @param {Interaction} interaction
-   */
-  async #blurSetup(interaction) {
-    await interaction.deferReply();
-    let text;
-    try {
-      const r = await this.obs.blurSetup();
-      if (r.refused) {
-        text = r.refused;
-      } else {
-        text = `Blur filter created on: ${r.created.length ? r.created.join(', ') : 'none (all sources already had it)'}.`;
-        if (r.noBounds.length > 0) {
-          text += `\nScene items without a bounding box (blur would shrink these, not smear them):\n`
-            + r.noBounds.map(i => `- ${i.scene} / ${i.source}`).join('\n');
-        } else {
-          text += '\nEvery scene item of these sources has a bounding box.';
-        }
-      }
-    } catch (err) {
-      text = 'blur_setup failed: '+err;
-    }
-    await interaction.editReply({ content: text.slice(0, 1900), allowedMentions: { parse: [] } });
   }
 
   /**
@@ -413,9 +384,6 @@ module.exports.CommandManager = class {
             const state = interaction.options.getString('state')
             this.#blur(interaction, state === 'auto' ? 'auto' : state === 'on');
           }
-          break;
-        case "blur_setup":
-          this.#blurSetup(interaction);
           break;
         case "target_volume":
           let db_target = interaction.options.getNumber('db')
