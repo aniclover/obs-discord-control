@@ -16,8 +16,9 @@ const REQUEST_TIMEOUT_MS = 5000
 // (obs-websocket, docs/generated/protocol.md).
 const MAX_TRANSITION_DURATION_MS = 20000
 
-// A stopped transition waits no longer than this after its press for OBS to answer its level writes (#25).
-const STOP_DEADLINE_MS = 16000
+// A stopped transition waits no longer than this after its press for OBS to answer its level writes: the guard's
+// bound when requests go unanswered (#25, #30).
+const STOP_DEADLINE_MS = 21000
 
 const NUDGE_DB = 0.5;
 
@@ -109,7 +110,6 @@ module.exports.ObsManager = class {
   #botAwaitingEnd = false // the bot's own transition, from the press
   #obsTransitioning = false // OBS reported a transition that has started and not ended
   #botTransitions = 0
-  #programWatch = null // the running transition's look at program scene changes, once its trigger is due
 
   /**
    * Every request to OBS goes through here, so none stays pending: it is rejected when the connection closes
@@ -324,7 +324,6 @@ module.exports.ObsManager = class {
     if (scene !== this.programSceneName) {
       this.programSceneName = scene
       this.#programMoves++
-      this.#programWatch?.(scene)
     }
     this.#releaseLeftHold()
   }
@@ -634,28 +633,29 @@ module.exports.ObsManager = class {
       .then(() => this.#triggerPair(press, run, connection, stopFades))
       .then((said) => { note = said })
 
-    // However the fade ends, the next press is allowed again. A stop is acted on at once: the fades may have
-    // writes still out, and the deadline bounds the wait for them.
+    // However the fade ends, the next press is allowed again. Only the trigger step stops a transition: a stop is
+    // acted on without waiting for the fades, which may have writes still out; the deadline bounds that wait.
     const rest = Promise.allSettled([crossfade, trigger]).then((results) => {
       for (const r of results) {
         if (r.status === 'rejected' && !stopped) console.log('Transition: crossfade failed: '+r.reason)
       }
     })
-    const aborted = new Promise((resolve) => stop.signal.addEventListener('abort', resolve))
-    const failure = Promise.race([rest, aborted]).then(async () => {
+    const failure = trigger.catch(() => {}).then(async () => {
       let notice = null
       try {
+        if (!stopped) {
+          await rest
+          stopped = await this.#lookAtProgram(press, connection)
+        }
         if (stopped && !connection.aborted) {
           notice = `Transition stopped: ${stopped.why} ${await this.#settleLevels(stopped, press, run, rest, connection)}`
         } else {
-          await rest
           notice = [note, this.#refusedNotice(run.refused)].filter(Boolean).join(' ') || null
         }
         if (connection.aborted && (stopped || run.written.size > 0)) {
           notice = 'The connection to OBS closed during the transition: the levels may be left partway through the fade. Check the picture and the levels.'
         }
       } finally {
-        this.#programWatch = null
         this.#transitionRunning = false
       }
       this.#giveUpOnTransitionEnd().catch((err) => console.log('Blur transition check failed: '+err))
@@ -683,15 +683,7 @@ module.exports.ObsManager = class {
     // OBS has taken the incoming scene without the bot: the audio must go on following the picture.
     const switched = () => pairDiffers && this.programSceneName === press.previewScene
     const onAir = () => this.programSceneName === press.programScene
-    // From here on, a program that lands anywhere but on the incoming scene stops the transition.
-    const watch = () => {
-      this.#programWatch = (scene) => {
-        if (scene !== press.previewScene) stopFades('the program scene changed during the transition.')
-      }
-    }
-
     if (switched() || (pairDiffers && asked === press.previewScene)) {
-      watch()
       return 'OBS had already switched to the incoming scene, so the bot did not trigger again. The audio crossfade went on.'
     }
     if (preview.reason?.unanswered || program.status === 'rejected') {
@@ -703,7 +695,6 @@ module.exports.ObsManager = class {
     } else if (preview.value.currentPreviewSceneName !== press.previewScene || this.previewSceneName !== press.previewScene) {
       stopFades('the preview scene changed before the switch.', {lower: true})
     } else {
-      watch()
       try {
         // Again: an unrelated transition may have ended since the press.
         this.#botAwaitingEnd = true
@@ -723,6 +714,21 @@ module.exports.ObsManager = class {
       }
     }
     return null
+  }
+
+  /**
+   * Once the writes of an unstopped transition are done: the program must be on the incoming scene, whatever the
+   * bot was told on the way. Returns null if it is, otherwise the reason to stop with nothing lowered (#30).
+   */
+  async #lookAtProgram(press, connection) {
+    if (connection.aborted || press.programScene === press.previewScene) return null
+    try {
+      const {currentProgramSceneName} = await this.#call('GetCurrentProgramScene')
+      return currentProgramSceneName === press.previewScene ? null : {why: 'the program is not on the incoming scene.'}
+    } catch (err) {
+      console.log('Transition: could not read the program scene: '+err)
+      return {why: 'the bot could not ask OBS which scene is on program.'}
+    }
   }
 
   /**

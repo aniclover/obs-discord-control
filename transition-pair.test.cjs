@@ -153,7 +153,7 @@ const rows = {
     await s.advance(8000)
     await ends(s, { levels: BOTH_UP, notice: /preview scene changed.*RTMP 1 and RTMP 2 are both up/, triggered: 0 })
   },
-  'table 4, both raises are sent without waiting for each other, and the guard clears at 16 s': async (s) => {
+  'table 4, both raises are sent without waiting for each other, and the guard clears by 21 s': async (s) => {
     await s.press()
     await s.advance(2000)
     s.program('Scene C')
@@ -193,6 +193,62 @@ const rows = {
     assert.equal(s.level('RTMP 1'), -6, 'the second stop put the level back after its own fade')
   },
 
+  'end look, a normal crossfade: one more read and no more writes': async (s) => {
+    await s.press()
+    await s.advance(16000)
+    const names = s.sent.map(([r]) => r)
+    const after = names.slice(names.indexOf('TriggerStudioModeTransition') + 1)
+    assert.equal(after.filter((r) => r === 'GetCurrentProgramScene').length, 1)
+    const look = after.indexOf('GetCurrentProgramScene')
+    assert.ok(look > after.lastIndexOf('SetInputVolume'), 'the look follows the last fade write')
+    await ends(s, { levels: FINISHED, notice: null, triggered: 1 })
+  },
+  'end look, program and preview were the same scene: no look': async (s) => {
+    s.preview('Scene A')
+    await s.advance(10)
+    await s.press()
+    await s.advance(16000)
+    const names = s.sent.map(([r]) => r)
+    assert.deepEqual(names.slice(names.indexOf('TriggerStudioModeTransition') + 1).filter((r) => r === 'GetCurrentProgramScene'), [])
+  },
+  ...Object.fromEntries([['refused', 'refuse'], ['unanswered', 'lose']].map(([how, act]) =>
+    [`end look, the program read is ${how}: nothing is lowered, both are raised`, async (s) => {
+      await s.press()
+      await s.advance(6000)
+      s[act]((req) => req === 'GetCurrentProgramScene')
+      await s.advance(11000)
+      await ends(s, { levels: BOTH_UP, notice: /could not ask OBS which scene is on program.*both up/, triggered: 1 })
+    }])),
+  'round 2 finding 1, a stale takeover answer after a cut back: the scene on air is up': async (s) => {
+    await s.press()
+    await s.advance(2000)
+    s.program('Scene B')
+    let answer
+    s.hooks.push({ match: (req) => req === 'GetCurrentPreviewScene', run: async (send, remove) => {
+      remove()
+      await new Promise((resolve) => { answer = resolve })
+      return send()
+    } })
+    await s.advance(3100)
+    s.program('Scene A') // after OBS answered the program read, before the preview reply
+    answer()
+    await s.advance(12000)
+    await ends(s, { levels: BOTH_UP, notice: /not on the incoming scene.*both up/, triggered: 0 })
+  },
+  'round 2 finding 4, the trigger lands elsewhere after the fades, its event after the reply': async (s) => {
+    const read = s.hold((req) => req === 'GetCurrentPreviewScene')
+    const sent = s.hold(trigger)
+    await s.press()
+    await s.advance(8000)
+    await read.release()
+    await s.advance(3000)
+    s.fake.preview = 'Scene C' // edited after the trigger was sent
+    await sent.release()
+    await s.advance(100)
+    s.program('Scene C')
+    await s.advance(100)
+    await ends(s, { levels: BOTH_UP, notice: /not on the incoming scene.*both up/, triggered: 1 })
+  },
   'finding 1, the trigger reaches OBS after the time limit: the incoming source stays up': async (s) => {
     const held = s.hold(trigger)
     await s.press()
@@ -241,14 +297,14 @@ const rows = {
     await s.advance(100)
     await ends(s, { levels: BOTH_UP, notice: /both up/ })
   },
-  'finding 3, OBS stops answering from the play request on: nothing lowered, the guard is free at 16 s': async (s) => {
+  'finding 3, OBS stops answering from the play request on: nothing lowered, the guard is free at 21 s': async (s) => {
     s.preview('Scene C')
     await s.advance(10)
     s.lose(() => true)
     const pressed = s.press() // waits on the play request
     await s.advance(6000)
     s.preview('Scene B')
-    await s.advance(10000)
+    await s.advance(15000)
     await pressed
     await s.advance(0)
     assert.equal(s.settled, true)
@@ -334,8 +390,8 @@ const rows = {
     s.fake.preview = 'Scene C'
     await held.release()
     s.program('Scene C')
-    await s.advance(100)
-    await ends(s, { levels: BOTH_UP, notice: /program scene changed.*both up/, triggered: 1 })
+    await s.advance(6000)
+    await ends(s, { levels: BOTH_UP, notice: /not on the incoming scene.*both up/, triggered: 1 })
   },
 }
 
