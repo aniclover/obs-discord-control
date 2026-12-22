@@ -234,12 +234,15 @@ module.exports.CommandManager = class {
       programSourcesString = this.obs.programSources.map(s=>s.status).join('\n')
     }
 
+    const timetable = this.obs.timetableStatus
+    const timetableLine = timetable === undefined ? '' : `\nTimetable: \`${timetable ?? 'N/A'}\``
+
     statusEmbed.setFooter({ text: `Last updated: ${this.#timestamp()}` });
     statusEmbed.setFields(
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'} (${this.obs.blurSource})\`` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'} (${this.obs.blurSource})\`${timetableLine}` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
@@ -456,6 +459,7 @@ module.exports.CommandManager = class {
           case "status":
         default:
           interaction.reply("Creating new status box...");
+          this.obs.refreshTimetable?.();
           this.#newStatusBox();  
       }
     }  
@@ -530,7 +534,11 @@ module.exports.CommandManager = class {
       })();
     }
 
-    this.#statusInterval = setInterval(() => { this.#updateStatusTick() }, options.statusIntervalMs ?? STATUSBOX_UPDATE_INTERVAL_MS);
+    this.#statusInterval = setInterval(() => {
+      // Not awaited: a changed timetable line redraws the box by itself.
+      this.obs.refreshTimetable?.()
+      this.#updateStatusTick()
+    }, options.statusIntervalMs ?? STATUSBOX_UPDATE_INTERVAL_MS);
   }
 
   /** Stops the status refresh timer. Used by tests; the bot itself never calls it. */

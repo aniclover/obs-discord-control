@@ -31,6 +31,34 @@ const MAX_TRANSITION_DURATION_MS = 20000
 // bound when requests go unanswered (#25, #30).
 const STOP_DEADLINE_MS = 21000
 
+// The timetable row (#32). After the key, the movement is given its time, then the position is read this far
+// apart until two reads agree, for at most the settle limit.
+const TT_MOVE_MS = 1000 // default of timetable_move_ms
+const TT_READ_APART_MS = 100
+const TT_SETTLE_LIMIT_MS = 3000
+const TT_SAME_POSITION = 0.5 // two reads this close agree
+const TT_ROW_TOLERANCE = 0.25 // in rows
+
+/** The optional timetable row settings, or null: without the four tt_row_* ones the row is not read or shown. */
+function timetableSettings(nconf) {
+  const [scene, item, firstOffset, height] = ['scene', 'item', 'first_offset', 'height'].map((k) => nconf.get(`tt_row_${k}`))
+  if ([scene, item, firstOffset, height].every((v) => v === undefined)) return null
+  if (!scene || !item || !Number.isFinite(firstOffset) || !Number.isFinite(height) || height === 0) {
+    console.log('Timetable row not shown: it needs tt_row_scene, tt_row_item, tt_row_first_offset and a non-zero tt_row_height.')
+    return null
+  }
+  const move = nconf.get('timetable_move_ms')
+  const moveMs = Number.isFinite(move) && move >= 0 ? move : TT_MOVE_MS
+  return {scene: String(scene), item: String(item), firstOffset, height, moveMs}
+}
+
+/** What the status box says for a position. A position between rows is never rounded into one. */
+function describePosition(position, {firstOffset, height}) {
+  const rows = (position - firstOffset) / height
+  const row = 1 + Math.round(rows)
+  return row >= 1 && Math.abs(rows - Math.round(rows)) <= TT_ROW_TOLERANCE ? `row ${row}` : 'not on a row'
+}
+
 const NUDGE_DB = 0.5;
 
 // The lowest level a fade steps through. From there the fader goes to -inf.
@@ -91,6 +119,10 @@ module.exports.ObsManager = class {
   #lastPriorityUpdateTS = 0
   #ttTransitionDirection = "none"
   #transitionAdvanceEnabled = true
+  #ttSettings = null
+  #ttStatus = null // what the last read said; null while unknown
+  #ttReads = 0 // reads started: a newer one voids the older
+  #ttReading = false
   #reconnectIntervalMs = RECONNECT_INTERVAL_MS
   #closed = false
   #requestTimeoutMs = REQUEST_TIMEOUT_MS
@@ -853,7 +885,73 @@ module.exports.ObsManager = class {
     if (!this.isConnected) return 'OBS is not connected.'
     const direction = directions[this.#ttTransitionDirection]
     if (!direction) return 'there is no timetable direction configured (tt_transition_direction).'
-    return this.#outcome(this.#timetable(direction), TIMETABLE_UNKNOWN)
+    const sent = this.#timetable(direction)
+    // Arrows and transitions alike. Not awaited: neither waits for the movement.
+    this.#readTimetable(sent)
+    return this.#outcome(sent, TIMETABLE_UNKNOWN)
+  }
+
+  /** Where the timetable stands, in words: undefined when not configured, null while unknown. */
+  get timetableStatus() {
+    return this.#ttSettings ? this.#ttStatus : undefined
+  }
+
+  /** For the status refresh: one read, which picks up a move made outside the bot. */
+  refreshTimetable() {
+    if (this.isConnected && !this.#ttReading) this.#readTimetable()
+  }
+
+  /**
+   * Read where the timetable stands. `key` is the request of a key just sent: what was read before it is
+   * dropped, and the movement is waited for. Only the latest read, on the connection it started on, counts.
+   */
+  async #readTimetable(key) {
+    if (!this.#ttSettings) return
+    const read = ++this.#ttReads
+    const connection = this.#connection.signal
+    const current = () => read === this.#ttReads && !connection.aborted
+    this.#ttReading = true
+    if (key) this.#ttStatus = null
+    let status
+    try {
+      // Refused or unanswered, the position is read all the same.
+      await key?.catch(() => {})
+      const position = key ? await this.#settledPosition(current, connection) : await this.#readTimetablePosition()
+      status = describePosition(position, this.#ttSettings)
+    } catch (err) {
+      if (current()) console.log('Could not read the timetable position: '+err)
+      status = 'not readable'
+    }
+    if (!current()) return
+    this.#ttReading = false
+    const changed = status !== this.#ttStatus
+    this.#ttStatus = status
+    if (key || changed) this.#priorityUpdate()
+  }
+
+  // The position once two reads agree; at the limit, the last one read.
+  async #settledPosition(current, connection) {
+    await sleep(this.#ttSettings.moveMs, connection)
+    const deadline = Date.now() + TT_SETTLE_LIMIT_MS
+    let last, position
+    while (current()) {
+      position = await this.#readTimetablePosition()
+      if (Math.abs(position - last) < TT_SAME_POSITION || Date.now() >= deadline) break
+      last = position
+      await sleep(TT_READ_APART_MS, connection)
+    }
+    return position
+  }
+
+  // The one place that knows which value OBS moves. The item's id changes with the scene collection, so it is
+  // looked up each time.
+  async #readTimetablePosition() {
+    const {scene, item} = this.#ttSettings
+    const {sceneItemId} = await this.#call('GetSceneItemId', {sceneName: scene, sourceName: item})
+    const {sceneItemTransform} = await this.#call('GetSceneItemTransform', {sceneName: scene, sceneItemId})
+    const {positionY} = sceneItemTransform
+    if (!Number.isFinite(positionY)) throw new Error('the item has no vertical position')
+    return positionY
   }
 
   // Returns a notice for the presser when nothing was written, null otherwise.
@@ -1092,6 +1190,7 @@ module.exports.ObsManager = class {
     this.#ttTransitionDirection = nconf.get('tt_transition_direction')
     // Defaults to true when unset, preserving the original behavior
     this.#transitionAdvanceEnabled = nconf.get('transition_advance_enabled') !== false
+    this.#ttSettings = timetableSettings(nconf)
     if (options.autoConnect !== false) {
       this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, this.#reconnectIntervalMs)
     }
@@ -1431,6 +1530,7 @@ module.exports.ObsManager = class {
       this.#awaitingReconcile = false
     }
     this.#priorityUpdate();
+    this.refreshTimetable();
   }
 
   /** Stops reconnecting and disconnects. Used by tests; the bot itself never calls it. */
@@ -1446,6 +1546,8 @@ module.exports.ObsManager = class {
     this.#connection.abort()
     this.#connection = new AbortController()
     this.#mediaStates.clear()
+    this.#ttStatus = null
+    this.#ttReading = false
     for (const fail of this.#pendingRequests) fail('connection closed before the answer')
     clearInterval(this.#reconnectInterval)
     if (this.#closed) return

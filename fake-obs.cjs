@@ -99,7 +99,16 @@ class FakeObs extends EventEmitter {
         this.#event('CurrentProgramSceneChanged', { sceneName: this.program })
         return {}
       case 'SetSceneItemEnabled': this.#item(data).sceneItemEnabled = data.sceneItemEnabled; return {}
-      case 'GetSceneItemTransform': return { sceneItemTransform: { ...this.#input(this.#item(data).sourceName).transform } }
+      case 'GetSceneItemId': {
+        const item = this.#scene(data.sceneName).find(i => i.sourceName === data.sourceName)
+        if (!item) throw this.#notFound('scene item')
+        return { sceneItemId: item.sceneItemId }
+      }
+      case 'GetSceneItemTransform': {
+        // An item that is not an audio input carries its own transform.
+        const item = this.#item(data)
+        return { sceneItemTransform: { ...(item.transform ?? this.#input(item.sourceName).transform) } }
+      }
       case 'SetSceneItemTransform':
         Object.assign(this.#input(this.#item(data).sourceName).transform, data.sceneItemTransform)
         return {}
