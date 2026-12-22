@@ -535,26 +535,81 @@ test('#25 an unanswered fade write is treated as refused and the transition fini
   await advance(t, 20000)
 })
 
-test('#25 an unanswered duration request does not keep the blur hold', async (t) => {
+test('#25 nothing is answered, with a local clip coming in: the guard still clears within 16 s', async (t) => {
+  const { m, fake, show } = await studio(t, { swapOnTrigger: false })
+  fake.scenes['Scene C'] = [SRC('REC 1')]
+  fake.inputs['REC 1'].volumeDb = -100
+  show('Scene A', 'Scene C')
+  await advance(t, 10)
+  unanswered(fake, () => true)
+  let cleared = false
+  m.transition().then(({ failure }) => failure.then(() => { cleared = true }))
+  await advance(t, 16000)
+  assert.equal(cleared, true)
+})
+
+// A normal crossfade: the old program is silenced only once both fades have ended.
+for (const [name, programDB, replyDelayMs] of [
+  ['the incoming fade ends later (slow replies)', -6, 80],
+  ['the outgoing source is already below the fade floor', -81, 0],
+]) {
+  test(`#25 ${name}: the old program is silenced after the incoming source reaches its target`, async (t) => {
+    const { m, fake } = await studio(t, { swapOnTrigger: false })
+    m.programSources[0].dB = fake.inputs['RTMP 1'].volumeDb = programDB
+    const call = fake.call.bind(fake)
+    fake.call = async (req, data) => {
+      if (req === 'SetInputVolume' && data.inputName === 'RTMP 2') await new Promise((r) => setTimeout(r, replyDelayMs))
+      return call(req, data)
+    }
+    await m.transition()
+    await advance(t, 20000)
+    const writes = volumeWrites(fake)
+    const incomingAtTarget = writes.findIndex((d) => d.inputName === 'RTMP 2' && d.inputVolumeDb === 0)
+    const outgoingSilenced = writes.findIndex((d) => d.inputName === 'RTMP 1' && d.inputVolumeMul === 0)
+    assert.ok(incomingAtTarget >= 0 && outgoingSilenced > incomingAtTarget, `${incomingAtTarget} then ${outgoingSilenced}`)
+  })
+}
+
+// An unknown duration: the blur waits for the longest transition OBS allows, 20 s.
+for (const [how, arrange] of [
+  ['unanswered', (fake) => unanswered(fake, (req) => req === 'GetCurrentSceneTransition')],
+  ['refused', (fake) => { fake.failIf = (req) => req === 'GetCurrentSceneTransition' }],
+]) {
+  test(`#25 an ${how} duration request holds the blur for the longest transition`, async (t) => {
+    const { m, fake } = await studio(t)
+    await m.setBlur(true)
+    arrange(fake)
+    await m.transition()
+    await advance(t, 29000) // the fades end at 10 s, so a 20 s wait runs past this
+    assert.equal(m.blurSource, 'manual')
+    assert.equal(m.blurOn, true)
+    await advance(t, 10000)
+    assert.equal(m.blurSource, 'auto')
+    assert.equal(m.blurOn, false)
+  })
+}
+
+test('#25 SceneTransitionEnded releases the blur before the wait for an unknown duration is over', async (t) => {
   const { m, fake } = await studio(t)
   await m.setBlur(true)
   unanswered(fake, (req) => req === 'GetCurrentSceneTransition')
   await m.transition()
-  await advance(t, 12000)
-  assert.equal(m.blurSource, 'manual', 'the duration request is still pending')
-  await advance(t, 6000)
-  assert.equal(m.blurSource, 'auto')
+  await advance(t, 17000)
+  assert.equal(m.blurOn, true)
+  fake.emit('SceneTransitionEnded', {})
+  await advance(t, 100)
   assert.equal(m.blurOn, false)
+  await advance(t, 20000)
 })
 
-// The press is at 0 and each request gets 5 s, so a fade sends one unanswered step and its final write by 10 s.
-test('#25 no volume write is answered: the guard clears within 10 s', async (t) => {
+// Each request gets 5 s: the lift, then a step or final write on each fade, then the silencing write.
+test('#25 no volume write is answered: the guard clears within 16 s', async (t) => {
   const { m, fake } = await studio(t)
   unanswered(fake, (req) => req === 'SetInputVolume')
   const { failure } = await m.transition()
   let cleared = false
   failure.then(() => { cleared = true })
-  await advance(t, 10200)
+  await advance(t, 16000)
   assert.equal(cleared, true)
   assert.match(await failure, /RTMP 2 .*no answer.* and RTMP 1 .*may still be audible|RTMP 1 .*may still be audible.* and RTMP 2 /)
   assert.equal((await m.transition()).ignored, false)

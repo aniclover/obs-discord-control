@@ -745,6 +745,23 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
     })
   })
 
+  describe('setup that OBS refuses or does not answer', () => {
+    for (const [how, requestTimeoutMs, arrange] of [
+      ['refused', 5000, (again) => (req, data, call) => again() ? Promise.reject(Object.assign(new Error('synthetic refusal'), { code: 600 })) : call(req, data)],
+      ['unanswered', 100, (again) => (req, data, call) => again() ? new Promise(() => {}) : call(req, data)],
+    ]) {
+      it(`a ${how} request drops the connection and the reconnect finishes the setup`, async () => {
+        const call = fake.obs.call.bind(fake.obs)
+        let failures = 2
+        const respond = arrange(() => failures-- > 0)
+        fake.obs.call = (req, data) => req === 'GetCurrentProgramScene' ? respond(req, data, call) : call(req, data)
+        manager = new ObsManager(config(), () => {}, { reconnectIntervalMs: 50, requestTimeoutMs })
+        await connected()
+        assert.equal(fake.identifyCount, 3)
+      })
+    }
+  })
+
   describe('fetchSceneList', () => {
     it('returns and stores the scene list from GetSceneList', async () => {
       await startConnected()

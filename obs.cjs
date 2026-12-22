@@ -12,6 +12,10 @@ const MIN_PRIORITY_UPDATE_INTERVAL_MS = 1000;
 // A request OBS has not answered within this counts as refused. The client itself waits for ever (#25).
 const REQUEST_TIMEOUT_MS = 5000
 
+// The longest transition OBS allows: SetCurrentSceneTransitionDuration takes 50 to 20000 ms
+// (obs-websocket, docs/generated/protocol.md).
+const MAX_TRANSITION_DURATION_MS = 20000
+
 const NUDGE_DB = 0.5;
 
 // The lowest level a fade steps through. From there the fader goes to -inf.
@@ -336,7 +340,7 @@ module.exports.ObsManager = class {
   async #giveUpOnTransitionEnd() {
     if (!this.#botAwaitingEnd) return
     const transition = this.#botTransitions
-    let durationMs = 0
+    let durationMs = MAX_TRANSITION_DURATION_MS // unknown: the old picture may be on the stream that long
     try {
       durationMs = (await this.#call('GetCurrentSceneTransition')).transitionDuration ?? 0
     } catch (err) {
@@ -566,6 +570,7 @@ module.exports.ObsManager = class {
       }
     } catch (err) {
       console.log('Transition: could not start the preview source: '+err)
+      press.playUnanswered = !!err?.unanswered
     }
 
     // Crossfade audio in NUDGE_DB increments to the target over the fade time. Refused volume writes end up
@@ -679,7 +684,7 @@ module.exports.ObsManager = class {
     }
   }
 
-  async #crossfadeTransitionToTarget({ programSource, previewSource, targetDB, fadeMs }, refused, connection) {
+  async #crossfadeTransitionToTarget({ programSource, previewSource, targetDB, fadeMs, playUnanswered }, refused, connection) {
     if (!this.isConnected || !programSource || !previewSource) return;
 
     // OBS mute silences nothing on the stream (#4) and only hides the meter: clear one someone set.
@@ -707,37 +712,36 @@ module.exports.ObsManager = class {
       console.log(`Crossfade: source ${previewSource.sourceName} is at or above ${targetDB}`)
     }
 
-    // A fade with an unanswered write sends no more steps, only its final write: a silent OBS costs one time
-    // limit per write (#25).
-    const fadePreview = async () => {
-      let stalled = false
-      if (liftPreview) {
-        const lift = await this.#transitionWrite(previewSource, refused, connection,
-          () => this.#changeDB(previewSource.sourceName, MUTE_DB))
-        if (lift === 'ok') previewSource.dB = MUTE_DB
-        stalled = lift === 'unanswered'
-      }
-      if (!stalled && previewSteps > 0) {
-        stalled = await this.#fadeSource(previewSource, previewStartDB, targetDB, fadeMs, refused, connection)
-      }
-      if (stalled && previewSteps > 0) {
-        const last = await this.#transitionWrite(previewSource, refused, connection,
-          () => this.#changeDB(previewSource.sourceName, targetDB))
-        if (last === 'ok') previewSource.dB = targetDB
-      }
+    // A fade with an unanswered write sends no more steps, only its final write: a silent OBS costs few time
+    // limits (#25). An unanswered play request counts for the incoming fade: it has spent one already.
+    let previewStalled = !!playUnanswered
+    if (liftPreview && !previewStalled) {
+      const lift = await this.#transitionWrite(previewSource, refused, connection,
+        () => this.#changeDB(previewSource.sourceName, MUTE_DB))
+      if (lift === 'ok') previewSource.dB = MUTE_DB
+      previewStalled = lift === 'unanswered'
     }
-    // The old program ends at -inf and stays there: muted at 0 dB it would still be heard (#4). A fader
-    // between the floor and -inf is not silent either, so it is silenced here too.
+    const fadePreview = async () => {
+      if (previewSteps === 0) return
+      const stalled = previewStalled ||
+        await this.#fadeSource(previewSource, previewStartDB, targetDB, fadeMs, refused, connection)
+      if (!stalled) return
+      const last = await this.#transitionWrite(previewSource, refused, connection,
+        () => this.#changeDB(previewSource.sourceName, targetDB))
+      if (last === 'ok') previewSource.dB = targetDB
+    }
     const fadeProgram = async () => {
-      if (programSteps > 0) {
-        await this.#fadeSource(programSource, programSource.dB, MUTE_DB, fadeMs, refused, connection)
-      }
-      await this.#transitionWrite(programSource, refused, connection,
-        () => this.#silenceProgram(programSource), {silencing: true})
+      if (programSteps === 0) return
+      await this.#fadeSource(programSource, programSource.dB, MUTE_DB, fadeMs, refused, connection)
     }
     // Both fades stop before the transition counts as ended (#25).
     const failed = (await Promise.allSettled([fadePreview(), fadeProgram()])).find((r) => r.status === 'rejected')
     if (failed) throw failed.reason
+    // The old program ends at -inf and stays there: muted at 0 dB it would still be heard (#4). A fader
+    // between the floor and -inf is not silent either, so it is silenced here too. Only after both fades: until
+    // the incoming source is up, this one is what the stream hears.
+    await this.#transitionWrite(programSource, refused, connection,
+      () => this.#silenceProgram(programSource), {silencing: true})
   }
 
   // One fade step per tick, and the next tick waits for OBS to answer. A tick that comes due while OBS is
@@ -954,10 +958,11 @@ module.exports.ObsManager = class {
 
     this.obs.connect( parsedAddress, this.obsPassword )
       .then( () => {
+        const connection = this.#connection.signal
         this.#onOBSConnected().catch((err) => {
-          // A request that got no answer. A refusal goes unhandled, as it always has.
-          if (!err.unanswered) throw err
           console.log('Could not finish connecting to OBS: '+err)
+          // Drop the connection: its close handler arms the reconnect. One already gone has done that.
+          if (!connection.aborted) this.obs.disconnect()
         });
       })
       .catch(err => {

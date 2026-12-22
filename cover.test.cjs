@@ -439,24 +439,26 @@ async function connecting(failIf, { saved = null } = {}) {
   return { m, fake, w, endpoint }
 }
 
-test('a connect that fails half-way does not leave the cover blocked', async () => {
-  // The bot itself has no handler for this rejection; here it is only collected, to look at the state after it.
-  const ours = process.listeners('unhandledRejection')
-  const rejected = []
-  process.removeAllListeners('unhandledRejection')
-  process.on('unhandledRejection', err => rejected.push(err))
-  try {
-    const { m, fake, w, endpoint } = await connecting(req => req === 'GetCurrentProgramScene')
-    assert.equal(rejected.length, 1, 'the connect failed')
-    fake.failIf = null
-    m.programSceneName = 'Scene A'
-    endpoint.set({ cover: true })
-    await w.poll()
-    assert.deepEqual(fake.enabled(), ON_A)
-  } finally {
-    process.removeAllListeners('unhandledRejection')
-    ours.forEach(l => process.on('unhandledRejection', l))
-  }
+test('a connect that fails half-way is retried and does not leave the cover blocked', async () => {
+  const endpoint = new FakeCover()
+  await endpoint.listen()
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-')), 'state.json')
+  const conf = { blur_state_file: stateFile, unison_cover_url: endpoint.url, unison_cover_token: 'test-token' }
+  const fake = new FakeObs()
+  let open = false
+  fake.connect = async () => { open = true }
+  fake.disconnect = () => { if (open) { open = false; fake.emit('ConnectionClosed') } }
+  let refusals = 1
+  fake.failIf = req => req === 'GetCurrentProgramScene' && refusals-- > 0
+  const m = new ObsManager({ get: k => conf[k] }, null, { client: fake, reconnectIntervalMs: 20 })
+  test.after(() => { m.close(); return endpoint.close() })
+  const w = new CoverWatcher({ get: k => conf[k] }, m, async () => {})
+  await tick(150)
+  assert.equal(refusals, -1, 'the setup ran again')
+  assert.equal(m.isConnected, true)
+  endpoint.set({ cover: true })
+  await w.poll()
+  assert.deepEqual(fake.enabled(), ON_A)
 })
 
 test('the first answer re-checks the filters again if its switch failed', async () => {
