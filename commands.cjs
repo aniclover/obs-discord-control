@@ -167,6 +167,9 @@ const programDBSelectRow = new ActionRowBuilder()
   )
 
 
+// An OBS request can fail where nobody waits for the outcome: log it, do not crash.
+const logFailure = (err) => console.log('OBS request failed: '+err)
+
 module.exports.CommandManager = class {
   /** @type {ObsManager} */
   obs = null;
@@ -243,7 +246,7 @@ module.exports.CommandManager = class {
   async #select(interaction) {
     switch (interaction.customId) {
       case "selectPreviewDB":
-        this.obs.setPreviewSourceVolume(parseFloat(interaction.values[0]));
+        this.obs.setPreviewSourceVolume(parseFloat(interaction.values[0]))?.catch(logFailure);
         break;
       default:
         console.log("Select menu id: "+interaction.customId+" value: "+interaction.values[0])
@@ -294,6 +297,8 @@ module.exports.CommandManager = class {
   async #button(interaction) {
     // A button that did nothing says why, to the presser only.
     let notice = null
+    // What went wrong later, after the button was answered: a promise of a notice or null.
+    let failure = null
     switch (interaction.customId) {
       case "upScene":
         this.obs.prevPreviewScene();
@@ -302,7 +307,11 @@ module.exports.CommandManager = class {
         this.obs.nextPreviewScene();
         break;
       case "transition":
-        notice = (await this.obs.transition())?.notice ?? null;
+        {
+          const result = await this.obs.transition()
+          notice = result?.notice ?? null;
+          failure = result?.failure ?? null;
+        }
         break;
       case "progLouder":
         notice = await this.obs.nudgeProgramLouder();
@@ -323,7 +332,7 @@ module.exports.CommandManager = class {
         this.obs.reloadPreviewSource();
         break;
       case "prevRetransform":
-        this.obs.retransformPreviewSource();
+        this.obs.retransformPreviewSource()?.catch(logFailure);
         break;
       case "progPlayPause":
         this.obs.playPauseProgramSource();
@@ -351,12 +360,16 @@ module.exports.CommandManager = class {
       // Expect an error because content is null, so do nothing
     }
 
-    if (notice) {
-      try {
-        await interaction.followUp({ content: notice, ephemeral: true });
-      } catch (err) {
-        console.log('Button notice failed: '+err)
-      }
+    await this.#notify(interaction, notice)
+    if (failure) await this.#notify(interaction, await failure)
+  }
+
+  async #notify(interaction, notice) {
+    if (!notice) return
+    try {
+      await interaction.followUp({ content: notice, ephemeral: true });
+    } catch (err) {
+      console.log('Button notice failed: '+err)
     }
   }
 
@@ -399,7 +412,7 @@ module.exports.CommandManager = class {
             if (db_prev > 0) {
               interaction.reply("Requested target greater than 0 dB. Ignoring...");
             } else {
-              this.obs.setPreviewSourceVolume(db_prev)
+              this.obs.setPreviewSourceVolume(db_prev)?.catch(logFailure)
               interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)`)
             }
             break;
@@ -441,7 +454,7 @@ module.exports.CommandManager = class {
     }
 
     if (interaction.isCommand()) {
-      this.#command(interaction);
+      this.#command(interaction).catch(logFailure);
     } else if (interaction.isButton()) {
       this.#button(interaction)
     } else if (interaction.isStringSelectMenu()) {

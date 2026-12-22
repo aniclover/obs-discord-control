@@ -5,6 +5,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { ObsManager } = require('./obs.cjs')
 const { FakeObs, SRC } = require('./fake-obs.cjs')
+const { CommandManager } = require('./commands.cjs')
 
 function setup(cfg = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blur-test-'))
@@ -198,11 +199,11 @@ async function advance(t, ms) {
 }
 
 /** Program Scene A (RTMP 1, -6 dB), preview Scene B (RTMP 2, -inf). The fake swaps them on a transition. */
-async function studio(t, { onUpdate = null, swapOnTrigger = true } = {}) {
+async function studio(t, { onUpdate = null, swapOnTrigger = true, requestTimeoutMs } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const fake = new FakeObs()
   fake.inputs['RTMP 2'].volumeDb = -100
-  const m = new ObsManager({ get: () => undefined }, onUpdate && (() => onUpdate(m)), { client: fake, autoConnect: false })
+  const m = new ObsManager({ get: () => undefined }, onUpdate && (() => onUpdate(m)), { client: fake, autoConnect: false, requestTimeoutMs })
   m.isConnected = true
   const show = (program, preview) => {
     fake.program = program
@@ -264,7 +265,7 @@ for (const [when, visualDelaySecs, eventAtMs, guardHeld] of [
 }
 
 test('#22 a transition that ends while OBS is still answering for the preview gives 0 dB', async (t) => {
-  const { m, fake } = await studio(t)
+  const { m, fake } = await studio(t, { requestTimeoutMs: 60000 }) // an answer slower than the fade
   const call = fake.call.bind(fake)
   let release
   const gate = new Promise((resolve) => { release = resolve })
@@ -391,5 +392,338 @@ for (const [changed, during, check] of [
     release()
     await pressed
     await check({ t, ...studioState })
+  })
+}
+
+// #25: OBS refuses one source's volume write while the connection stays up. RTMP 1 goes out, RTMP 2 comes in.
+const volumeWrites = (fake, name) => fake.log.filter(([r, d]) => r === 'SetInputVolume' && (!name || d.inputName === name)).map(([, d]) => d)
+
+/** failIf for the 30th dB write of one source (about 2 s into the fade), and every later one when `lasting`. */
+function refuse(sourceName, { lasting = false, nth = 30 } = {}) {
+  let count = 0
+  return (req, data) => {
+    if (req !== 'SetInputVolume' || data.inputName !== sourceName || data.inputVolumeDb === undefined) return false
+    count++
+    return lasting ? count >= nth : count === nth
+  }
+}
+
+for (const [side, refused] of [['outgoing', 'RTMP 1'], ['incoming', 'RTMP 2']]) {
+  for (const lasting of [false, true]) {
+    const name = `#25 a ${lasting ? 'lasting' : 'single'} refused write on the ${side} source`
+
+    test(`${name}: the guard holds until both fades have stopped`, async (t) => {
+      const { m, fake } = await studio(t)
+      fake.failIf = refuse(refused, { lasting })
+      const pressed = await m.transition()
+      let writesAtClear = null
+      pressed.failure?.then(() => { writesAtClear = volumeWrites(fake).length })
+      await advance(t, 7000) // past the refusal and the visual delay, the fades still have 3 s to run
+      assert.equal((await m.transition()).ignored, true)
+      await advance(t, 8000)
+      assert.equal(writesAtClear, volumeWrites(fake).length, 'no write after the guard cleared')
+      assert.deepEqual(volumeWrites(fake, 'RTMP 1').at(-1), { inputName: 'RTMP 1', inputVolumeMul: 0 })
+      assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+      // Refused for good, the incoming source stays where OBS last accepted it: 28 steps up from the -80 dB lift.
+      assert.equal(fake.inputs['RTMP 2'].volumeDb, lasting && side === 'incoming' ? -66 : 0)
+      assert.equal((await m.transition()).ignored, false)
+      await advance(t, 13000)
+    })
+
+    test(`${name}: one error that names the source`, async (t) => {
+      const { m, fake } = await studio(t)
+      fake.failIf = refuse(refused, { lasting })
+      const { failure } = await m.transition()
+      await advance(t, 15000)
+      const text = await failure
+      assert.match(text, new RegExp(`rejected a volume write.*${refused}`))
+      assert.doesNotMatch(text, new RegExp(side === 'incoming' ? 'RTMP 1' : 'RTMP 2'))
+    })
+  }
+}
+
+test('#25 a refused lift of an incoming source at -inf: both fades still run', async (t) => {
+  const { m, fake } = await studio(t)
+  fake.failIf = refuse('RTMP 2', { nth: 1 })
+  const { failure } = await m.transition()
+  await advance(t, 15000)
+  assert.match(await failure, /RTMP 2/)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  assert.equal(fake.inputs['RTMP 2'].volumeDb, 0)
+})
+
+test('#25 a refused silencing write says the old program source may still be audible', async (t) => {
+  const { m, fake } = await studio(t)
+  fake.failIf = (req, data) => req === 'SetInputVolume' && data.inputVolumeMul === 0
+  const { failure } = await m.transition()
+  await advance(t, 15000)
+  assert.match(await failure, /RTMP 1.*may still be audible/)
+  assert.equal((await m.transition()).ignored, false)
+  await advance(t, 15000)
+})
+
+test('#25 a transition with every write accepted reports no error', async (t) => {
+  const { m } = await studio(t)
+  const { failure } = await m.transition()
+  await advance(t, 15000)
+  assert.equal(await failure, null)
+})
+
+test('#25 a refused write does not release the blur; SceneTransitionEnded still does', async (t) => {
+  const { m, fake } = await studio(t)
+  await m.setBlur(true)
+  fake.failIf = refuse('RTMP 1')
+  await m.transition()
+  await advance(t, 7000)
+  assert.equal(m.blurSource, 'manual', 'no end event yet and the fade still runs')
+  await m.setBlur(false, 'auto')
+  assert.equal(m.blurOn, true)
+  fake.emit('SceneTransitionEnded', {})
+  await advance(t, 100)
+  assert.equal(m.blurSource, 'auto')
+  assert.equal(m.blurOn, false)
+  await advance(t, 8000)
+})
+
+test('#25 a refused write and no end event: the blur is released only after both fades have stopped', async (t) => {
+  const { m, fake } = await studio(t)
+  await m.setBlur(true)
+  fake.failIf = refuse('RTMP 1')
+  await m.transition()
+  await advance(t, 7000)
+  assert.equal(m.blurOn, true)
+  await advance(t, 8000)
+  assert.equal(m.blurSource, 'auto')
+  assert.equal(m.blurOn, false)
+})
+
+test('#25 the presser of the transition button gets the error once', async (t) => {
+  const { m, fake } = await studio(t)
+  const commands = new CommandManager({ get: () => undefined }, m, { streamListMsg: '' })
+  t.after(() => commands.close())
+  fake.failIf = refuse('RTMP 1', { lasting: true })
+  const followUps = []
+  commands.ready({ send: async () => ({ edit: async () => {}, createdAt: Date.now(), editable: false }) })
+  commands.interact({
+    customId: 'transition', isCommand: () => false, isButton: () => true,
+    deferUpdate: async () => {}, followUp: async (payload) => followUps.push(payload),
+  })
+  await advance(t, 15000)
+  assert.equal(followUps.length, 1)
+  assert.equal(followUps[0].ephemeral, true)
+  assert.match(followUps[0].content, /RTMP 1/)
+})
+
+// #25: an OBS request that never gets an answer counts as refused after 5 s.
+function unanswered(fake, matches) {
+  const call = fake.call.bind(fake)
+  fake.call = (req, data) => matches(req, data) ? new Promise(() => {}) : call(req, data)
+}
+
+test('#25 an unanswered fade write is treated as refused and the transition finishes', async (t) => {
+  const { m, fake } = await studio(t)
+  const nth = refuse('RTMP 1')
+  unanswered(fake, nth)
+  const { failure } = await m.transition()
+  await advance(t, 7000)
+  assert.equal((await m.transition()).ignored, true, 'the fades are still running')
+  await advance(t, 13000)
+  assert.match(await failure, /RTMP 1 \(no answer from OBS to SetInputVolume/)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  assert.equal(fake.inputs['RTMP 2'].volumeDb, 0)
+  assert.equal((await m.transition()).ignored, false)
+  await advance(t, 20000)
+})
+
+test('#25 nothing is answered, with a local clip coming in: the guard still clears within 16 s', async (t) => {
+  const { m, fake, show } = await studio(t, { swapOnTrigger: false })
+  fake.scenes['Scene C'] = [SRC('REC 1')]
+  fake.inputs['REC 1'].volumeDb = -100
+  show('Scene A', 'Scene C')
+  await advance(t, 10)
+  unanswered(fake, () => true)
+  let cleared = false
+  m.transition().then(({ failure }) => failure.then(() => { cleared = true }))
+  await advance(t, 16000)
+  assert.equal(cleared, true)
+})
+
+// A normal crossfade: the old program is silenced only once both fades have ended.
+for (const [name, programDB, replyDelayMs] of [
+  ['the incoming fade ends later (slow replies)', -6, 80],
+  ['the outgoing source is already below the fade floor', -81, 0],
+]) {
+  test(`#25 ${name}: the old program is silenced after the incoming source reaches its target`, async (t) => {
+    const { m, fake } = await studio(t, { swapOnTrigger: false })
+    m.programSources[0].dB = fake.inputs['RTMP 1'].volumeDb = programDB
+    const call = fake.call.bind(fake)
+    fake.call = async (req, data) => {
+      if (req === 'SetInputVolume' && data.inputName === 'RTMP 2') await new Promise((r) => setTimeout(r, replyDelayMs))
+      return call(req, data)
+    }
+    await m.transition()
+    await advance(t, 20000)
+    const writes = volumeWrites(fake)
+    const incomingAtTarget = writes.findIndex((d) => d.inputName === 'RTMP 2' && d.inputVolumeDb === 0)
+    const outgoingSilenced = writes.findIndex((d) => d.inputName === 'RTMP 1' && d.inputVolumeMul === 0)
+    assert.ok(incomingAtTarget >= 0 && outgoingSilenced > incomingAtTarget, `${incomingAtTarget} then ${outgoingSilenced}`)
+  })
+}
+
+// An unknown duration: the blur waits for the longest transition OBS allows, 20 s.
+for (const [how, arrange] of [
+  ['unanswered', (fake) => unanswered(fake, (req) => req === 'GetCurrentSceneTransition')],
+  ['refused', (fake) => { fake.failIf = (req) => req === 'GetCurrentSceneTransition' }],
+]) {
+  test(`#25 an ${how} duration request holds the blur for the longest transition`, async (t) => {
+    const { m, fake } = await studio(t)
+    await m.setBlur(true)
+    arrange(fake)
+    await m.transition()
+    await advance(t, 29000) // the fades end at 10 s, so a 20 s wait runs past this
+    assert.equal(m.blurSource, 'manual')
+    assert.equal(m.blurOn, true)
+    await advance(t, 10000)
+    assert.equal(m.blurSource, 'auto')
+    assert.equal(m.blurOn, false)
+  })
+}
+
+test('#25 SceneTransitionEnded releases the blur before the wait for an unknown duration is over', async (t) => {
+  const { m, fake } = await studio(t)
+  await m.setBlur(true)
+  unanswered(fake, (req) => req === 'GetCurrentSceneTransition')
+  await m.transition()
+  await advance(t, 17000)
+  assert.equal(m.blurOn, true)
+  fake.emit('SceneTransitionEnded', {})
+  await advance(t, 100)
+  assert.equal(m.blurOn, false)
+  await advance(t, 20000)
+})
+
+// Each request gets 5 s: the lift, then a step or final write on each fade, then the silencing write.
+test('#25 no volume write is answered: the guard clears within 16 s', async (t) => {
+  const { m, fake } = await studio(t)
+  unanswered(fake, (req) => req === 'SetInputVolume')
+  const { failure } = await m.transition()
+  let cleared = false
+  failure.then(() => { cleared = true })
+  await advance(t, 16000)
+  assert.equal(cleared, true)
+  assert.match(await failure, /RTMP 2 .*no answer.* and RTMP 1 .*may still be audible|RTMP 1 .*may still be audible.* and RTMP 2 /)
+  assert.equal((await m.transition()).ignored, false)
+  await advance(t, 20000)
+})
+
+for (const [side, source, final] of [
+  ['outgoing', 'RTMP 1', { inputName: 'RTMP 1', inputVolumeMul: 0 }],
+  ['incoming', 'RTMP 2', { inputName: 'RTMP 2', inputVolumeDb: 0 }],
+]) {
+  test(`#25 an unanswered step on the ${side} fade: only its final write follows, once`, async (t) => {
+    const { m, fake } = await studio(t)
+    const nth = refuse(source)
+    let sent = null
+    unanswered(fake, (req, data) => {
+      if (!nth(req, data)) return false
+      sent = volumeWrites(fake, source).length
+      return true
+    })
+    await m.transition()
+    await advance(t, 20000)
+    const after = volumeWrites(fake, source).slice(sent)
+    assert.deepEqual(after, [final])
+  })
+}
+
+// #25: a side whose scene has not been read cannot be transitioned: its sources would be the previous scene's.
+const notRead = (side) => `The bot has not read the ${side} scene from OBS yet. Reading it again: press Transition again in a few seconds.`
+const acted = (fake) => fake.log.filter(([r]) => ['SetInputVolume', 'SetInputMute', 'TriggerMediaInputAction', 'TriggerStudioModeTransition'].includes(r))
+
+for (const [side, event, field] of [['preview', 'CurrentPreviewSceneChanged', 'preview'], ['program', 'CurrentProgramSceneChanged', 'program']]) {
+  test(`#25 an unanswered ${side} read after a scene event refuses the press and reads again`, async (t) => {
+    const { m, fake, lastWrite } = await studio(t, { swapOnTrigger: false })
+    fake.scenes['Scene C'] = [SRC('REC 1')]
+    fake.inputs['REC 1'].volumeDb = side === 'preview' ? -100 : -20
+    let silent = true
+    unanswered(fake, (req, data) => silent && req === 'GetSceneItemList' && data.sceneName === 'Scene C')
+    fake[field] = 'Scene C'
+    fake.emit(event, { sceneName: 'Scene C' })
+    await advance(t, 6000) // the read has timed out
+    const refusedPress = await m.transition()
+    assert.equal(refusedPress.ignored, true)
+    assert.equal(refusedPress.notice, notRead(side))
+    await advance(t, 6000) // and so has the one the press started
+    assert.deepEqual(acted(fake), [])
+    silent = false
+    assert.equal((await m.transition()).ignored, true, 'this press starts the read that succeeds')
+    await advance(t, 100)
+    assert.equal((await m.transition()).ignored, false)
+    await advance(t, 15000)
+    if (side === 'preview') {
+      assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeDb: 0 })
+      assert.equal(lastWrite('RTMP 2'), undefined)
+    } else {
+      assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeMul: 0 })
+      assert.equal(lastWrite('RTMP 1'), undefined)
+    }
+  })
+}
+
+test('#25 a press while a read is running starts no second read', async (t) => {
+  const { m, fake } = await studio(t, { swapOnTrigger: false })
+  unanswered(fake, (req) => req === 'GetInputVolume')
+  fake.emit('CurrentPreviewSceneChanged', { sceneName: 'Scene B' })
+  const reads = fake.count('GetCurrentPreviewScene')
+  assert.equal((await m.transition()).ignored, true)
+  assert.equal(fake.count('GetCurrentPreviewScene'), reads)
+  await advance(t, 6000)
+})
+
+test('#25 of two overlapping preview reads the newer stays, also when the older answers last', async (t) => {
+  const { m, fake, show } = await studio(t, { swapOnTrigger: false })
+  fake.scenes['Scene C'] = [SRC('REC 1')]
+  const call = fake.call.bind(fake)
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  fake.call = async (req, data) => {
+    const answer = await call(req, data)
+    if (req === 'GetInputVolume' && data.inputName === 'RTMP 2') await gate
+    return answer
+  }
+  show('Scene A', 'Scene B')
+  await advance(t, 10)
+  show('Scene A', 'Scene C')
+  await advance(t, 10)
+  release()
+  await advance(t, 10)
+  assert.equal(m.previewSceneName, 'Scene C')
+  assert.deepEqual(m.previewSources.map((s) => s.sourceName), ['REC 1'])
+  assert.equal(m.transitionTargetDB, -20)
+})
+
+test('#25 a preview scene with no media source does not block the press', async (t) => {
+  const { m, fake, show } = await studio(t, { swapOnTrigger: false })
+  show('Scene A', 'DSK 1')
+  await advance(t, 10)
+  assert.equal((await m.transition()).ignored, false)
+  await advance(t, 15000)
+  assert.equal(fake.count('TriggerStudioModeTransition'), 1)
+})
+
+for (const transitionDuration of [null, undefined, 0]) {
+  test(`#25 a duration of ${transitionDuration} is unknown: the blur stays past 6 s and the end event releases it`, async (t) => {
+    const { m, fake } = await studio(t)
+    await m.setBlur(true)
+    const call = fake.call.bind(fake)
+    fake.call = async (req, data) => req === 'GetCurrentSceneTransition' ? { transitionFixed: true, transitionDuration } : call(req, data)
+    await m.transition()
+    await advance(t, 19000) // the fades end after about 11 s
+    assert.equal(m.blurSource, 'manual')
+    assert.equal(m.blurOn, true)
+    fake.emit('SceneTransitionEnded', {})
+    await advance(t, 100)
+    assert.equal(m.blurOn, false)
+    await advance(t, 20000)
   })
 }

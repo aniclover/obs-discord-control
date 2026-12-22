@@ -7,6 +7,8 @@ const { ObsManager } = require('../obs.cjs')
 const { SRC } = require('../fake-obs.cjs')
 const { FakeObsServer } = require('./fakes/obs-server.cjs')
 const { waitFor, fakeNconf, quietConsole } = require('./helpers.cjs')
+const { CommandManager } = require('../commands.cjs')
+const { FakeChannel, buttonInteraction, selectInteraction, slashInteraction } = require('./fakes/discord.cjs')
 
 const PLAY = 'OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY'
 const PAUSE = 'OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE'
@@ -589,15 +591,97 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       manager.programSources[0].dB = -79
       const first = await manager.transition()
       const second = await manager.transition()
-      assert.deepEqual(first, { ignored: false })
+      assert.equal(first.ignored, false)
       assert.deepEqual(second, { ignored: true, notice: 'A transition is already running.' })
       await settled()
       await waitFor(() => fake.requestsOf('TriggerHotkeyByKeySequence').length === 1)
       await new Promise((r) => setTimeout(r, 50)) // let the running flag clear
       assert.equal(fake.requestsOf('TriggerStudioModeTransition').length, 1)
-      assert.deepEqual(await manager.transition(), { ignored: false })
+      assert.equal((await manager.transition()).ignored, false)
       await waitFor(() => fake.requestsOf('TriggerStudioModeTransition').length === 2)
       await new Promise((r) => setTimeout(r, 100))
+    })
+
+    it('a disconnect with a fade write in flight ends the transition; a press after the reconnect is accepted', async () => {
+      await startConnected()
+      fastTransition()
+      manager.transitionTargetDB = -30
+      const call = fake.obs.call.bind(fake.obs)
+      let writes = 0
+      let held = false
+      fake.obs.call = (req, data) => {
+        if (req === 'SetInputVolume' && data.inputName === 'RTMP 1' && ++writes === 2) {
+          held = true
+          return new Promise(() => {}) // never answered
+        }
+        return call(req, data)
+      }
+      await manager.transition()
+      await waitFor(() => held)
+      fake.dropClients()
+      await waitFor(() => fake.identifyCount === 2)
+      await connected()
+      await new Promise((r) => setTimeout(r, 300)) // longer than what was left of the fade
+      assert.equal(writes, 2, 'no stale write on the new connection')
+      assert.equal((await manager.transition()).ignored, false)
+      await waitFor(() => fake.obs.inputs['RTMP 1'].volumeDb === -100 || fake.obs.inputs['RTMP 2'].volumeDb === -100)
+      await quiet()
+    })
+
+    for (const steps of [1, 2]) {
+      it(`a ${steps}-step fade with a disconnect and a quick reconnect writes nothing on the new connection`, async () => {
+        await startConnected()
+        manager.transitionCrossfadeDurationSecs = 2
+        manager.transitionVisualDelaySecs = 1
+        fake.obs.inputs['RTMP 1'].volumeDb = -80 + steps * 0.5
+        manager.programSources[0].dB = -80 + steps * 0.5
+        manager.transitionTargetDB = -12 + steps * 0.5
+        await manager.transition()
+        await waitFor(() => fake.requestsOf('SetInputVolume').length >= 2)
+        fake.dropClients()
+        await waitFor(() => fake.identifyCount === 2)
+        await connected()
+        await quiet()
+        const writes = () => fake.requests.filter((r) => ['SetInputVolume', 'SetInputMute', 'TriggerStudioModeTransition'].includes(r.requestType))
+        const before = writes().length
+        await new Promise((r) => setTimeout(r, 2200)) // past the fade time and the visual delay
+        assert.equal(writes().length, before)
+        assert.equal(fake.requestsOf('TriggerStudioModeTransition').length, 0)
+
+        // Dropped and pressed again at once: the old transition does not hold the guard.
+        fake.requests.length = 0
+        await manager.transition()
+        await waitFor(() => fake.requestsOf('SetInputVolume').length >= 1)
+        fake.dropClients()
+        await waitFor(() => fake.identifyCount === 3)
+        await connected()
+        assert.equal((await manager.transition()).ignored, false)
+        await new Promise((r) => setTimeout(r, 2200))
+      })
+    }
+
+    it('requests pending at a disconnect are rejected without an unhandled rejection', async () => {
+      await startConnected({ tt_transition_direction: 'advance' })
+      let held = 0
+      fake.obs.call = () => { held++; return new Promise(() => {}) }
+      const commands = new CommandManager({ get: () => undefined }, manager, { streamListMsg: '' })
+      commands.ready(new FakeChannel())
+      const ids = ['upScene', 'downScene', 'prevLouder', 'prevSofter', 'prevPlayPause', 'prevReload', 'prevRetransform', 'progPlayPause', 'progReload', 'ttAdvance', 'ttRetract']
+      for (const id of ids) commands.interact(buttonInteraction(id))
+      commands.interact(selectInteraction('selectPreviewDB', ['-10']))
+      for (const command of ['list_scenes', 'preview_volume', 'mute_preview']) {
+        commands.interact(slashInteraction(command, { db: -10, muted: true }))
+      }
+      fake.emitEvent('CurrentProgramSceneChanged', { sceneName: 'Scene B' })
+      fake.emitEvent('CurrentPreviewSceneChanged', { sceneName: 'Scene A' })
+      await waitFor(() => held >= 15, { message: 'requests in flight' })
+      fake.dropClients()
+      // Dropped again while the on-connect fetch is waiting.
+      const before = held
+      await waitFor(() => fake.identifyCount === 2 && held > before)
+      fake.dropClients()
+      await new Promise((r) => setTimeout(r, 100))
+      commands.close()
     })
 
     it('does not start a local-play request for a non-local preview source', async () => {
@@ -659,6 +743,51 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       await new Promise((r) => setTimeout(r, 50))
       assert.equal(fake.requestsOf('TriggerHotkeyByKeySequence').length, 0)
     })
+  })
+
+  describe('setup that OBS refuses or does not answer', () => {
+    for (const [how, requestTimeoutMs, arrange] of [
+      ['refused', 5000, (again) => (req, data, call) => again() ? Promise.reject(Object.assign(new Error('synthetic refusal'), { code: 600 })) : call(req, data)],
+      ['unanswered', 100, (again) => (req, data, call) => again() ? new Promise(() => {}) : call(req, data)],
+    ]) {
+      it(`a ${how} request drops the connection and the reconnect finishes the setup`, async () => {
+        const call = fake.obs.call.bind(fake.obs)
+        let failures = 2
+        const respond = arrange(() => failures-- > 0)
+        fake.obs.call = (req, data) => req === 'GetCurrentProgramScene' ? respond(req, data, call) : call(req, data)
+        manager = new ObsManager(config(), () => {}, { reconnectIntervalMs: 50, requestTimeoutMs })
+        await connected()
+        assert.equal(fake.identifyCount, 3)
+      })
+    }
+  })
+
+  describe('a preview that setup could not read', () => {
+    for (const [how, arrange] of [
+      ['refused', () => Promise.reject(Object.assign(new Error('506 studio mode is not active'), { code: 506 }))],
+      ['unanswered', () => new Promise(() => {})],
+    ]) {
+      it(`a ${how} preview request: one connection, the press is refused, a later press fades`, async () => {
+        const call = fake.obs.call.bind(fake.obs)
+        let failing = true
+        fake.obs.call = (req, data) => failing && req === 'GetCurrentPreviewScene' ? arrange() : call(req, data)
+        manager = new ObsManager(config(), () => {}, { reconnectIntervalMs: 50, requestTimeoutMs: 100 })
+        await waitFor(() => manager.isConnected && manager.programSources.length > 0)
+        await new Promise((r) => setTimeout(r, 300))
+        assert.equal(fake.identifyCount, 1)
+        fake.requests.length = 0
+        manager.transitionCrossfadeDurationSecs = 0.2
+        manager.transitionVisualDelaySecs = 0
+        assert.equal((await manager.transition()).ignored, true)
+        await new Promise((r) => setTimeout(r, 300))
+        assert.deepEqual(fake.requests.filter((r) => !r.requestType.startsWith('Get')), [])
+        failing = false
+        assert.equal((await manager.transition()).ignored, true)
+        await waitFor(() => manager.previewSources.length > 0)
+        assert.equal((await manager.transition()).ignored, false)
+        await waitFor(() => fake.obs.inputs['RTMP 1'].volumeDb === -100)
+      })
+    }
   })
 
   describe('fetchSceneList', () => {

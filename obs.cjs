@@ -9,6 +9,13 @@ const RECONNECT_INTERVAL_MS = 5000
 
 const MIN_PRIORITY_UPDATE_INTERVAL_MS = 1000;
 
+// A request OBS has not answered within this counts as refused. The client itself waits for ever (#25).
+const REQUEST_TIMEOUT_MS = 5000
+
+// The longest transition OBS allows: SetCurrentSceneTransitionDuration takes 50 to 20000 ms
+// (obs-websocket, docs/generated/protocol.md).
+const MAX_TRANSITION_DURATION_MS = 20000
+
 const NUDGE_DB = 0.5;
 
 // The lowest level a fade steps through. From there the fader goes to -inf.
@@ -27,7 +34,17 @@ const fadeSteps = (fromDB, toDB) => {
   return Number.isFinite(distanceDB) ? Math.ceil(distanceDB / NUDGE_DB) : 0;
 };
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Returns early when the signal aborts.
+const sleep = (ms, signal) => new Promise((resolve) => {
+  if (signal?.aborted) return resolve();
+  const done = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', done);
+    resolve();
+  };
+  const timer = setTimeout(done, ms);
+  signal?.addEventListener('abort', done);
+});
 
 const isAtInf = (source) => source.dB <= SILENT_DB;
 
@@ -61,6 +78,14 @@ module.exports.ObsManager = class {
   #transitionAdvanceEnabled = true
   #reconnectIntervalMs = RECONNECT_INTERVAL_MS
   #closed = false
+  #requestTimeoutMs = REQUEST_TIMEOUT_MS
+  #pendingRequests = new Set() // reject functions, called when the connection closes
+  #connection = new AbortController() // aborted and replaced when the connection closes
+  // Per side: notRead from the start of a source read until the latest one succeeds. The source list is empty
+  // meanwhile, but an empty list alone says nothing: a scene may have no media source.
+  #notRead = {program: false, preview: false}
+  #reads = {program: 0, preview: 0} // reads started, to tell an overtaken one
+  #reading = {program: 0, preview: 0} // reads in flight
 
   // Blur: one switch for the program picture. blurOn is the committed state.
   // blurSource: who set it. 'manual' (a press) holds until auto or the program settles on another scene;
@@ -83,12 +108,34 @@ module.exports.ObsManager = class {
   #botTransitions = 0
 
   /**
+   * Every request to OBS goes through here, so none stays pending: it is rejected when the connection closes
+   * or when no answer comes in time.
+   */
+  #call(request, data) {
+    let fail, timer
+    return new Promise((resolve, reject) => {
+      fail = (why) => reject(Object.assign(new Error(`${why} to ${request}`), {unanswered: true}))
+      this.#pendingRequests.add(fail)
+      timer = setTimeout(() => fail(`no answer from OBS`), this.#requestTimeoutMs)
+      this.obs.call(request, data).then(resolve, reject)
+    }).finally(() => {
+      clearTimeout(timer)
+      this.#pendingRequests.delete(fail)
+    })
+  }
+
+  // For requests nobody waits for.
+  #logFailure(promise) {
+    promise.catch((err) => console.log('OBS request failed: '+err))
+  }
+
+  /**
    * Media sources listed under "RTMP All". Read on every call so sources added
    * or renamed mid-show are picked up. A failure propagates: an empty list
    * would let a switch claim success without touching any filter.
    */
   async #listBlurSources() {
-    const resp = await this.obs.call('GetSceneItemList', {sceneName: RTMP_ALL_SCENE})
+    const resp = await this.#call('GetSceneItemList', {sceneName: RTMP_ALL_SCENE})
     return [...new Set(resp.sceneItems.filter(s => s.inputKind === 'ffmpeg_source').map(s => s.sourceName))]
   }
 
@@ -164,7 +211,7 @@ module.exports.ObsManager = class {
     const listed = await this.#listBlurSources()
     let inProgram = new Set()
     if (on) {
-      const resp = await this.obs.call('GetSceneItemList', {sceneName: scene})
+      const resp = await this.#call('GetSceneItemList', {sceneName: scene})
       inProgram = new Set(resp.sceneItems
         .filter(s => s.inputKind === 'ffmpeg_source')
         .map(s => s.sourceName))
@@ -176,7 +223,7 @@ module.exports.ObsManager = class {
     }
 
     const results = await Promise.allSettled(listed.map(name =>
-      this.obs.call('SetSourceFilterEnabled', {
+      this.#call('SetSourceFilterEnabled', {
         sourceName: name,
         filterName: BLUR_FILTER_NAME,
         filterEnabled: on && inProgram.has(name)
@@ -197,7 +244,7 @@ module.exports.ObsManager = class {
       if (on) {
         // Part-way ON: put everything back off, best effort, and do not report on.
         await Promise.allSettled(listed.map(name =>
-          this.obs.call('SetSourceFilterEnabled', {sourceName: name, filterName: BLUR_FILTER_NAME, filterEnabled: false})))
+          this.#call('SetSourceFilterEnabled', {sourceName: name, filterName: BLUR_FILTER_NAME, filterEnabled: false})))
         this.blurOn = false
         this.blurScene = null
         this.#saveBlurState(false, null)
@@ -298,9 +345,11 @@ module.exports.ObsManager = class {
   async #giveUpOnTransitionEnd() {
     if (!this.#botAwaitingEnd) return
     const transition = this.#botTransitions
-    let durationMs = 0
+    let durationMs = MAX_TRANSITION_DURATION_MS // unknown: the old picture may be on the stream that long
     try {
-      durationMs = (await this.obs.call('GetCurrentSceneTransition')).transitionDuration ?? 0
+      // OBS answers null for a fixed transition: that is unknown too.
+      const {transitionDuration} = await this.#call('GetCurrentSceneTransition')
+      if (Number.isFinite(transitionDuration) && transitionDuration > 0) durationMs = transitionDuration
     } catch (err) {
       console.log('Blur: could not read the transition duration: '+err)
     }
@@ -326,7 +375,7 @@ module.exports.ObsManager = class {
     this.#releaseLeftHold()
     if (this.#blurInFlight) await this.#blurInFlight.catch(() => {})
     try {
-      const cur = await this.obs.call('GetCurrentProgramScene')
+      const cur = await this.#call('GetCurrentProgramScene')
       this.#onProgramScene(cur.currentProgramSceneName)
     } catch (err) {
       console.log('Blur transition check failed: '+err)
@@ -374,7 +423,7 @@ module.exports.ObsManager = class {
   async fetchSceneList() {
     if (!this.isConnected) return;
 
-    let data = await this.obs.call('GetSceneList');
+    let data = await this.#call('GetSceneList');
     this.scenes = data.scenes;
 
     return this.scenes;
@@ -386,7 +435,7 @@ module.exports.ObsManager = class {
     let index = this.previewSceneIndex;
     index++;
     if (index < this.scenes.length) {
-      this.obs.call("SetCurrentPreviewScene", {sceneName: this.scenes[index].sceneName});
+      this.#logFailure(this.#call("SetCurrentPreviewScene", {sceneName: this.scenes[index].sceneName}));
     }
   }
 
@@ -396,16 +445,17 @@ module.exports.ObsManager = class {
     let index = this.previewSceneIndex;
     index--;
     if (index >= 0) {
-      this.obs.call("SetCurrentPreviewScene", {sceneName: this.scenes[index].sceneName});
+      this.#logFailure(this.#call("SetCurrentPreviewScene", {sceneName: this.scenes[index].sceneName}));
     }
   }
 
   async setPreviewSourceVolume(dB) {
-    if (!this.isConnected || this.previewSources.length < 1) return;
+    if (!this.isConnected || (this.previewSources.length < 1 && !this.#notRead.preview)) return;
 
     const source = this.previewSources[0]
     // Moving the fader of a source the bot left at the floor would put it on the stream: only the target changes.
-    if (!isAtFadeFloor(source)) await this.#changeDB(source.sourceName, dB)
+    // So too while the preview is being read.
+    if (source && !isAtFadeFloor(source)) await this.#changeDB(source.sourceName, dB)
     this.transitionTargetDB = dB;
   }
 
@@ -440,25 +490,25 @@ module.exports.ObsManager = class {
   async playPausePreviewSource() {
     if (!this.isConnected || this.previewSources.length < 1) return;
 
-    this.#togglePlayPause(this.previewSources[0].sourceName)
+    this.#logFailure(this.#togglePlayPause(this.previewSources[0].sourceName))
   }
 
   async playPauseProgramSource() {
     if (!this.isConnected || this.programSources.length < 1) return;
 
-    this.#togglePlayPause(this.programSources[0].sourceName)
+    this.#logFailure(this.#togglePlayPause(this.programSources[0].sourceName))
   }
 
   async reloadPreviewSource() {
     if (!this.isConnected || this.previewSources.length < 1) return;
 
-    this.#reloadSource(this.previewSources[0].sourceName);
+    this.#logFailure(this.#reloadSource(this.previewSources[0].sourceName));
   }
 
   async reloadProgramSource() {
     if (!this.isConnected || this.programSources.length < 1) return;
 
-    this.#reloadSource(this.programSources[0].sourceName);
+    this.#logFailure(this.#reloadSource(this.programSources[0].sourceName));
   }
 
   async retransformPreviewSource() {
@@ -469,7 +519,7 @@ module.exports.ObsManager = class {
     let sceneItemId = this.previewSources[0].sceneItemId;
     console.log(`GetSceneItemProperties: ${sceneName} / ${sceneItemName}`);
 
-    let properties = await this.obs.call('GetSceneItemTransform', { sceneName: sceneName, sceneItemId: sceneItemId });
+    let properties = await this.#call('GetSceneItemTransform', { sceneName: sceneName, sceneItemId: sceneItemId });
     // console.log(properties);
 
     let width = properties.sceneItemTransform.sourceWidth;
@@ -494,7 +544,7 @@ module.exports.ObsManager = class {
     // newProps.height = height*scale;
     console.log(newProps)
     
-    this.obs.call('SetSceneItemTransform', {sceneName: sceneName, sceneItemId: sceneItemId, sceneItemTransform: newProps });
+    this.#logFailure(this.#call('SetSceneItemTransform', {sceneName: sceneName, sceneItemId: sceneItemId, sceneItemTransform: newProps }));
   }
 
   // True from the press until the crossfade has ended and the studio transition has been sent. A second
@@ -506,9 +556,16 @@ module.exports.ObsManager = class {
     if (this.#transitionRunning) {
       return { ignored: true, notice: 'A transition is already running.' }
     }
+    const notRead = ['preview', 'program'].filter((side) => this.#notRead[side])
+    if (notRead.length > 0) {
+      for (const side of notRead) this.#logFailure(this.#readAgain(side))
+      return { ignored: true, notice: `The bot has not read the ${notRead.join(' and ')} scene from OBS yet. Reading it again: press Transition again in a few seconds.` }
+    }
     this.#transitionRunning = true
     this.#botAwaitingEnd = true
     this.#botTransitions++
+    // Nothing of this transition is sent once this connection has closed.
+    const connection = this.#connection.signal
 
     // What the press saw. Read before the first await: an OBS event can replace any of it, and a preview
     // that arrives from here on sets the target of the next transition.
@@ -526,53 +583,58 @@ module.exports.ObsManager = class {
       }
     } catch (err) {
       console.log('Transition: could not start the preview source: '+err)
+      press.playUnanswered = !!err?.unanswered
     }
 
-    // Crossfade audio in NUDGE_DB increments to the target over the fade time
-    const crossfade = this.#crossfadeTransitionToTarget(press);
+    // Crossfade audio in NUDGE_DB increments to the target over the fade time. Refused volume writes end up
+    // in `refused`, by source name.
+    const refused = new Map()
+    const crossfade = this.#crossfadeTransitionToTarget(press, refused, connection);
 
     // Delay by the visual delay before triggering OBS transition
-    const trigger = new Promise((resolve) => setTimeout(async () => {
+    const trigger = sleep(press.visualDelayMs, connection).then(async () => {
+      if (connection.aborted) return
       try {
         // Again: an unrelated transition may have ended since the press.
         this.#botAwaitingEnd = true
-        await this.obs.call('TriggerStudioModeTransition');
+        await this.#call('TriggerStudioModeTransition');
         if (this.#transitionAdvanceEnabled) {
           this.ttAdvance();
         }
       } catch (err) {
         console.log('Transition: TriggerStudioModeTransition failed: '+err)
       }
-      resolve()
-    }, press.visualDelayMs))
+    })
 
     // However the fade ends, the next press is allowed again.
-    Promise.allSettled([crossfade, trigger]).then((results) => {
+    const failure = Promise.allSettled([crossfade, trigger]).then((results) => {
       for (const r of results) {
         if (r.status === 'rejected') console.log('Transition: crossfade failed: '+r.reason)
       }
       this.#transitionRunning = false
       this.#giveUpOnTransitionEnd().catch((err) => console.log('Blur transition check failed: '+err))
+      return this.#refusedNotice(refused)
     })
-    return { ignored: false }
+    // failure resolves once the transition is over: null, or the one message for the operator.
+    return { ignored: false, failure }
   }
 
   async ttAdvance() {
     if (!this.isConnected) return;
 
     if (this.#ttTransitionDirection === 'advance') {
-      this.#timetable('advance')  
+      this.#logFailure(this.#timetable('advance'))  
     } else if (this.#ttTransitionDirection === 'retract') {
-      this.#timetable('retract')
+      this.#logFailure(this.#timetable('retract'))
     }
   }
 
   async ttRetract() {
     if (!this.isConnected) return;
     if (this.#ttTransitionDirection === 'advance') {
-      this.#timetable('retract')  
+      this.#logFailure(this.#timetable('retract'))  
     } else if (this.#ttTransitionDirection === 'retract') {
-      this.#timetable('advance')
+      this.#logFailure(this.#timetable('advance'))
     }
   }
 
@@ -592,31 +654,55 @@ module.exports.ObsManager = class {
   async nudgePreviewSofter() {
     if (!this.isConnected) return;
 
-    if (!isAtFadeFloor(this.previewSources[0] ?? { dB: 0 })) this.#changeDeltaPreviewDB(-NUDGE_DB)
+    if (!isAtFadeFloor(this.previewSources[0] ?? { dB: 0 })) this.#logFailure(this.#changeDeltaPreviewDB(-NUDGE_DB))
     this.transitionTargetDB -= NUDGE_DB
   }
 
   async nudgePreviewLouder() {
     if (!this.isConnected) return;
 
-    if (!isAtFadeFloor(this.previewSources[0] ?? { dB: 0 })) this.#changeDeltaPreviewDB(NUDGE_DB)
+    if (!isAtFadeFloor(this.previewSources[0] ?? { dB: 0 })) this.#logFailure(this.#changeDeltaPreviewDB(NUDGE_DB))
     this.transitionTargetDB += NUDGE_DB
   }
 
   async #togglePlayPause(sourceName) {
-    const data = await this.obs.call("GetMediaInputStatus", {inputName: sourceName});
+    const data = await this.#call("GetMediaInputStatus", {inputName: sourceName});
     if (data.mediaState == "OBS_MEDIA_STATE_PLAYING") {
-      this.obs.call('TriggerMediaInputAction', { inputName: sourceName, mediaAction: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE" })
+      await this.#call('TriggerMediaInputAction', { inputName: sourceName, mediaAction: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE" })
     } else {
-      this.obs.call('TriggerMediaInputAction', { inputName: sourceName, mediaAction: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY" })
+      await this.#call('TriggerMediaInputAction', { inputName: sourceName, mediaAction: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY" })
     }
   }
 
-  async #crossfadeTransitionToTarget({ programSource, previewSource, targetDB, fadeMs }) {
+  #refusedNotice(refused) {
+    if (refused.size === 0) return null
+    const list = [...refused].map(([name, {err, silencing}]) =>
+      `${name} (${err?.message ?? err})${silencing ? ', which may still be audible' : ''}`)
+    return `OBS rejected a volume write during the transition for ${list.join(' and ')}. Check the level.`
+  }
+
+  // A volume write of the transition. A write OBS refuses is noted and not retried, and the transition goes on.
+  // Once the connection has closed it throws, which stops that fade.
+  // Returns 'ok', 'refused' or 'unanswered'.
+  async #transitionWrite(source, refused, connection, write, {silencing = false} = {}) {
+    connection.throwIfAborted()
+    try {
+      await write()
+      return 'ok'
+    } catch (err) {
+      connection.throwIfAborted()
+      if (!refused.has(source.sourceName)) console.log(`Transition: volume write for ${source.sourceName} failed: ${err}`)
+      if (silencing || !refused.has(source.sourceName)) refused.set(source.sourceName, {err, silencing})
+      return err?.unanswered ? 'unanswered' : 'refused'
+    }
+  }
+
+  async #crossfadeTransitionToTarget({ programSource, previewSource, targetDB, fadeMs, playUnanswered }, refused, connection) {
     if (!this.isConnected || !programSource || !previewSource) return;
 
     // OBS mute silences nothing on the stream (#4) and only hides the meter: clear one someone set.
     if (previewSource.muted) {
+      connection.throwIfAborted()
       await this.#setMute(previewSource.sourceName, false)
       previewSource.muted = false
     }
@@ -625,62 +711,86 @@ module.exports.ObsManager = class {
     // lifting it otherwise would put it on the stream without a fade.
     const previewAtFloor = isAtFadeFloor(previewSource)
     const liftPreview = previewAtFloor && targetDB > MUTE_DB
-    if (liftPreview) {
-      await this.#changeDB(previewSource.sourceName, MUTE_DB)
-      previewSource.dB = MUTE_DB
-    }
+    // The fade goes up from the floor, also after a refused lift.
+    const previewStartDB = liftPreview ? MUTE_DB : previewSource.dB
 
     // The preview only moves up: one already at or above the target is left alone, as before #4.
-    const previewFades = (!previewAtFloor || liftPreview) && previewSource.dB < targetDB
+    const previewFades = (!previewAtFloor || liftPreview) && previewStartDB < targetDB
     // The program only moves down: one already at or below the floor gets the -inf write and no fade.
     const programFades = programSource.dB > MUTE_DB
-    const previewSteps = previewFades ? fadeSteps(previewSource.dB, targetDB) : 0
+    const previewSteps = previewFades ? fadeSteps(previewStartDB, targetDB) : 0
     const programSteps = programFades ? fadeSteps(programSource.dB, MUTE_DB) : 0
     console.log(`Crossfade: ${previewSteps} nudges of ${previewSource.sourceName}, ${programSteps} of ${programSource.sourceName}`)
     if (!previewFades) {
       console.log(`Crossfade: source ${previewSource.sourceName} is at or above ${targetDB}`)
     }
 
-    const fades = []
-    if (previewSteps > 0) fades.push(this.#fadeSource(previewSource, targetDB, fadeMs))
-    if (programSteps > 0) fades.push(this.#fadeSource(programSource, MUTE_DB, fadeMs))
-    await Promise.all(fades)
+    // A fade with an unanswered write sends no more steps, only its final write: a silent OBS costs few time
+    // limits (#25). An unanswered play request counts for the incoming fade: it has spent one already.
+    let previewStalled = !!playUnanswered
+    if (liftPreview && !previewStalled) {
+      const lift = await this.#transitionWrite(previewSource, refused, connection,
+        () => this.#changeDB(previewSource.sourceName, MUTE_DB))
+      if (lift === 'ok') previewSource.dB = MUTE_DB
+      previewStalled = lift === 'unanswered'
+    }
+    const fadePreview = async () => {
+      if (previewSteps === 0) return
+      const stalled = previewStalled ||
+        await this.#fadeSource(previewSource, previewStartDB, targetDB, fadeMs, refused, connection)
+      if (!stalled) return
+      const last = await this.#transitionWrite(previewSource, refused, connection,
+        () => this.#changeDB(previewSource.sourceName, targetDB))
+      if (last === 'ok') previewSource.dB = targetDB
+    }
+    const fadeProgram = async () => {
+      if (programSteps === 0) return
+      await this.#fadeSource(programSource, programSource.dB, MUTE_DB, fadeMs, refused, connection)
+    }
+    // Both fades stop before the transition counts as ended (#25).
+    const failed = (await Promise.allSettled([fadePreview(), fadeProgram()])).find((r) => r.status === 'rejected')
+    if (failed) throw failed.reason
     // The old program ends at -inf and stays there: muted at 0 dB it would still be heard (#4). A fader
-    // between the floor and -inf is not silent either, so it is silenced here too.
-    await this.#silenceProgram(programSource)
+    // between the floor and -inf is not silent either, so it is silenced here too. Only after both fades: until
+    // the incoming source is up, this one is what the stream hears.
+    await this.#transitionWrite(programSource, refused, connection,
+      () => this.#silenceProgram(programSource), {silencing: true})
   }
 
   // One fade step per tick, and the next tick waits for OBS to answer. A tick that comes due while OBS is
   // still answering is dropped, so two writes never overlap. Callers pass one direction; every write is
   // clamped to the target, so the last step lands on it and none goes past it.
-  async #fadeSource(source, targetDB, durationMs) {
-    const startDB = source.dB
+  // Returns true when it gave up on an unanswered write with steps still to go.
+  async #fadeSource(source, startDB, targetDB, durationMs, refused, connection) {
     const steps = fadeSteps(startDB, targetDB)
-    if (steps < 1) return
+    if (steps < 1) return false
     const stepDB = targetDB > startDB ? NUDGE_DB : -NUDGE_DB
     const intervalMs = durationMs / steps
     for (let step = 1; step <= steps; step++) {
       const tickStart = Date.now()
       const nextDB = startDB + step * stepDB
       const valueDB = stepDB > 0 ? Math.min(nextDB, targetDB) : Math.max(nextDB, targetDB)
-      await this.#changeDB(source.sourceName, valueDB)
-      source.dB = valueDB
+      const outcome = await this.#transitionWrite(source, refused, connection,
+        () => this.#changeDB(source.sourceName, valueDB))
+      if (outcome === 'ok') source.dB = valueDB
+      if (outcome === 'unanswered') return step < steps
       const remainingMs = intervalMs - (Date.now() - tickStart)
-      if (remainingMs > 0) await sleep(remainingMs)
+      if (remainingMs > 0) await sleep(remainingMs, connection)
     }
+    return false
   }
 
   async #reloadSource(sourceName) {
-    let data = await this.obs.call('GetInputSettings', { inputName: sourceName })
-    await this.obs.call('TriggerMediaInputAction', { inputName: sourceName, mediaAction: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"})
-    this.obs.call('SetInputSettings', {
+    let data = await this.#call('GetInputSettings', { inputName: sourceName })
+    await this.#call('TriggerMediaInputAction', { inputName: sourceName, mediaAction: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"})
+    await this.#call('SetInputSettings', {
       inputName: sourceName,
       inputSettings: data.inputSettings
     })
   }
 
   async #setMute(sourceName, isMuted) {
-    await this.obs.call("SetInputMute", { inputName: sourceName, inputMuted: isMuted })
+    await this.#call("SetInputMute", { inputName: sourceName, inputMuted: isMuted })
   }
   
   // obs-websocket takes nothing below -100 dB (#7). A program source at -inf cannot go softer; one that
@@ -716,11 +826,11 @@ module.exports.ObsManager = class {
 
   async #playSource(sourceName) {
     // console.log("#playSource: "+sourceName)
-    await this.obs.call('TriggerMediaInputAction', { inputName: sourceName, mediaAction: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY"})
+    await this.#call('TriggerMediaInputAction', { inputName: sourceName, mediaAction: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY"})
   }
 
   async #silence(sourceName) {
-    await this.obs.call('SetInputVolume', { inputName: sourceName, inputVolumeMul: 0 })
+    await this.#call('SetInputVolume', { inputName: sourceName, inputVolumeMul: 0 })
   }
 
   async #silenceProgram(source) {
@@ -729,26 +839,27 @@ module.exports.ObsManager = class {
   }
 
   async #changeDB(sourceName, newDB) {
-    await this.obs.call('SetInputVolume', { inputName: sourceName, inputVolumeDb: newDB })
+    await this.#call('SetInputVolume', { inputName: sourceName, inputVolumeDb: newDB })
   }
 
-  #timetable (direction) {
+  async #timetable (direction) {
     if (direction === 'retract') {
-      // this.obs.call('TriggerHotkeyByName', { hotkeyName: 'ROTATE_ccw' })
-      this.obs.call('TriggerHotkeyByKeySequence', { keyId: 'OBS_KEY_NUMASTERISK' })
+      // this.#call('TriggerHotkeyByName', { hotkeyName: 'ROTATE_ccw' })
+      return this.#call('TriggerHotkeyByKeySequence', { keyId: 'OBS_KEY_NUMASTERISK' })
     } else {
-      // this.obs.call('TriggerHotkeyByName', { hotkeyName: 'ROTATE_cw' })
-      this.obs.call('TriggerHotkeyByKeySequence', { keyId: 'OBS_KEY_NUMMINUS' })
+      // this.#call('TriggerHotkeyByName', { hotkeyName: 'ROTATE_cw' })
+      return this.#call('TriggerHotkeyByKeySequence', { keyId: 'OBS_KEY_NUMMINUS' })
     }
   }
 
   /**
    * @param nconf
    * @param {Function} priorityUpdateFunc
-   * @param {{reconnectIntervalMs?: number, client?: object, autoConnect?: boolean}} [options] test seams; defaults match production
+   * @param {{reconnectIntervalMs?: number, requestTimeoutMs?: number, client?: object, autoConnect?: boolean}} [options] test seams; defaults match production
    */
   constructor(nconf, priorityUpdateFunc, options = {}) {
     this.#reconnectIntervalMs = options.reconnectIntervalMs ?? RECONNECT_INTERVAL_MS
+    this.#requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
     // options.client / options.autoConnect exist so tests can inject a fake OBS client
     if (options.client) this.obs = options.client
     this.#blurStateFile = nconf.get('blur_state_file') || 'blur-state.json'
@@ -767,13 +878,13 @@ module.exports.ObsManager = class {
     this.obs.on('CurrentProgramSceneChanged', async (data) => {
       this.#onProgramScene(data.sceneName)
       this.#followProgram()
-      await this.#updateProgramScene(data.sceneName);
+      await this.#updateProgramScene(data.sceneName).catch((err) => console.log('Program scene update failed: '+err))
       this.#priorityUpdate();
     })
     this.obs.on('SceneTransitionStarted', () => { this.#obsTransitioning = true })
     this.obs.on('SceneTransitionEnded', () => { this.#onTransitionEnded() })
     this.obs.on('CurrentPreviewSceneChanged', async (data) => {
-      await this.#updatePreviewScene(data.sceneName)
+      await this.#updatePreviewScene(data.sceneName).catch((err) => console.log('Preview scene update failed: '+err))
       this.#priorityUpdate()
     })
     this.obs.on('InputVolumeChanged', (data) => {
@@ -860,7 +971,12 @@ module.exports.ObsManager = class {
 
     this.obs.connect( parsedAddress, this.obsPassword )
       .then( () => {
-        this.#onOBSConnected();
+        const connection = this.#connection.signal
+        this.#onOBSConnected().catch((err) => {
+          console.log('Could not finish connecting to OBS: '+err)
+          // Drop the connection: its close handler arms the reconnect. One already gone has done that.
+          if (!connection.aborted) this.obs.disconnect()
+        });
       })
       .catch(err => {
         // this.onOBSError(err)
@@ -872,12 +988,60 @@ module.exports.ObsManager = class {
     this.obs.disconnect()
   }
 
+  /**
+   * Read the sources of one side's scene. Only the latest read of a side, on the connection it started on, counts:
+   * returns false for any other, which changes nothing.
+   */
+  async #readSources(side, sceneName) {
+    const read = ++this.#reads[side]
+    const connection = this.#connection.signal
+    this.#markNotRead(side)
+    this.#reading[side]++
+    try {
+      const sources = await this.#fetchSources(sceneName)
+      if (read !== this.#reads[side] || connection.aborted) return false
+      this[`${side}Sources`] = sources
+      this.#notRead[side] = false
+      return true
+    } finally {
+      this.#reading[side]--
+    }
+  }
+
+  #markNotRead(side) {
+    this.#notRead[side] = true
+    this[`${side}Sources`] = []
+  }
+
+  /** For a refused press: scene name first, then its sources, unless a read of this side is already running. */
+  async #readAgain(side) {
+    if (this.#reading[side] > 0) return
+    const read = this.#reads[side]
+    let scene
+    this.#reading[side]++
+    try {
+      scene = side === 'program'
+        ? (await this.#call('GetCurrentProgramScene')).currentProgramSceneName
+        : (await this.#call('GetCurrentPreviewScene')).currentPreviewSceneName
+    } finally {
+      this.#reading[side]--
+    }
+    if (read !== this.#reads[side]) return // a scene event has started a newer read
+    if (side === 'program') {
+      this.#onProgramScene(scene)
+      this.#followProgram()
+      await this.#updateProgramScene(scene)
+    } else {
+      await this.#updatePreviewScene(scene)
+    }
+    this.#priorityUpdate()
+  }
+
   async #updateProgramScene(name) {
     this.programSceneName = name;
     this.programSceneIndex = this.#findSceneIndex(name)
 
-    this.programSources = await this.#fetchSources(name);
-    this.#syncRtmpAll();
+    if (await this.#readSources('program', name)) this.#logFailure(this.#syncRtmpAll());
   }
 
   async #updatePreviewScene(name) {
@@ -889,38 +1053,41 @@ module.exports.ObsManager = class {
     const duringTransition = this.#transitionRunning
     if (duringTransition) this.transitionTargetDB = DEFAULT_TARGET_DB
 
-    this.previewSources = await this.#fetchSources(name);
+    if (!await this.#readSources('preview', name)) return
 
     if (!duringTransition && this.previewSources.length > 0 && this.previewSources[0]) {
       this.transitionTargetDB = isAtInf(this.previewSources[0]) ? DEFAULT_TARGET_DB : this.previewSources[0].dB;
     }
-    this.#syncRtmpAll();
+    this.#logFailure(this.#syncRtmpAll());
   }
 
   async #syncRtmpAll() {
+    // With a side not read its list is empty, which would switch its item off for a moment.
+    if (this.#notRead.program || this.#notRead.preview) return
+
     const trackMap = new Map(this.rtmpAllMap);
 
     for (const s of this.programSources.concat(this.previewSources)) {
       const rs = trackMap.get(s.sourceName)
       if (rs) {
         trackMap.delete(s.sourceName)
-        await this.obs.call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: rs.sceneItemId, sceneItemEnabled: true})
+        await this.#call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: rs.sceneItemId, sceneItemEnabled: true})
       }
     }
 
     for (const rs of trackMap.values()) {
-      await this.obs.call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: rs.sceneItemId, sceneItemEnabled: false})
+      await this.#call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: rs.sceneItemId, sceneItemEnabled: false})
     }
   }
 
   async #fetchSources(sceneName) {
 
-    let response = await this.obs.call('GetSceneItemList', {sceneName: sceneName});
+    let response = await this.#call('GetSceneItemList', {sceneName: sceneName});
     let sources = response.sceneItems.filter(s => s.inputKind==="ffmpeg_source");
     for (const s of sources) {
-      let volData = await this.obs.call('GetInputVolume', {inputName: s.sourceName})
-      let muteData = await this.obs.call('GetInputMute', {inputName: s.sourceName})
-      let sourceSettings = await this.obs.call('GetInputSettings', {inputName: s.sourceName});
+      let volData = await this.#call('GetInputVolume', {inputName: s.sourceName})
+      let muteData = await this.#call('GetInputMute', {inputName: s.sourceName})
+      let sourceSettings = await this.#call('GetInputSettings', {inputName: s.sourceName});
       // console.log(sourceSettings);
 
       s.dB = volData.inputVolumeDb;
@@ -949,6 +1116,8 @@ module.exports.ObsManager = class {
   async #onOBSConnected() {
     clearInterval(this.#reconnectInterval)
     this.#awaitingReconcile = true
+    this.#markNotRead('program')
+    this.#markNotRead('preview')
     this.isConnected = true
     try {
       this.scenes = await this.fetchSceneList();
@@ -959,14 +1128,14 @@ module.exports.ObsManager = class {
           this.rtmpAllMap = new Map(this.rtmpAllSources.map((s) => [s.sourceName, s]));
           for (const s of this.rtmpAllSources) {
             // console.log(s)
-            await this.obs.call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: s.sceneItemId, sceneItemEnabled: false});
+            await this.#call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: s.sceneItemId, sceneItemEnabled: false});
           }
         }
       }
-      let programScene = await this.obs.call('GetCurrentProgramScene');
+      let programScene = await this.#call('GetCurrentProgramScene');
       await this.#updateProgramScene(programScene.currentProgramSceneName)
       try {
-        let previewScene = await this.obs.call('GetCurrentPreviewScene');
+        let previewScene = await this.#call('GetCurrentPreviewScene');
         await this.#updatePreviewScene(previewScene.currentPreviewSceneName)
       } catch (err) {
         console.log(err);
@@ -991,10 +1160,16 @@ module.exports.ObsManager = class {
   }
 
   async #onOBSDisconnected() {
+    // Their waiters run after this method, and see the connection as gone.
+    this.#connection.abort()
+    this.#connection = new AbortController()
+    for (const fail of this.#pendingRequests) fail('connection closed before the answer')
     clearInterval(this.#reconnectInterval)
     if (this.#closed) return
     // An end event sent while disconnected never arrives.
     this.#clearTransition()
+    this.#markNotRead('program')
+    this.#markNotRead('preview')
     if (this.isConnected == true) {
       this.isConnected = false
       this.previewSceneName = "unknown"
