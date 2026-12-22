@@ -81,6 +81,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
     it('loads scenes, program and preview scenes and their ffmpeg sources', async () => {
       newManager()
       await connected()
+      await quiet() // the media states are read after the sources are published
 
       assert.deepEqual(manager.scenes.map((s) => s.sceneName), ['RTMP All', 'Scene A', 'Scene B', 'Scene C', 'DSK 1'])
       assert.equal(manager.programSceneName, 'Scene A')

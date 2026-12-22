@@ -12,6 +12,17 @@ const MIN_PRIORITY_UPDATE_INTERVAL_MS = 1000;
 // A request OBS has not answered within this counts as refused. The client itself waits for ever (#25).
 const REQUEST_TIMEOUT_MS = 5000
 
+// What the presser is told when a request did not end in success. The error itself only goes to the log: an OBS
+// comment can hold anything.
+const PRESS_REFUSED = 'OBS refused the press.'
+const PRESS_UNKNOWN = 'OBS did not answer. The press may have worked; check the status box.'
+const TIMETABLE_UNKNOWN = 'OBS did not answer. The press may have worked; check the timetable.'
+const RELOAD_SETTINGS_REFUSED = 'Partly done: OBS accepted the restart, but refused to re-apply the source settings.'
+const RELOAD_SETTINGS_UNKNOWN = 'Partly done: OBS accepted the restart, but did not answer when asked to re-apply the source settings.'
+
+// OBS said no: an answer with an obs-websocket status code. Anything else leaves the effect unknown.
+const isRefusal = (err) => !err?.unanswered && Number.isInteger(err?.code)
+
 // The longest transition OBS allows: SetCurrentSceneTransitionDuration takes 50 to 20000 ms
 // (obs-websocket, docs/generated/protocol.md).
 const MAX_TRANSITION_DURATION_MS = 20000
@@ -524,16 +535,17 @@ module.exports.ObsManager = class {
     if (this.#notRead[side]) return `the bot has not read the ${side} scene from OBS yet.`
     const source = this[`${side}Sources`][0]
     if (!source) return `there is no ${side} media source.`
-    return this.#refusal(act(source.sourceName))
+    return this.#outcome(act(source.sourceName))
   }
 
-  async #refusal(request) {
+  async #outcome(request, unknown = PRESS_UNKNOWN) {
     try {
       await request
       return null
     } catch (err) {
       console.log('OBS request failed: '+err)
-      return `OBS did not take the request: ${err?.message ?? err}`
+      if (err?.restarted) return isRefusal(err) ? RELOAD_SETTINGS_REFUSED : RELOAD_SETTINGS_UNKNOWN
+      return isRefusal(err) ? PRESS_REFUSED : unknown
     }
   }
 
@@ -840,7 +852,7 @@ module.exports.ObsManager = class {
     if (!this.isConnected) return 'OBS is not connected.'
     const direction = directions[this.#ttTransitionDirection]
     if (!direction) return 'there is no timetable direction configured (tt_transition_direction).'
-    return this.#refusal(this.#timetable(direction))
+    return this.#outcome(this.#timetable(direction), TIMETABLE_UNKNOWN)
   }
 
   // Returns a notice for the presser when nothing was written, null otherwise.
@@ -989,10 +1001,14 @@ module.exports.ObsManager = class {
   async #reloadSource(sourceName) {
     let data = await this.#call('GetInputSettings', { inputName: sourceName })
     await this.#call('TriggerMediaInputAction', { inputName: sourceName, mediaAction: "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"})
-    await this.#call('SetInputSettings', {
-      inputName: sourceName,
-      inputSettings: data.inputSettings
-    })
+    try {
+      await this.#call('SetInputSettings', {
+        inputName: sourceName,
+        inputSettings: data.inputSettings
+      })
+    } catch (err) {
+      throw Object.assign(err, {restarted: true})
+    }
   }
 
   async #setMute(sourceName, isMuted) {
@@ -1211,10 +1227,10 @@ module.exports.ObsManager = class {
     try {
       const sources = await this.#fetchSources(sceneName)
       if (read !== this.#reads[side] || connection.aborted) return false
-      // A media event during the read found no source to update: compose the lines again.
-      for (const s of sources) s.status = this.#makeSourceStatus(s)
       this[`${side}Sources`] = sources
       this.#notRead[side] = false
+      // Not awaited: the audio levels must not wait for the media states.
+      for (const source of sources) this.#readMedia(source.sourceName)
       return true
     } finally {
       this.#reading[side]--
@@ -1311,9 +1327,7 @@ module.exports.ObsManager = class {
     for (const s of sources) {
       let volData = await this.#call('GetInputVolume', {inputName: s.sourceName})
       let muteData = await this.#call('GetInputMute', {inputName: s.sourceName})
-      // Alongside the settings: the media state costs no extra round trip.
-      let [sourceSettings] = await Promise.all([
-        this.#call('GetInputSettings', {inputName: s.sourceName}), this.#readMedia(s.sourceName)])
+      let sourceSettings = await this.#call('GetInputSettings', {inputName: s.sourceName});
       // console.log(sourceSettings);
 
       s.dB = volData.inputVolumeDb;
@@ -1331,24 +1345,31 @@ module.exports.ObsManager = class {
   }
 
   /**
-   * Ask OBS for a source's media state and update the lines that show it. Only the latest read of a source, on
-   * the connection it started on, counts. It belongs to the source, so a scene change does not void it.
+   * Ask OBS for a source's media state. The lines show none from here until the newest read of the source, on the
+   * connection it started on, has answered. It belongs to the source, so a scene change does not void it.
    */
   async #readMedia(name) {
     const read = (this.#mediaReads.get(name) ?? 0) + 1
     this.#mediaReads.set(name, read)
     const connection = this.#connection.signal
-    let state // stays unknown, and unshown, when OBS does not answer
+    this.#showMedia(name, this.#mediaStates.delete(name))
+    let state // stays unshown when OBS does not answer
     try {
       state = (await this.#call('GetMediaInputStatus', {inputName: name})).mediaState
     } catch (err) {
       console.log(`Could not read the media state of ${name}: ${err}`)
+      return
     }
-    if (read !== this.#mediaReads.get(name) || connection.aborted || state === this.#mediaStates.get(name)) return
+    if (read !== this.#mediaReads.get(name) || connection.aborted) return
     this.#mediaStates.set(name, state)
+    this.#showMedia(name, true)
+  }
+
+  /** Compose the lines of a source again; `changed` also redraws the status box. */
+  #showMedia(name, changed) {
     const shown = [...this.programSources, ...this.previewSources].filter((s) => s.sourceName === name)
     for (const s of shown) s.status = this.#makeSourceStatus(s)
-    if (shown.length > 0) this.#priorityUpdate()
+    if (changed && shown.length > 0) this.#priorityUpdate()
   }
 
   #onOBSError(err) {
@@ -1409,6 +1430,7 @@ module.exports.ObsManager = class {
     // Their waiters run after this method, and see the connection as gone.
     this.#connection.abort()
     this.#connection = new AbortController()
+    this.#mediaStates.clear()
     for (const fail of this.#pendingRequests) fail('connection closed before the answer')
     clearInterval(this.#reconnectInterval)
     if (this.#closed) return
