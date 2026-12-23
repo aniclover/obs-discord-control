@@ -2,6 +2,7 @@
 // The cover never touches OBS itself: it only calls setBlur through the manager.
 
 const fs = require('node:fs')
+const { saveStateFile } = require('./obs.cjs')
 
 const DEFAULT_TIMEOUT_SECS = 1.5
 const DEFAULT_OUTAGE_NOTICE_SECS = 30
@@ -56,7 +57,7 @@ module.exports.CoverWatcher = class {
   #staleCheckedAt = null
   #channelNotWorking = false // Discord accepted a not-working line and it has not ended
   #noticeSending = false
-  #owedNotice = null
+  #owedNotice = false
   #recoveryLengthMs = null
   #recoveredAt = null
 
@@ -128,7 +129,8 @@ module.exports.CoverWatcher = class {
   #loadCoverOutage() {
     try {
       const saved = JSON.parse(fs.readFileSync(this.#stateFile, 'utf8'))
-      const since = saved?.coverOutage?.since
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return null
+      const since = saved.coverOutage?.since
       return Number.isFinite(since) ? { since } : null
     } catch (err) {
       return null
@@ -136,15 +138,9 @@ module.exports.CoverWatcher = class {
   }
 
   #saveCoverOutage() {
-    try {
-      let state = {}
-      try { state = JSON.parse(fs.readFileSync(this.#stateFile, 'utf8')) } catch (err) {}
-      if (this.#channelNotWorking) state.coverOutage = { since: this.#outageSince }
-      else delete state.coverOutage
-      fs.writeFileSync(this.#stateFile, JSON.stringify(state))
-    } catch (err) {
-      console.log('Could not save cover state: '+err)
-    }
+    saveStateFile(this.#stateFile, {
+      coverOutage: this.#channelNotWorking ? { since: this.#outageSince } : undefined,
+    }, 'cover')
   }
 
   #enqueuePost(text, after = null) {
@@ -192,14 +188,14 @@ module.exports.CoverWatcher = class {
     this.#enqueuePost(text, ok => {
       this.#noticeSending = false
       if (ok) {
-        this.#owedNotice = null
+        this.#owedNotice = false
         this.#channelNotWorking = true
         this.#saveCoverOutage()
         this.#syncNotice()
       } else if (this.#logical === 'outage') {
-        this.#owedNotice = text
+        this.#owedNotice = true
       } else {
-        this.#owedNotice = null
+        this.#owedNotice = false
         if (!this.#channelNotWorking && this.#logical === 'good') {
           this.#recoveryLengthMs = null
           this.#outageSince = Date.now()
@@ -253,7 +249,7 @@ module.exports.CoverWatcher = class {
     if (this.#logical !== 'outage') return
     if (this.#owedNotice) {
       this.#clearOutageTimer()
-      this.#sendNotice(this.#owedNotice)
+      this.#sendNotice(this.#notWorkingText())
       return
     }
     if (this.#stalePostsAtOnce() || force) {
@@ -305,7 +301,7 @@ module.exports.CoverWatcher = class {
       this.#logical = 'off'
       this.#outageCause = null
       this.#staleCheckedAt = null
-      this.#owedNotice = null
+      this.#owedNotice = false
       this.#recoveryLengthMs = null
       if (!this.#channelNotWorking) this.#outageSince = Date.now()
       this.#syncNotice()
@@ -327,7 +323,7 @@ module.exports.CoverWatcher = class {
     this.#logical = 'good'
     this.#outageCause = null
     this.#staleCheckedAt = null
-    this.#owedNotice = null
+    this.#owedNotice = false
     this.#clearOutageTimer()
     if (this.#channelNotWorking || this.#noticeSending) {
       if (this.#recoveryLengthMs === null) this.#recoveryLengthMs = Math.max(0, now - this.#outageSince)

@@ -68,6 +68,27 @@ const NUDGE_DB = 0.5;
 const MUTED_PRESS = 'Mute is on: the change takes effect when mute goes off.'
 module.exports.MUTED_PRESS = MUTED_PRESS
 
+// One state file writer: merges a patch into the current object (undefined deletes a key),
+// writes a temporary file and renames it into place, so a failed write leaves the old file.
+function saveStateFile(file, patch, label = 'state') {
+  try {
+    let state = {}
+    try {
+      const current = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (current && typeof current === 'object' && !Array.isArray(current)) state = current
+    } catch (err) {}
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) delete state[key]
+      else state[key] = value
+    }
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(state))
+    fs.renameSync(`${file}.tmp`, file)
+  } catch (err) {
+    console.log(`Could not save ${label} state: `+err)
+  }
+}
+module.exports.saveStateFile = saveStateFile
+
 // The lowest level a fade steps through. From there the fader goes to -inf.
 const MUTE_DB = -80;
 
@@ -232,13 +253,7 @@ module.exports.ObsManager = class {
   }
 
   #saveBlurState(on, scene, source = this.blurSource) {
-    try {
-      let state = {}
-      try { state = JSON.parse(fs.readFileSync(this.#blurStateFile, 'utf8')) } catch (err) {}
-      fs.writeFileSync(this.#blurStateFile, JSON.stringify({...state, on, scene, source}))
-    } catch (err) {
-      console.log('Could not save blur state: '+err)
-    }
+    saveStateFile(this.#blurStateFile, {on, scene, source}, 'blur')
   }
 
   /** What a restart needs for a held source: its base, or the two it may turn out to be in a running transition. */
@@ -264,12 +279,7 @@ module.exports.ObsManager = class {
       ? {from: this.#press.programScene, to: this.#press.previewScene} : undefined
     const state = {on: this.muteOn, scene: this.muteScene, source: this.muteSource, sources, transition,
       strays: Object.fromEntries(this.#strays)}
-    try {
-      fs.writeFileSync(`${this.#muteStateFile}.tmp`, JSON.stringify(state))
-      fs.renameSync(`${this.#muteStateFile}.tmp`, this.#muteStateFile)
-    } catch (err) {
-      console.log('Could not save mute state: '+err)
-    }
+    saveStateFile(this.#muteStateFile, state, 'mute')
   }
 
   #loadMuteState() {

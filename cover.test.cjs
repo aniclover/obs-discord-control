@@ -491,6 +491,24 @@ test('a failed not-working post is retried on the next poll while the outage las
   assert.match(posts.at(-1), /^✅ The copyright watch is working again/)
 })
 
+test('a retried not-working line names the current cause', async (t) => {
+  const { w, posts, ctl, postCtl } = fakeClock(t)
+  await w.poll()
+  ctl.down = true
+  postCtl.fail = 1
+  await w.poll()
+  t.mock.timers.tick(30000)
+  await flush()
+  assert.equal(notWorking(posts).length, 0)
+  ctl.down = false
+  ctl.state.stale = true
+  ctl.state.checkedAt = '2026-01-01T22:46:00Z'
+  await w.poll()
+  await flush()
+  const since = Math.floor(Date.parse('2026-01-01T22:46:00Z') / 1000)
+  assert.deepEqual(posts, [NOT_WORKING(`no fresh reading from YouTube since <t:${since}:t>`)])
+})
+
 test('no working-again line goes out if the not-working line was never accepted', async (t) => {
   const { w, posts, ctl, postCtl } = fakeClock(t)
   await w.poll()
@@ -581,6 +599,60 @@ test('saving blur state keeps the saved cover outage', async (t) => {
   const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
   assert.equal(saved.on, true)
   assert.ok(saved.coverOutage)
+})
+
+test('an outage save keeps the saved manual blur choice across a restart', async (t) => {
+  const { m, fake, w, posts, ctl, stateFile, spawn } = fakeClock(t, {}, { saved: { on: true, scene: 'Scene A', source: 'manual' } })
+  fake.filters['RTMP 1'].Blur = true
+  await m.reconcileBlur()
+  assert.equal(m.blurSource, 'manual')
+  assert.equal(m.blurOn, true)
+  ctl.down = true
+  await w.poll()
+  t.mock.timers.tick(30000)
+  await flush()
+  assert.equal(notWorking(posts).length, 1)
+  const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+  assert.equal(saved.on, true)
+  assert.equal(saved.source, 'manual')
+  assert.ok(saved.coverOutage)
+  w.stop()
+  t.mock.timers.tick(60000)
+  const b = spawn()
+  b.fake.filters['RTMP 1'].Blur = true
+  await b.m.reconcileBlur()
+  assert.equal(b.m.blurSource, 'manual')
+  assert.equal(b.m.blurOn, true)
+  ctl.down = false
+  await b.w.poll()
+  await flush()
+  assert.equal(posts.at(-1), '✅ The copyright watch is working again, after 1 min 30 s.')
+  const after = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+  assert.equal(after.on, true)
+  assert.equal(after.source, 'manual')
+  assert.ok(!('coverOutage' in after))
+  await b.m.reconcileBlur()
+  assert.equal(b.m.blurSource, 'manual')
+  assert.equal(b.m.blurOn, true)
+})
+
+test('a failed state write leaves the old state file intact', async (t) => {
+  const { w, ctl, stateFile } = fakeClock(t, {}, { saved: { on: true, scene: 'Scene A', source: 'manual' } })
+  const realWrite = fs.writeFileSync
+  const spy = mock.method(fs, 'writeFileSync', (file, data) => {
+    if (file === stateFile || file === `${stateFile}.tmp`) {
+      realWrite(file, '')
+      throw new Error('disk full')
+    }
+    return realWrite(file, data)
+  })
+  try {
+    ctl.down = true
+    await w.poll()
+    t.mock.timers.tick(30000)
+    await flush()
+  } finally { spy.mock.restore() }
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { on: true, scene: 'Scene A', source: 'manual' })
 })
 
 test('stale without a checkedAt follows the 30 s rule, not at once', async (t) => {
