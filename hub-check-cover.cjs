@@ -57,7 +57,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     const config = {
       blur_state_file: path.join(dir, 'blur-state.json'), tt_transition_direction: 'none', transition_advance_enabled: false,
       unison_cover_url: await endpoint.listen(), unison_cover_token: endpoint.token, cover_poll_secs: pollSecs,
-      cover_mute_after_secs: muteAfterSecs
+      cover_outage_notice_secs: pollSecs, cover_mute_after_secs: muteAfterSecs
     }
     const nconf = { get: (key) => config[key] }
 
@@ -186,16 +186,18 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     endpoint.down = true
     ok = await twoPolls()
     let muteHeld = manager.muteOn && (await programFader()).inputVolumeMul === 0
-    check('endpoint unreachable: blur and mute hold, one post',
-      ok && same(await blurred(), expectedA) && muteHeld && count(/unreachable/) === 1,
-      `${count(/unreachable/)} post(s), mute ${muteHeld ? 'held' : 'not held'}`)
+    check('endpoint unreachable: blur and mute hold, one not-working post',
+      ok && same(await blurred(), expectedA) && muteHeld && count(/not working/) === 1,
+      `${count(/not working/)} post(s), mute ${muteHeld ? 'held' : 'not held'}`)
     endpoint.down = false
+    endpoint.set({ cover: true, stale: false })
+    await twoPolls() // a fresh answer says it is working again
     endpoint.set({ cover: false, stale: true })
     ok = await twoPolls()
     muteHeld = manager.muteOn && (await programFader()).inputVolumeMul === 0
-    check('stale answer: blur and mute hold, one post',
-      ok && same(await blurred(), expectedA) && muteHeld && count(/stale/) === 1,
-      `${count(/stale/)} post(s), mute ${muteHeld ? 'held' : 'not held'}`)
+    check('stale answer: blur and mute hold, one more not-working post',
+      ok && same(await blurred(), expectedA) && muteHeld && count(/not working/) === 2,
+      `${count(/not working/)} post(s), mute ${muteHeld ? 'held' : 'not held'}`)
     endpoint.set({ cover: true, stale: false })
     await twoPolls()
 

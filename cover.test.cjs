@@ -13,6 +13,38 @@ const OFF = { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false }
 const ON_A = { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false }
 const { mock } = require('node:test')
 const tick = (ms = 20) => new Promise(r => setTimeout(r, ms))
+const flush = () => new Promise(setImmediate)
+
+// A watcher on a fake clock and a fake fetch, so the outage timer can be driven without real waiting.
+function fakeClock(t, cfg = {}, { saved = null } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-'))
+  const stateFile = path.join(dir, 'state.json')
+  if (saved) fs.writeFileSync(stateFile, JSON.stringify(saved))
+  const conf = {
+    blur_state_file: stateFile, unison_cover_url: 'http://example.invalid/cover',
+    unison_cover_token: 'test-token', cover_poll_secs: 2, ...cfg,
+  }
+  const fake = new FakeObs()
+  const m = new ObsManager({ get: k => conf[k] }, null, { client: fake, autoConnect: false })
+  m.isConnected = true
+  m.programSceneName = 'Scene A'
+  const posts = []
+  const w = new CoverWatcher({ get: k => conf[k] }, m, async text => { posts.push(text) })
+  const ctl = {
+    down: false, status: 200,
+    state: { cover: false, since: '2026-01-01T00:00:00Z', checkedAt: '2026-01-01T00:00:05Z', stale: false },
+  }
+  const fetchSpy = mock.method(global, 'fetch', async () => {
+    if (ctl.down) throw new TypeError('fetch failed')
+    if (ctl.status !== 200) return { ok: false, status: ctl.status }
+    return { ok: true, json: async () => ({ ...ctl.state }) }
+  })
+  t.after(() => { w.stop(); fetchSpy.mock.restore(); t.mock.timers.reset() })
+  return { m, fake, w, posts, ctl, stateFile, conf }
+}
+
+const NOT_WORKING = suffix => `⚠️ The copyright watch is not working (${suffix}). Blur and Mute stay as they are. Watch YouTube Studio yourself and use the buttons. I will post here when it is back.`
 
 async function setup(cfg = {}, { url = true, saved = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-'))
@@ -233,42 +265,172 @@ test('stale changes nothing and posts once per stale episode', async () => {
   await w.poll(); await w.poll(); await w.poll()
   assert.equal(m.blurOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
-  assert.equal(posts.filter(p => /stale/.test(p)).length, 1)
+  assert.equal(notWorking(posts).length, 1)
   // fresh again, then stale again: a new episode posts again
   endpoint.set({ stale: false })
   await w.poll()
   assert.equal(m.blurOn, false)
   endpoint.set({ stale: true })
   await w.poll()
-  assert.equal(posts.filter(p => /stale/.test(p)).length, 2)
+  assert.equal(notWorking(posts).length, 2)
 })
 
-test('outage keeps the state and posts once per outage', async () => {
-  const { m, fake, w, endpoint, posts } = await setup()
-  endpoint.set({ cover: true })
+test('outage keeps the state and posts once per outage', async (t) => {
+  const { m, fake, w, posts, ctl } = fakeClock(t)
+  ctl.state.cover = true
   await w.poll()
-  endpoint.down = true
+  ctl.down = true
   await w.poll(); await w.poll(); await w.poll()
+  t.mock.timers.tick(30000)
+  await flush()
   assert.equal(m.blurOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
-  assert.equal(posts.filter(p => /unreachable/.test(p)).length, 1)
-  assert.match(posts.find((p) => /unreachable/.test(p)), /blur and mute stay as they are/)
-  endpoint.down = false
-  endpoint.set({ cover: false })
+  assert.equal(notWorking(posts).length, 1)
+  assert.match(notWorking(posts)[0], /Blur and Mute stay as they are/)
+  ctl.down = false
+  ctl.state.cover = false
   await w.poll()
   assert.equal(m.blurOn, false)
-  endpoint.down = true
+  ctl.down = true
   await w.poll()
-  assert.equal(posts.filter(p => /unreachable/.test(p)).length, 2, 'a second outage posts again')
+  t.mock.timers.tick(30000)
+  await flush()
+  assert.equal(notWorking(posts).length, 2, 'a second outage posts again')
 })
 
-test('a wrong token counts as an outage, not as cover:false', async () => {
-  const { m, w, endpoint, posts } = await setup({ unison_cover_token: 'wrong' })
-  endpoint.set({ cover: true })
+test('a 10 s gap posts nothing; a 40 s gap posts not working and working again with the length', async (t) => {
+  const { w, posts, ctl } = fakeClock(t)
+  await w.poll() // fresh answer at 0 s
+  ctl.down = true
+  t.mock.timers.tick(10000)
+  assert.deepEqual(posts, [], 'a 10 s gap posts nothing')
+  ctl.down = false
+  await w.poll() // fresh again at 10 s
+  assert.deepEqual(posts, [])
+
+  ctl.down = true
+  await w.poll() // fails at 10 s
+  t.mock.timers.tick(10000) // 20 s: 10 s into the outage
+  await w.poll()
+  assert.deepEqual(posts, [], 'still under the notice time')
+  t.mock.timers.tick(10000) // 30 s: 20 s into the outage
+  await flush()
+  assert.deepEqual(posts, [])
+  t.mock.timers.tick(10000) // 40 s: 30 s after the last good answer; the timer posts, no poll needed
+  await flush()
+  assert.deepEqual(posts, [NOT_WORKING('no answer for 30 s')])
+  t.mock.timers.tick(10000) // 50 s: 40 s into the outage
+  await w.poll() // still down: no second line
+  assert.equal(posts.length, 1)
+  ctl.down = false
+  await w.poll() // fresh at 50 s, 40 s after the last good answer
+  assert.deepEqual(posts, [
+    NOT_WORKING('no answer for 30 s'),
+    '✅ The copyright watch is working again, after 40 s.',
+  ])
+})
+
+test('stale posts at once; recovery posts once; stale turning into no answer posts nothing more', async (t) => {
+  const { w, posts, ctl } = fakeClock(t)
+  await w.poll()
+  ctl.state.stale = true
+  ctl.state.checkedAt = '2026-01-01T22:46:00Z'
+  await w.poll()
+  const since = Math.floor(Date.parse('2026-01-01T22:46:00Z') / 1000)
+  assert.deepEqual(posts, [NOT_WORKING(`no fresh reading from YouTube since <t:${since}:t>`)])
+  await w.poll() // still stale: no new line
+  assert.equal(posts.length, 1)
+  ctl.down = true
+  await w.poll() // stale -> no answer: no new line
+  t.mock.timers.tick(31000) // and no outage timer was armed
+  await flush()
+  assert.equal(posts.length, 1)
+  ctl.down = false
+  ctl.state.stale = false
+  await w.poll() // fresh at 31 s
+  assert.deepEqual(posts.slice(1), ['✅ The copyright watch is working again, after 31 s.'])
+  await w.poll() // still fresh: no new line
+  assert.equal(posts.length, 2)
+})
+
+test('an outage at start-up follows the same rule, and the saved blur and mute stay as they are', async (t) => {
+  const { m, fake, w, posts, ctl } = fakeClock(t, {}, { saved: { on: true, scene: 'Scene A', source: 'auto' } })
+  fake.filters['RTMP 1'].Blur = true
+  await m.reconcileBlur()
+  m.muteOn = true
+  fake.inputs['RTMP 1'].volumeDb = -100
+  ctl.down = true
+  w.start()
+  await flush()
+  assert.deepEqual(posts, [])
+  t.mock.timers.tick(29000)
+  await flush()
+  assert.deepEqual(posts, [])
+  t.mock.timers.tick(1000)
+  await flush()
+  assert.deepEqual(posts, [NOT_WORKING('no answer for 30 s')])
+  assert.equal(m.blurOn, true)
+  assert.equal(m.muteOn, true)
+  assert.deepEqual(fake.enabled(), ON_A)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+})
+
+test('stop() during an outage posts nothing', async (t) => {
+  const { w, posts, ctl } = fakeClock(t)
+  await w.poll()
+  ctl.down = true
+  await w.poll()
+  t.mock.timers.tick(10000)
+  w.stop()
+  t.mock.timers.tick(60000)
+  await flush()
+  assert.deepEqual(posts, [])
+})
+
+for (const [label, cfg] of [
+  ['unset', {}],
+  ['null', { cover_outage_notice_secs: null }],
+  ['empty', { cover_outage_notice_secs: '' }],
+  ['negative', { cover_outage_notice_secs: -1 }],
+  ['not a number', { cover_outage_notice_secs: 'abc' }],
+]) {
+  test(`cover_outage_notice_secs ${label} means 30 s`, async (t) => {
+    const { w, posts, ctl } = fakeClock(t, cfg)
+    await w.poll()
+    ctl.down = true
+    await w.poll()
+    t.mock.timers.tick(29999)
+    await flush()
+    assert.deepEqual(posts, [])
+    t.mock.timers.tick(1)
+    await flush()
+    assert.deepEqual(posts, [NOT_WORKING('no answer for 30 s')])
+  })
+}
+
+test('cover_outage_notice_secs sets the notice time', async (t) => {
+  const { w, posts, ctl } = fakeClock(t, { cover_outage_notice_secs: 5 })
+  await w.poll()
+  ctl.down = true
+  await w.poll()
+  t.mock.timers.tick(4999)
+  await flush()
+  assert.deepEqual(posts, [])
+  t.mock.timers.tick(1)
+  await flush()
+  assert.deepEqual(posts, [NOT_WORKING('no answer for 5 s')])
+})
+
+test('a wrong token counts as an outage, not as cover:false', async (t) => {
+  const { m, w, posts, ctl } = fakeClock(t)
+  ctl.status = 401
+  ctl.state.cover = true
   await m.setBlur(true, 'auto')
   await w.poll()
+  t.mock.timers.tick(30000)
+  await flush()
   assert.equal(m.blurOn, true)
-  assert.equal(posts.length, 1)
+  assert.equal(notWorking(posts).length, 1)
 })
 
 test('a manual press holds against the endpoint until auto', async () => {
@@ -415,31 +577,36 @@ test('without a cover url the old startup rule stands: off unless saved manual o
   assert.deepEqual(fake.enabled(), OFF)
 })
 
-const unreachable = posts => posts.filter(p => /unreachable/.test(p))
+const notWorking = posts => posts.filter(p => /not working/.test(p))
 
 test('a token the HTTP client rejects never reaches the channel or the log', async () => {
   const logs = []
   const spy = mock.method(console, 'log', (...a) => logs.push(a.join(' ')))
   try {
     for (const token of ['SECRET\nTOKEN123', 'SECRET\u20acTOKEN123']) {
-      const { w, posts } = await setup({ unison_cover_token: token })
+      const { w, posts } = await setup({ unison_cover_token: token, cover_outage_notice_secs: 0.01 })
       await w.poll()
-      assert.equal(unreachable(posts).length, 1)
+      await waitFor(() => notWorking(posts).length === 1, { message: 'not working post' })
       assert.ok(![...posts, ...logs].some(l => /SECRET|TOKEN123/.test(l)), 'token text leaked')
     }
   } finally { spy.mock.restore() }
 })
 
 test('a hung request is aborted by the timeout and counts as an outage', async () => {
-  const { m, w, endpoint, posts } = await setup({ cover_timeout_secs: 0.05 })
-  endpoint.delayMs = 400
-  endpoint.set({ cover: true })
-  const t0 = Date.now()
-  await w.poll()
-  assert.ok(Date.now() - t0 < 300, 'poll returned at the timeout, not at the answer')
-  assert.equal(m.blurOn, false)
-  assert.equal(unreachable(posts).length, 1)
-  assert.match(posts[0], /timed out/)
+  const logs = []
+  const spy = mock.method(console, 'log', (...a) => logs.push(a.join(' ')))
+  try {
+    const { m, w, endpoint, posts } = await setup({ cover_timeout_secs: 0.05, cover_outage_notice_secs: 0.01 })
+    endpoint.delayMs = 400
+    endpoint.set({ cover: true })
+    const t0 = Date.now()
+    await w.poll()
+    assert.ok(Date.now() - t0 < 300, 'poll returned at the timeout, not at the answer')
+    assert.equal(m.blurOn, false)
+    await waitFor(() => notWorking(posts).length === 1, { message: 'not working post' })
+    assert.doesNotMatch(notWorking(posts)[0], /timed out/)
+    assert.ok(logs.some(l => /timed out/.test(l)))
+  } finally { spy.mock.restore() }
 })
 
 test('a slow endpoint never has two requests in flight', async () => {
@@ -465,18 +632,19 @@ test('stop() mid-poll reschedules nothing and applies nothing', async () => {
   assert.equal(fake.count('SetSourceFilterEnabled'), 0)
 })
 
-test('a malformed answer and a non-2xx with a JSON body are outages that change nothing', async () => {
-  const { m, w, endpoint, posts } = await setup()
-  endpoint.raw = JSON.stringify({ cover: 'no', stale: false }) // truthy, but not an answer
+test('a malformed answer and a non-2xx with a JSON body are outages that change nothing', async (t) => {
+  const { m, w, posts, ctl } = fakeClock(t)
+  ctl.state = { cover: 'no', stale: false } // truthy, but not an answer
   await w.poll()
   assert.equal(m.blurOn, false)
   await m.setBlur(true, 'auto')
-  endpoint.raw = null
-  endpoint.set({ cover: false })
-  endpoint.status = 503
+  ctl.state = { cover: false, stale: false }
+  ctl.status = 503
   await w.poll()
   assert.equal(m.blurOn, true, 'a 503 carrying cover:false is not an answer')
-  assert.equal(unreachable(posts).length, 1)
+  t.mock.timers.tick(30000)
+  await flush()
+  assert.equal(notWorking(posts).length, 1)
 })
 
 test('the watch posts when it switches blur, and not when nothing changes', async () => {
@@ -551,9 +719,9 @@ test('a bad URL never puts the URL or the token in the channel or the log', asyn
   const spies = ['log', 'error', 'warn'].map(f => mock.method(console, f, (...a) => logs.push(a.join(' '))))
   try {
     for (const url of BAD_URLS) {
-      const { w, posts } = await setup({ unison_cover_url: url, unison_cover_token: 'SECRETTOKEN123' })
+      const { w, posts } = await setup({ unison_cover_url: url, unison_cover_token: 'SECRETTOKEN123', cover_outage_notice_secs: 0.01 })
       await w.poll()
-      assert.equal(unreachable(posts).length, 1, url)
+      await waitFor(() => notWorking(posts).length === 1, { message: `not working post for ${url}` })
       assert.ok(![...posts, ...logs].some(l => /SECRET/.test(l)), `leaked for ${url}`)
     }
   } finally { spies.forEach(s => s.mock.restore()) }
@@ -563,7 +731,7 @@ test('a checkedAt that is not a timestamp is not repeated in the stale post', as
   const { w, endpoint, posts } = await setup()
   endpoint.set({ stale: true, checkedAt: 'Bearer SECRETTOKEN123' }) // e.g. a URL that echoes headers
   await w.poll()
-  assert.deepEqual(posts, ['Copyright watch stale since unknown; blur and mute stay as they are.'])
+  assert.deepEqual(posts, [NOT_WORKING('no fresh reading from YouTube since unknown')])
 })
 
 // A manager driven through the real connect path, with the reconnect timer fired by hand.
