@@ -762,6 +762,31 @@ test('restore waits for the program transition to end before setting the preview
     JSON.stringify(client.calls))
 })
 
+test('restore does not set the preview when the program transition already swapped it into place', async () => {
+  const client = studioClient({ transitionMs: 20, scenes: { program: 'Scene B', preview: 'Scene A' } })
+  const steps = await restoreState({ scenes: { program: 'Scene A', preview: 'Scene B' }, client })
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.strictEqual(steps[0].ok, true, steps[0].detail)
+  assert.deepStrictEqual(client.state.scenes, { program: 'Scene A', preview: 'Scene B' })
+  assert.ok(!client.calls.some((c) => c.name === 'SetCurrentPreviewScene'), JSON.stringify(client.calls))
+})
+
+test('restore gives the transition event wait the whole deadline and fails by hand when it runs out', async () => {
+  const client = stateClient({ scenes: { program: 'Scene B', preview: 'Scene A' } })
+  let waited = null
+  client.waitForTransition = async (ms) => { waited = ms; return false }
+  const steps = await restoreState({
+    scenes: { program: 'Scene A', preview: 'Scene B' },
+    client,
+    transitionWaitMs: 12345
+  })
+  assert.ok(waited >= 12000 && waited <= 12345, `waited ${waited} ms`)
+  assert.strictEqual(steps[0].ok, false)
+  assert.match(steps[0].detail, /transition still running after 12345 ms; set program "Scene A" and preview "Scene B" by hand/)
+  assert.ok(!client.calls.some((c) => c.name === 'SetCurrentProgramScene' || c.name === 'SetCurrentPreviewScene'),
+    JSON.stringify(client.calls))
+})
+
 test('restore fails with the scenes to set by hand when an OBS transition outlasts the deadline', async () => {
   const client = studioClient({ transitionMs: 200, scenes: { program: 'Scene B', preview: 'Scene A' } })
   const steps = await restoreState({

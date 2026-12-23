@@ -25,7 +25,7 @@ main({
 })
 `
 
-async function startFake({ transitionMs = 0 } = {}) {
+async function startFake({ transitionMs = 0, cursorAlwaysOne = false } = {}) {
   const server = new FakeObsServer()
   const obs = server.obs
   obs.inputs.Master = {
@@ -64,7 +64,9 @@ async function startFake({ transitionMs = 0 } = {}) {
   obs.call = async (req, data) => {
     if (req === 'TriggerStudioModeTransition') return setProgram(obs.preview)
     if (req === 'SetCurrentProgramScene') return setProgram(data.sceneName)
-    if (req === 'GetCurrentSceneTransitionCursor') return { transitionCursor: active ? 0.5 : 1 }
+    if (req === 'GetCurrentSceneTransitionCursor') {
+      return { transitionCursor: cursorAlwaysOne || !active ? 1 : 0.5 }
+    }
     return base(req, data)
   }
   const meters = setInterval(() => {
@@ -93,7 +95,8 @@ async function startFake({ transitionMs = 0 } = {}) {
   return {
     server, obs, snapshot,
     async waitForIdle() {
-      for (let i = 0; i < 100 && active; i++) await sleep(20)
+      const limit = Math.ceil(transitionMs / 20) + 100
+      for (let i = 0; i < limit && active; i++) await sleep(20)
       await sleep(30)
     },
     stop() { clearInterval(meters) }
@@ -117,7 +120,7 @@ function runChild(server, { cwd, env = {}, setup } = {}) {
     const timer = setTimeout(() => {
       child.kill('SIGKILL')
       reject(new Error('child did not exit: ' + out))
-    }, 20000)
+    }, 60000)
     child.on('close', (code) => { clearTimeout(timer); resolve({ code, out }) })
   })
   setup?.(child, server)
@@ -244,6 +247,59 @@ test('a real manager restores after a connection drop inside a 600 ms transition
             setTimeout(() => srv.dropClients(), 100)
           }
           return result
+        }
+      }
+    })
+    await waitForIdle()
+    assert.equal(code, 1, out)
+    assert.match(out, /RESULT: FAIL/)
+    assert.match(out, /PASS  program and preview scenes restored/)
+    assert.deepEqual(snapshot(), before)
+  })
+})
+
+test('a real manager restores after a connection drop inside a 600 ms override transition', { timeout: 30000 }, async () => {
+  await withRun({ transitionMs: 600, cursorAlwaysOne: true }, async ({ server, snapshot, cwd, waitForIdle }) => {
+    const before = snapshot()
+    const { code, out } = await runChild(server, {
+      cwd,
+      env: { CHECK_XF: '0.05', CHECK_VD: '0' },
+      setup(child, srv) {
+        let dropped = false
+        const call = srv.obs.call.bind(srv.obs)
+        srv.obs.call = async (req, data) => {
+          const result = await call(req, data)
+          if (!dropped && req === 'TriggerStudioModeTransition') {
+            dropped = true
+            setTimeout(() => srv.dropClients(), 100)
+          }
+          return result
+        }
+      }
+    })
+    await waitForIdle()
+    assert.equal(code, 1, out)
+    assert.match(out, /RESULT: FAIL/)
+    assert.match(out, /PASS  program and preview scenes restored/)
+    assert.deepEqual(snapshot(), before)
+  })
+})
+
+test('a real manager waits out a long override transition after SIGINT', { timeout: 60000 }, async () => {
+  await withRun({ transitionMs: 9500, cursorAlwaysOne: true }, async ({ server, snapshot, cwd, waitForIdle }) => {
+    const before = snapshot()
+    const { code, out } = await runChild(server, {
+      cwd,
+      env: { CHECK_XF: '0.05', CHECK_VD: '0' },
+      setup(child, srv) {
+        let killed = false
+        const call = srv.obs.call.bind(srv.obs)
+        srv.obs.call = async (req, data) => {
+          if (!killed && req === 'TriggerStudioModeTransition') {
+            killed = true
+            setTimeout(() => child.kill('SIGINT'), 80)
+          }
+          return call(req, data)
         }
       }
     })

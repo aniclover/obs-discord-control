@@ -50,13 +50,13 @@ It prints one `PASS`/`FAIL` line per step and exits `1` if any step fails:
 6. the outgoing source's fader is -inf (obs-websocket reports -100 dB) and its OBS mute is off;
 7. the new program source is heard and `Master` carries no other media source;
 8. silencing the new program source takes `Master` to -inf;
-9. the original program and preview scenes are restored by name after OBS's transition cursor reaches 1.0 (the restore never triggers a studio transition); if the transition outlasts the wait, the step fails and names the scenes to set by hand;
+9. the original program and preview scenes are restored by name after OBS's transition-ended event and transition cursor reaches 1.0 (the restore never triggers a studio transition); if the wait runs out, the step fails and names the scenes to set by hand;
 10. the `Blur` filters the manager switched off are restored to the step 1 state;
 11. every fader and mute the check touched is restored;
 12. media playback is restored;
 13. the "RTMP All" scene items are restored to the step 1 snapshot.
 
-A restore that fails is printed as `FAIL` and the run exits `1`. The restore reads OBS back after writing: every `Blur` filter, "RTMP All" item and fader still changed is named in the `FAIL` detail and again under `still changed in OBS`. The scene restore waits for any running transition, sets the program only when it differs, waits for that transition, then sets the preview and reads both back; if a wait runs out it prints the program and preview to set by hand. Ctrl-C and `SIGTERM` print `stopping and restoring OBS, please wait`, then restore before exiting. The restore code is shared with the blur and cover checks (`hub-check-restore.cjs`).
+A restore that fails is printed as `FAIL` and the run exits `1`. The restore reads OBS back after writing: every `Blur` filter, "RTMP All" item and fader still changed is named in the `FAIL` detail and again under `still changed in OBS`. The scene restore waits for any running transition (its transition-ended event, then the cursor; a scene override does not follow the selected transition's cursor), sets the program only when it differs, waits for that transition, then sets the preview and reads both back; if a wait runs out it prints the program and preview to set by hand. Ctrl-C and `SIGTERM` print `stopping and restoring OBS, please wait`, then restore before exiting. The restore code is shared with the blur and cover checks (`hub-check-restore.cjs`).
 
 ## Blur
 

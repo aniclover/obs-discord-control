@@ -9,7 +9,8 @@ const REQUEST_TIMEOUT_MS = 5000
 const RETRIES = 3
 const RETRY_MS = 200
 // OBS's own cursor (GetCurrentSceneTransitionCursor) survives a reconnect and is 1.0 when inactive.
-// The event wait is kept for a scene transition override, which the selected transition's cursor does not follow.
+// A scene transition override does not follow the selected transition's cursor, so the transition-ended event
+// is waited for first, with the whole remaining deadline.
 const TRANSITION_EVENT_WAIT_MS = 8000
 const TRANSITION_END_WAIT_MS = 30000
 const TRANSITION_POLL_MS = 50
@@ -146,7 +147,6 @@ function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEO
   const lose = (message, timedOutLoss = false) => {
     if (closed) return
     closed = Object.assign(new Error(message), { connectionLost: true })
-    transitionActive = false
     for (const waiter of waiters) {
       if (timedOutLoss && waiter.write) timedOut.push(waiter.write)
       waiter.reject(closed)
@@ -252,10 +252,11 @@ async function transitionCursor(client) {
 async function waitForOBSIdle(client, timeoutMs = TRANSITION_END_WAIT_MS) {
   const deadline = Date.now() + timeoutMs
   if (typeof client.waitForTransition === 'function') {
-    const remaining = Math.max(0, deadline - Date.now())
-    if (remaining > 0) {
-      try { await client.waitForTransition(Math.min(TRANSITION_EVENT_WAIT_MS, remaining)) } catch {}
-    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return false
+    let ended = false
+    try { ended = await client.waitForTransition(remaining) } catch { ended = false }
+    if (!ended) return false
   }
   for (;;) {
     const remaining = deadline - Date.now()
