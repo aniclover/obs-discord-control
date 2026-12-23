@@ -31,9 +31,9 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 async function snapshotAudio(client, sources) {
   const out = []
   for (const inputName of sources) {
-    const { inputVolumeDb } = await client.call('GetInputVolume', { inputName })
+    const volume = await client.call('GetInputVolume', { inputName })
     const { inputMuted } = await client.call('GetInputMute', { inputName })
-    out.push([inputName, inputVolumeDb, inputMuted])
+    out.push({ inputName, volumeDb: volume.inputVolumeDb, volumeMul: volume.inputVolumeMul, muted: inputMuted })
   }
   return out
 }
@@ -47,7 +47,9 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  — ${detail}` : ''}`)
     return ok
   }
-  const pollSecs = envNumber(env.HUB_CHECK_POLL_SECS, 5)
+  const pollSecs = envNumber(env.HUB_CHECK_POLL_SECS, 2)
+  const muteAfterSecs = envNumber(env.HUB_CHECK_MUTE_AFTER_SECS, 20)
+  const muteAfterMs = muteAfterSecs * 1000
   const shotDir = env.HUB_CHECK_SHOT_DIR
 
   const bot = gate(client, signal)
@@ -64,7 +66,8 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
 
     const config = {
       blur_state_file: path.join(dir, 'blur-state.json'), tt_transition_direction: 'none', transition_advance_enabled: false,
-      unison_cover_url: await endpoint.listen(), unison_cover_token: endpoint.token, cover_poll_secs: pollSecs
+      unison_cover_url: await endpoint.listen(), unison_cover_token: endpoint.token, cover_poll_secs: pollSecs,
+      cover_mute_after_secs: muteAfterSecs
     }
     const nconf = { get: (key) => config[key] }
 
@@ -76,6 +79,8 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       return sources.filter((s) => media.has(s)).sort()
     }
     const expectedA = await inScene(scenes.program)
+    const programOrder = await listMediaSources(client, scenes.program)
+    const programSource = programOrder[0]
     // A second scene showing other sources, to see the blur follow the program.
     let sceneB = null, expectedB = []
     const names = env.HUB_CHECK_SECOND_SCENE
@@ -86,19 +91,23 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       const list = await inScene(name)
       if (list.length > 0 && !same(list, expectedA)) { sceneB = name; expectedB = list; break }
     }
+    const audio = await snapshotAudio(client, sources)
     recorded = {
       scenes,
       filters: await snapshotFilters(client, sources),
       sceneItems: await snapshotSceneItems(client, RTMP_ALL_SCENE),
+      audio,
     }
-    const audio = await snapshotAudio(client, sources)
+    const recordedProgram = audio.find((a) => a.inputName === programSource)
+    const programAudible = !!recordedProgram && recordedProgram.volumeMul !== 0 && recordedProgram.volumeDb > -100
     const start = await measureScene(client, scenes.program)
     if (!check('recorded scenes, filters, audio and starting picture',
-      scenes.preview !== null && expectedA.length > 0 && sceneB !== null && start.sharpness >= MIN_SHARPNESS,
+      scenes.preview !== null && expectedA.length > 0 && sceneB !== null && programSource && programAudible && start.sharpness >= MIN_SHARPNESS,
       `program "${scenes.program}", second scene "${sceneB}", ${sources.length} sources under "${RTMP_ALL_SCENE}", ` +
       `sharpness ${start.sharpness.toFixed(2)}` +
       (scenes.preview === null ? ' (turn Studio Mode on)' : '') +
       (sceneB === null ? ' (set HUB_CHECK_SECOND_SCENE to a scene with other RTMP sources)' : '') +
+      (programSource && programAudible ? '' : ' (make the program source audible)') +
       (start.sharpness < MIN_SHARPNESS ? ' (put a clip with detail in program)' : ''))) return
     const bounds = await boundsProblems(client, sources)
     for (const entry of bounds.notChecked) log(`NOTE  not checked: ${entry}`)
@@ -132,6 +141,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     const reaches = (expected) => waitFor(async () => same(await blurred(), expected), deadlineMs, signal)
     const audioSame = async () => same(await snapshotAudio(client, sources), audio)
     const programIs = async (name) => (await currentScenes(client)).program === name
+    const programFader = () => client.call('GetInputVolume', { inputName: programSource })
     // Waits until the watcher has had two more answers (or failures), then lets the second one apply.
     const twoPolls = async () => {
       const n = endpoint.requests.length
@@ -162,15 +172,40 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       `detail tiles kept ${kept.kept}/${kept.total} (needs >= ${(DETAIL_KEEP * 100).toFixed(0)}%)`)
     check('program scene and audio unchanged by the cover', await programIs(scenes.program) && await audioSame())
 
+    const beforeMuteElapsed = Date.now() - t0
+    const faderBeforeMute = await programFader()
+    check('cover: true does not mute before cover_mute_after_secs',
+      beforeMuteElapsed < muteAfterMs && !manager.muteOn && faderBeforeMute.inputVolumeMul !== 0,
+      `${beforeMuteElapsed} ms < ${muteAfterMs} ms, mute ${manager.muteOn ? 'on' : 'off'}, fader ${faderBeforeMute.inputVolumeDb} dB`)
+
+    const muted = await waitFor(async () => manager.muteOn && (await programFader()).inputVolumeMul === 0,
+      muteAfterMs + deadlineMs + pollSecs * 1000, signal)
+    const muteElapsed = Date.now() - t0
+    const faderAfterMute = await programFader()
+    const afterMuteAudio = await snapshotAudio(client, sources)
+    const othersSame = same(afterMuteAudio.filter((a) => a.inputName !== programSource),
+      audio.filter((a) => a.inputName !== programSource))
+    const programMutedNow = afterMuteAudio.find((a) => a.inputName === programSource)
+    check('cover: true mutes the program source after cover_mute_after_secs',
+      muted && muteElapsed >= muteAfterMs && faderAfterMute.inputVolumeMul === 0 && faderAfterMute.inputVolumeDb <= -100,
+      `${muteElapsed} ms (needs >= ${muteAfterMs} ms), fader ${faderAfterMute.inputVolumeDb} dB, mul ${faderAfterMute.inputVolumeMul}`)
+    check('mute silences only the program fader, not OBS mute',
+      othersSame && programMutedNow?.muted === recordedProgram.muted,
+      `program OBS mute ${programMutedNow?.muted}, others ${othersSame ? 'unchanged' : 'changed'}`)
+
     endpoint.down = true
     ok = await twoPolls()
-    check('endpoint unreachable: blur holds, one post', ok && same(await blurred(), expectedA) && count(/unreachable/) === 1,
-      `${count(/unreachable/)} post(s)`)
+    let muteHeld = manager.muteOn && (await programFader()).inputVolumeMul === 0
+    check('endpoint unreachable: blur and mute hold, one post',
+      ok && same(await blurred(), expectedA) && muteHeld && count(/unreachable/) === 1,
+      `${count(/unreachable/)} post(s), mute ${muteHeld ? 'held' : 'not held'}`)
     endpoint.down = false
     endpoint.set({ cover: false, stale: true })
     ok = await twoPolls()
-    check('stale answer: blur holds, one post', ok && same(await blurred(), expectedA) && count(/stale/) === 1,
-      `${count(/stale/)} post(s)`)
+    muteHeld = manager.muteOn && (await programFader()).inputVolumeMul === 0
+    check('stale answer: blur and mute hold, one post',
+      ok && same(await blurred(), expectedA) && muteHeld && count(/stale/) === 1,
+      `${count(/stale/)} post(s), mute ${muteHeld ? 'held' : 'not held'}`)
     endpoint.set({ cover: true, stale: false })
     await twoPolls()
 
@@ -213,9 +248,17 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     endpoint.set({ cover: false })
     t0 = Date.now()
     ok = same(beforeOff, expectedA) && await reaches([])
+    const programRestored = await waitFor(async () => {
+      if (manager.muteOn) return false
+      const fader = await programFader()
+      return fader.inputVolumeMul !== 0 && Math.abs(fader.inputVolumeDb - recordedProgram.volumeDb) <= 0.05
+    }, deadlineMs, signal)
     const off = Date.now() - t0
-    check('cover: false switches blur off within 15 s, scene and audio unchanged',
-      ok && await programIs(scenes.program) && await audioSame(), `${off} ms, blur before [${beforeOff.join(', ')}]`)
+    const finalFader = await programFader()
+    check('cover: false switches blur off and restores the program fader',
+      ok && programRestored && await programIs(scenes.program),
+      `${off} ms, blur before [${beforeOff.join(', ')}], mute ${manager.muteOn ? 'on' : 'off'}, ` +
+      `fader ${finalFader.inputVolumeDb} dB (expected ${recordedProgram.volumeDb} dB)`)
     const within = (v) => Math.abs(v - start.sharpness) <= start.sharpness * RESTORE_TOLERANCE
     const sharp = await measureUntil(client, scenes.program, (m) => within(m.sharpness), Date.now() + 2000)
     check('program picture sharpness restored', within(sharp.sharpness),
@@ -234,6 +277,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
         { recorded: { scenes: recorded?.scenes } },
         { recorded: { filters: recorded?.filters }, sources, created: createdFilters },
         { recorded: { sceneItems: recorded?.sceneItems } },
+        { recorded: { audio: recorded?.audio } },
       ],
       check
     })

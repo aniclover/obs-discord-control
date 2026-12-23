@@ -106,3 +106,4 @@ dist
 config.yaml
 
 blur-state.json
+mute-state.json

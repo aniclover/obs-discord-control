@@ -7,6 +7,7 @@ const { ObsManager } = require('./obs.cjs')
 const { CoverWatcher } = require('./cover.cjs')
 const { FakeObs } = require('./fake-obs.cjs')
 const { FakeCover } = require('./fake-cover.cjs')
+const { waitFor } = require('./test/helpers.cjs')
 
 const OFF = { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false }
 const ON_A = { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false }
@@ -30,6 +31,38 @@ async function setup(cfg = {}, { url = true, saved = null } = {}) {
   test.after(async () => { w.stop(); await endpoint.close() })
   return { m, fake, w, endpoint, posts, stateFile }
 }
+
+test('defaults: poll every 2 s and give up a poll after 1.5 s', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const timeouts = []
+  const timeoutSpy = mock.method(AbortSignal, 'timeout', (ms) => {
+    timeouts.push(ms)
+    return new AbortController().signal
+  })
+  let requests = 0
+  const fetchSpy = mock.method(global, 'fetch', async () => {
+    requests++
+    return { ok: true, json: async () => ({ cover: false }) }
+  })
+  try {
+    const obs = { blurOn: false, muteOn: false, setCoverState: async () => {}, noteCoverUnavailable: () => {} }
+    const w = new CoverWatcher({ get: (k) => k === 'unison_cover_url' ? 'http://example.invalid/cover' : undefined }, obs, async () => {})
+    w.start()
+    await new Promise(setImmediate)
+    assert.equal(requests, 1)
+    assert.deepEqual(timeouts, [1500])
+    t.mock.timers.tick(1999)
+    await new Promise(setImmediate)
+    assert.equal(requests, 1)
+    t.mock.timers.tick(1)
+    await new Promise(setImmediate)
+    assert.equal(requests, 2)
+    w.stop()
+  } finally {
+    timeoutSpy.mock.restore()
+    fetchSpy.mock.restore()
+  }
+})
 
 test('polling: with a url it polls on its interval with the bearer token; without one it never requests', async () => {
   const a = await setup()
@@ -65,6 +98,78 @@ test('cover true turns blur on via setBlur, cover false turns it off (auto)', as
   await w.poll()
   assert.deepEqual(fake.enabled(), OFF)
   assert.equal(m.blurOn, false)
+})
+
+test('cover true blurs at once and mutes after cover_mute_after_secs; cover false restores both', async () => {
+  const { m, fake, w, endpoint, posts } = await setup({ cover_mute_after_secs: 0.2 })
+  endpoint.set({ cover: true })
+  await w.poll()
+  assert.deepEqual(fake.enabled(), ON_A)
+  assert.equal(m.muteOn, false)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
+  await tick(80)
+  assert.equal(m.muteOn, false)
+  await waitFor(() => m.muteOn === true, { timeout: 2000, message: 'mute after cover_mute_after_secs' })
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  await w.poll()
+  assert.ok(posts.some(p => /Mute turned on by the copyright watch/.test(p)), posts.join('\n'))
+
+  endpoint.set({ cover: false })
+  await w.poll()
+  assert.equal(m.muteOn, false)
+  assert.equal(m.blurOn, false)
+  assert.deepEqual(fake.enabled(), OFF)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
+  assert.ok(posts.some(p => /Mute turned off by the copyright watch/.test(p)), posts.join('\n'))
+})
+
+test('stale and outage change nothing while muted', async () => {
+  const { m, fake, w, endpoint } = await setup({ cover_mute_after_secs: 0.05 })
+  endpoint.set({ cover: true })
+  await w.poll()
+  await waitFor(() => m.muteOn === true, { timeout: 2000, message: 'mute on' })
+  endpoint.down = true
+  await w.poll(); await w.poll()
+  assert.equal(m.muteOn, true)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  endpoint.down = false
+  endpoint.set({ cover: false, stale: true })
+  await w.poll(); await w.poll()
+  assert.equal(m.muteOn, true)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  endpoint.set({ cover: false, stale: false })
+  await w.poll()
+  assert.equal(m.muteOn, false)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
+})
+
+test('a stale poll before the mute step holds it until a fresh cover:true', async () => {
+  const { m, fake, w, endpoint } = await setup({ cover_mute_after_secs: 0.1 })
+  endpoint.set({ cover: true })
+  await w.poll()
+  assert.equal(m.muteOn, false)
+  endpoint.set({ cover: true, stale: true })
+  await w.poll() // stale before the due time clears the pending mute
+  await tick(150)
+  assert.equal(m.muteOn, false, 'stale does not mute')
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
+  endpoint.set({ cover: true, stale: false })
+  await w.poll()
+  await waitFor(() => m.muteOn === true, { timeout: 500, message: 'fresh cover:true mutes' })
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+})
+
+test('stop() mid-poll applies neither blur nor mute', async () => {
+  const { m, fake, w, endpoint } = await setup({ cover_mute_after_secs: 0, cover_poll_secs: 0.01, cover_timeout_secs: 1 })
+  endpoint.delayMs = 60
+  endpoint.set({ cover: true })
+  w.start()
+  await tick(30)
+  w.stop()
+  await tick(200)
+  assert.equal(m.blurOn, false)
+  assert.equal(m.muteOn, false)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
 })
 
 test('a poll that agrees with the state does not switch again', async () => {

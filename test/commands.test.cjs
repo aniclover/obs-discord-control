@@ -37,6 +37,9 @@ function stubObs() {
     blurOn: false,
     blurSource: 'auto',
     blurResult: { on: true, missing: [] },
+    muteOn: false,
+    muteSource: 'auto',
+    programMuteResult: { on: true },
     muteResult: { sourceName: 'RTMP 2' },
     unmuteResult: { sourceName: 'RTMP 2', movedTo: -12.5, currentDB: -12.5, muteCleared: false },
     scenesToReturn: [{ sceneName: 'Scene A' }, { sceneName: 'Scene B' }],
@@ -47,6 +50,9 @@ function stubObs() {
   }
   obs.toggleBlur = async () => { calls.push(['toggleBlur']); return obs.blurResult }
   obs.setBlur = async (on) => { calls.push(['setBlur', on]); return obs.blurResult }
+  obs.toggleMute = async () => { calls.push(['toggleMute']); return obs.programMuteResult }
+  obs.setMute = async (on) => { calls.push(['setMute', on]); return obs.programMuteResult }
+  obs.releaseMuteHold = async () => { calls.push(['releaseMuteHold']); return obs.programMuteResult }
   obs.mutePreviewSource = async () => { calls.push(['mutePreviewSource']); return obs.muteResult }
   obs.unmutePreviewSource = async () => { calls.push(['unmutePreviewSource']); return obs.unmuteResult }
   obs.transition = async () => { calls.push(['transition']); return obs.transitionResult ?? { ignored: false } }
@@ -96,7 +102,7 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.equal(init.body.length, 1)
       const def = init.body[0].toJSON()
       assert.equal(def.name, 'obs')
-      assert.deepEqual(def.options.map((o) => o.name), ['reboot', 'status', 'list_scenes', 'blur', 'target_volume', 'preview_volume', 'mute_preview'])
+      assert.deepEqual(def.options.map((o) => o.name), ['reboot', 'status', 'list_scenes', 'blur', 'mute', 'target_volume', 'preview_volume', 'mute_preview'])
     })
 
     it('survives command registration failing', async () => {
@@ -122,7 +128,7 @@ describe('CommandManager with discord.js stubbed', () => {
       await readyManager()
       const [sent] = channel.of('send')
       assert.deepEqual(sent.args[0].components.map((row) => componentIds({ components: [row] })), [
-        ['upScene', 'downScene', 'ttRetract', 'ttAdvance', 'blur'],
+        ['upScene', 'downScene', 'ttRetract', 'ttAdvance', 'blur', 'mute'],
         ['selectPreviewDB'],
         ['prevPlayPause', 'prevReload', 'prevRetransform', 'prevSofter', 'prevLouder'],
         ['selectProgramDB'],
@@ -150,6 +156,7 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.match(fields['OBS Hub'], /Connected: `false`/)
       assert.match(fields['OBS Hub'], /Transition Target Volume: `-10 dB`/)
       assert.match(fields['OBS Hub'], /Blur: `off \(auto\)`/)
+      assert.match(fields['OBS Hub'], /Mute: `off \(auto\)`/)
       assert.equal(fields['Preview Scene'], 'Scene C\n`REC 1\n-20.0 dB\nSilent`')
       assert.equal(fields['Program Scene'], 'Scene A\n`RTMP 1\n-6.0 dB\nAudible`')
     })
@@ -206,6 +213,7 @@ describe('CommandManager with discord.js stubbed', () => {
       progSofter: 'nudgeProgramSofter',
       progLouder: 'nudgeProgramLouder',
       blur: 'toggleBlur',
+      mute: 'toggleMute',
     }
 
     it('the table covers every button on the status box', async () => {
@@ -241,6 +249,24 @@ describe('CommandManager with discord.js stubbed', () => {
       manager.interact(buttonInteraction('blur'))
       await waitFor(() => channel.of('send').length === sends + 1, { message: 'failure post' })
       assert.match(channel.of('send').at(-1).args[0].content, /tried to turn blur on\/off, but the switch failed \(blur is off\): synthetic OBS failure/)
+    })
+
+    it('the Mute button toggles mute and posts who pressed it', async () => {
+      await readyManager()
+      const sends = channel.of('send').length
+      manager.interact(buttonInteraction('mute'))
+      await waitFor(() => channel.of('send').length === sends + 1, { message: 'mute post' })
+      assert.deepEqual(obs.calls, [['toggleMute']])
+      assert.equal(channel.of('send').at(-1).args[0].content, 'Synthetic User turned mute on.')
+    })
+
+    it('a failing mute switch is reported in the channel', async () => {
+      await readyManager()
+      obs.toggleMute = async () => { throw new Error('synthetic OBS failure') }
+      const sends = channel.of('send').length
+      manager.interact(buttonInteraction('mute'))
+      await waitFor(() => channel.of('send').length === sends + 1, { message: 'failure post' })
+      assert.match(channel.of('send').at(-1).args[0].content, /tried to turn mute on\/off, but the switch failed \(mute is off\): synthetic OBS failure/)
     })
 
     it('a button that did nothing tells the presser why, privately', async () => {
@@ -391,6 +417,31 @@ describe('CommandManager with discord.js stubbed', () => {
       const content = channel.of('send').at(-1).args[0].content
       assert.equal(content, 'Synthetic User turned blur off. The scene collection lacks the Blur filter on: RTMP 2, REC 1.')
       assert.doesNotMatch(content, /blur_setup/)
+    })
+
+    it('mute on / off / auto call setMute or releaseMuteHold and post who did it', async () => {
+      await readyManager()
+      const sends = channel.of('send').length
+      const on = slashInteraction('mute', { state: 'on' })
+      manager.interact(on)
+      await waitFor(() => channel.of('send').length === sends + 1, { message: 'mute on post' })
+      assert.deepEqual(obs.calls, [['setMute', true]])
+      assert.deepEqual(on.of('reply').map((c) => c.args[0]), [{ content: 'Mute: on', ephemeral: true }])
+      assert.equal(channel.of('send').at(-1).args[0].content, 'Synthetic User turned mute on.')
+
+      obs.programMuteResult = { on: false }
+      manager.interact(slashInteraction('mute', { state: 'off' }))
+      await waitFor(() => channel.of('send').length === sends + 2, { message: 'mute off post' })
+      assert.deepEqual(obs.calls.at(-1), ['setMute', false])
+      assert.equal(channel.of('send').at(-1).args[0].content, 'Synthetic User turned mute off.')
+
+      obs.programMuteResult = { on: true }
+      const auto = slashInteraction('mute', { state: 'auto' })
+      manager.interact(auto)
+      await waitFor(() => channel.of('send').length === sends + 3, { message: 'mute auto post' })
+      assert.deepEqual(obs.calls.at(-1), ['releaseMuteHold'])
+      assert.deepEqual(auto.of('reply').map((c) => c.args[0]), [{ content: 'Mute: auto', ephemeral: true }])
+      assert.match(channel.of('send').at(-1).args[0].content, /set mute to auto \(now off\)/)
     })
 
     it('list_scenes fetches the scene list from OBS and replies', async () => {

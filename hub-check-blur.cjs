@@ -570,6 +570,7 @@ async function retry(fn) {
 const FILTER_WRITES = new Set(['CreateSourceFilter', 'RemoveSourceFilter', 'SetSourceFilterEnabled', 'SetSourceFilterIndex'])
 const SCENE_WRITES = new Set(['TriggerStudioModeTransition', 'SetCurrentProgramScene', 'SetCurrentPreviewScene'])
 const SCENE_ITEM_WRITES = new Set(['SetSceneItemEnabled'])
+const AUDIO_WRITES = new Set(['SetInputVolume', 'SetInputMute'])
 
 function describeWrite({ request, data = {} }) {
   const source = data.sourceName ?? data.sceneName ?? data.inputName
@@ -666,6 +667,7 @@ async function restoreState(client, { recorded, sources, created = [], timedOut 
   const filterTimedOut = timedOut.filter((w) => FILTER_WRITES.has(w.request))
   const sceneTimedOut = timedOut.filter((w) => SCENE_WRITES.has(w.request))
   const sceneItemTimedOut = timedOut.filter((w) => SCENE_ITEM_WRITES.has(w.request))
+  const audioTimedOut = timedOut.filter((w) => AUDIO_WRITES.has(w.request))
 
   if (recorded?.filters) {
     const failed = []
@@ -780,6 +782,73 @@ async function restoreState(client, { recorded, sources, created = [], timedOut 
         : `${items.length} items in "${sceneName}"`
     step(`${sceneName} scene items restored`, verified && !anyTimedOut, detail)
     for (const entry of leftItems.values()) left.push(entry)
+  }
+
+  if (recorded?.audio) {
+    const force = audioTimedOut.length > 0
+    const problems = []
+    const leftAudio = new Map()
+    const read = async (inputName) => {
+      const volume = await retry(() => client.call('GetInputVolume', { inputName }))
+      const mute = await retry(() => client.call('GetInputMute', { inputName }))
+      return { volumeDb: volume.inputVolumeDb, volumeMul: volume.inputVolumeMul, muted: mute.inputMuted }
+    }
+    const silent = (item) => item.volumeMul === 0 || item.volumeDb <= -100
+    for (const item of recorded.audio) {
+      const { inputName } = item
+      let current
+      try {
+        current = await read(inputName)
+      } catch (err) {
+        problems.push(`read failed: ${inputName}: ${err?.message ?? err}`)
+      }
+      const wantSilent = silent(item)
+      const faderDiffers = !current || (wantSilent ? current.volumeMul !== 0 : Math.abs(current.volumeDb - item.volumeDb) > 0.05)
+      if (force || faderDiffers) {
+        try {
+          if (wantSilent) await retry(() => client.call('SetInputVolume', { inputName, inputVolumeMul: 0 }))
+          else await retry(() => client.call('SetInputVolume', { inputName, inputVolumeDb: item.volumeDb }))
+        } catch (err) {
+          problems.push(`${inputName} fader restore failed: ${err?.message ?? err}`)
+          if (!leftAudio.has(inputName)) leftAudio.set(inputName, `${inputName} fader (not set)`)
+        }
+      }
+      if (force || !current || current.muted !== item.muted) {
+        try {
+          await retry(() => client.call('SetInputMute', { inputName, inputMuted: item.muted }))
+        } catch (err) {
+          problems.push(`${inputName} OBS mute restore failed: ${err?.message ?? err}`)
+          if (!leftAudio.has(inputName)) leftAudio.set(inputName, `${inputName} OBS mute (not set)`)
+        }
+      }
+    }
+    try {
+      for (const item of recorded.audio) {
+        const got = await read(item.inputName)
+        const wantSilent = silent(item)
+        const faderOk = wantSilent ? got.volumeMul === 0 : Math.abs(got.volumeDb - item.volumeDb) <= 0.05
+        if (!faderOk) {
+          problems.push(`${item.inputName} fader ${got.volumeDb} dB / mul ${got.volumeMul}, expected ${item.volumeDb} dB / mul ${item.volumeMul}`)
+          leftAudio.set(item.inputName, `${item.inputName} fader (${got.volumeDb} dB)`)
+        }
+        if (got.muted !== item.muted) {
+          problems.push(`${item.inputName} OBS mute ${got.muted}, expected ${item.muted}`)
+          leftAudio.set(item.inputName, `${item.inputName} OBS mute (${got.muted})`)
+        }
+      }
+    } catch (err) {
+      problems.push(`not verified: ${err?.message ?? err}`)
+      for (const item of recorded.audio) {
+        if (!leftAudio.has(item.inputName)) leftAudio.set(item.inputName, `${item.inputName} (not verified)`)
+      }
+    }
+    // A failed first read is fine if the blind writes and the verifying read both worked.
+    const verified = problems.every((p) => p.startsWith('read failed'))
+    const detail = !verified ? problems.join('; ')
+      : anyTimedOut ? 'a timed-out write may still take effect: check it'
+        : `${recorded.audio.length} inputs`
+    step('faders and OBS mute restored', verified && !anyTimedOut, detail)
+    for (const entry of leftAudio.values()) left.push(entry)
   }
 
   if (left.length > 0) step('still changed in OBS', false, left.join('; '))

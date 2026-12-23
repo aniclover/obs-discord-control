@@ -29,6 +29,15 @@ const commands = [
             .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }, { name: 'auto', value: 'auto' })))
     .addSubcommand(subcommand =>
       subcommand
+        .setName('mute')
+        .setDescription('Mute the program sound on or off')
+        .addStringOption(option =>
+          option.setName('state')
+            .setDescription('on or off holds until auto or the next scene; auto follows the copyright watch')
+            .setRequired(true)
+            .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }, { name: 'auto', value: 'auto' })))
+    .addSubcommand(subcommand =>
+      subcommand
         .setName('target_volume')
         .setDescription('Set transition target volume')
         .addNumberOption(option =>
@@ -130,6 +139,10 @@ const sceneButtonActionRow = new ActionRowBuilder()
     new ButtonBuilder()
       .setCustomId('blur')
       .setLabel('Blur')
+      .setStyle('Secondary'),
+    new ButtonBuilder()
+      .setCustomId('mute')
+      .setLabel('Mute')
       .setStyle('Secondary')
   )
 
@@ -242,7 +255,7 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'} (${this.obs.blurSource})\`${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'} (${this.obs.blurSource})\`\nMute: \`${this.obs.muteOn ? 'on' : 'off'} (${this.obs.muteSource})\`${timetableLine}` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
@@ -305,6 +318,25 @@ module.exports.CommandManager = class {
   }
 
   /**
+   * Shared by the Mute button (on === null: toggle) and /obs mute (on: true | false | 'auto').
+   * Posts who did it in the control channel.
+   */
+  async #mute(interaction, on) {
+    try {
+      let result
+      if (on === 'auto') result = await this.obs.releaseMuteHold()
+      else result = on === null ? await this.obs.toggleMute() : await this.obs.setMute(on)
+      const text = on === 'auto'
+        ? `${this.#who(interaction)} set mute to auto (now ${this.obs.muteOn ? 'on' : 'off'}).`
+        : `${this.#who(interaction)} turned mute ${(result?.on ?? this.obs.muteOn) ? 'on' : 'off'}.`
+      await this.#post(text)
+    } catch (err) {
+      console.log('Mute failed: '+err)
+      await this.#post(`${this.#who(interaction)} tried to turn mute ${on === null ? 'on/off' : on === 'auto' ? 'auto' : on ? 'on' : 'off'}, but the switch failed (mute is ${this.obs.muteOn ? 'on' : 'off'}): ${err.message}`).catch(() => {})
+    }
+  }
+
+  /**
    * @param {ButtonInteraction} interaction
    */
   async #button(interaction) {
@@ -362,6 +394,9 @@ module.exports.CommandManager = class {
       case "blur":
         this.#blur(interaction, null);
         break;
+      case "mute":
+        this.#mute(interaction, null);
+        break;
       default:
         console.log("Button click id: "+interaction.customId)
     }
@@ -415,6 +450,13 @@ module.exports.CommandManager = class {
           {
             const state = interaction.options.getString('state')
             this.#blur(interaction, state === 'auto' ? 'auto' : state === 'on');
+          }
+          break;
+        case "mute":
+          await interaction.reply({ content: "Mute: "+interaction.options.getString('state'), ephemeral: true });
+          {
+            const state = interaction.options.getString('state')
+            this.#mute(interaction, state === 'auto' ? 'auto' : state === 'on');
           }
           break;
         case "target_volume":
