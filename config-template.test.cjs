@@ -28,3 +28,23 @@ test('#21 a config that still has blur_width and blur_height loads as before; th
   assert.equal(fake.count('CreateSourceFilter') + fake.count('SetSourceFilterSettings'), 0)
   fs.rmSync(dir, { recursive: true, force: true })
 })
+
+test('an old cover_mute_after_secs key is ignored and the template does not ship it', async (t) => {
+  const text = fs.readFileSync(require.resolve('./config.yaml.template'), 'utf8')
+  assert.doesNotMatch(text, /cover_mute_after_secs/)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'config-test-'))
+  const file = path.join(dir, 'config.yaml')
+  fs.writeFileSync(file, `cover_mute_after_secs: 0\nblur_state_file: ${path.join(dir, 'blur.json')}\n`)
+  const config = new nconf.Provider().file({ file, format: require('nconf-yaml') })
+  const fake = new FakeObs()
+  const manager = new ObsManager(config, null, { client: fake, autoConnect: false })
+  manager.isConnected = true
+  manager.programSceneName = 'Scene A'
+  await manager.setCoverState(true)
+  for (let i = 0; i < 60; i++) t.mock.timers.tick(1000)
+  assert.equal(manager.blurOn, true)
+  assert.equal(manager.muteOn, false)
+  assert.equal(fake.count('SetInputVolume'), 0)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
