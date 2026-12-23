@@ -103,7 +103,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     const bounds = await boundsProblems(client, sources)
     for (const entry of bounds.notChecked) log(`NOTE  not checked: ${entry}`)
     for (const entry of bounds.warnings) log(`NOTE  look at this one: ${entry}`)
-    if (!check('every RTMP All scene item has a bounding box', bounds.failed.length === 0,
+    if (!check('scene items of RTMP All sources have the right box', bounds.failed.length === 0,
       bounds.failed.length ? bounds.failed.join(', ') : `${sources.length} sources in every scene`)) return
 
     const shot = async (file) => {

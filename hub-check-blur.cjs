@@ -345,7 +345,7 @@ function enabledBlurSources(snapshot) {
   return [...snapshot].filter(([, filters]) => filters.get(BLUR_FILTER_NAME) === true).map(([name]) => name).sort()
 }
 
-// The enabled state of every scene item under "RTMP All": the bot toggles them on scene changes.
+// The enabled state of every scene item under "RTMP All": another client may change it during a run.
 async function snapshotSceneItems(client, sceneName = RTMP_ALL_SCENE) {
   const { sceneItems } = await client.call('GetSceneItemList', { sceneName })
   return {
@@ -426,19 +426,49 @@ async function boundsProblems(client, sources) {
     const { sceneItems } = await client.call(request, { sceneName })
     for (const item of sceneItems) {
       if (!listed.has(item.sourceName)) continue
-      const t = item.sceneItemTransform ?? {}
       const where = `${sceneName} / ${item.sourceName}`
       if (sceneName === RTMP_ALL_SCENE) {
-        const scaleX = Number.isFinite(t.scaleX) ? t.scaleX : 1
-        const scaleY = Number.isFinite(t.scaleY) ? t.scaleY : 1
-        const boxed = t.boundsType !== 'OBS_BOUNDS_NONE' &&
-          ((Number.isFinite(t.boundsWidth) && t.boundsWidth > 0) ||
-            (Number.isFinite(t.boundsHeight) && t.boundsHeight > 0))
-        if (scaleX !== 0 || scaleY !== 0 || boxed) out.failed.push(`${where} (visible in ${RTMP_ALL_SCENE})`)
+        const t = item.sceneItemTransform ?? {}
+        if (!Number.isFinite(t.scaleX) || !Number.isFinite(t.scaleY)) {
+          out.failed.push(`${where} (unreadable scale in ${RTMP_ALL_SCENE})`)
+          continue
+        }
+        if (typeof t.boundsType !== 'string' || t.boundsType === '') {
+          out.failed.push(`${where} (unreadable bounds in ${RTMP_ALL_SCENE})`)
+          continue
+        }
+        if (t.scaleX !== 0 || t.scaleY !== 0) {
+          out.failed.push(`${where} (visible in ${RTMP_ALL_SCENE})`)
+          continue
+        }
+        if (t.boundsType !== 'OBS_BOUNDS_NONE') {
+          if (!Number.isFinite(t.boundsWidth) || !Number.isFinite(t.boundsHeight) ||
+            t.boundsWidth < 0 || t.boundsHeight < 0) {
+            out.failed.push(`${where} (unreadable bounds size in ${RTMP_ALL_SCENE})`)
+            continue
+          }
+          if (t.boundsWidth > 0 || t.boundsHeight > 0) {
+            out.failed.push(`${where} (visible in ${RTMP_ALL_SCENE})`)
+            continue
+          }
+        }
+        continue
+      }
+      if (item.sceneItemEnabled === false) { out.notChecked.push(`${where} (disabled)`); continue }
+      if (!item.sceneItemTransform || typeof item.sceneItemTransform !== 'object') {
+        out.failed.push(`${where} (unreadable transform)`)
+        continue
+      }
+      const t = item.sceneItemTransform
+      if (typeof t.boundsType !== 'string' || t.boundsType === '') {
+        out.failed.push(`${where} (unreadable bounds type)`)
         continue
       }
       if (t.boundsType !== 'OBS_BOUNDS_NONE') continue
-      if (item.sceneItemEnabled === false) { out.notChecked.push(`${where} (disabled)`); continue }
+      if (!Number.isFinite(t.scaleX) || !Number.isFinite(t.scaleY)) {
+        out.failed.push(`${where} (unreadable scale)`)
+        continue
+      }
       if (t.scaleX === 0 || t.scaleY === 0) { out.failed.push(`${where} (scale 0)`); continue }
       const rect = itemRect(t)
       const idle = rect.width === 0 && rect.height === 0
@@ -704,7 +734,7 @@ async function restoreState(client, { recorded, sources, created = [], timedOut 
     const { sceneName, items } = recorded.sceneItems
     const force = sceneItemTimedOut.length > 0
     const problems = []
-    const leftItems = []
+    const leftItems = new Map()
     const label = (item) => `${sceneName} item "${item.sourceName}"`
     const read = async () => {
       const { sceneItems } = await retry(() => client.call('GetSceneItemList', { sceneName }))
@@ -724,7 +754,7 @@ async function restoreState(client, { recorded, sources, created = [], timedOut 
         }))
       } catch (err) {
         problems.push(`${label(item)} set failed: ${err?.message ?? err}`)
-        leftItems.push(`${label(item)} (enabled ${item.sceneItemEnabled}, not set)`)
+        if (!leftItems.has(item.sceneItemId)) leftItems.set(item.sceneItemId, `${label(item)} (enabled ${item.sceneItemEnabled}, not set)`)
       }
     }
     try {
@@ -734,12 +764,14 @@ async function restoreState(client, { recorded, sources, created = [], timedOut 
           const now = after.has(item.sceneItemId) ? (after.get(item.sceneItemId) ? 'enabled' : 'disabled') : 'absent'
           const want = item.sceneItemEnabled ? 'enabled' : 'disabled'
           problems.push(`${label(item)} is ${now}, expected ${want}`)
-          leftItems.push(`${label(item)} (${now}, expected ${want})`)
+          leftItems.set(item.sceneItemId, `${label(item)} (${now}, expected ${want})`)
         }
       }
     } catch (err) {
       problems.push(`not verified: ${err?.message ?? err}`)
-      for (const item of items) leftItems.push(`${label(item)} (not verified)`)
+      for (const item of items) {
+        if (!leftItems.has(item.sceneItemId)) leftItems.set(item.sceneItemId, `${label(item)} (not verified)`)
+      }
     }
     // A failed first read is fine if the blind writes and the verifying read both worked.
     const verified = problems.every((p) => p.startsWith('read failed'))
@@ -747,7 +779,7 @@ async function restoreState(client, { recorded, sources, created = [], timedOut 
       : anyTimedOut ? 'a timed-out write may still take effect: check it'
         : `${items.length} items in "${sceneName}"`
     step(`${sceneName} scene items restored`, verified && !anyTimedOut, detail)
-    for (const entry of leftItems) left.push(entry)
+    for (const entry of leftItems.values()) left.push(entry)
   }
 
   if (left.length > 0) step('still changed in OBS', false, left.join('; '))
@@ -851,7 +883,7 @@ async function runCheck(client, { env = process.env, log = console.log, stateFil
     const bounds = await boundsProblems(checkClient, sources)
     for (const entry of bounds.notChecked) log(`NOTE  not checked: ${entry}`)
     for (const entry of bounds.warnings) log(`NOTE  look at this one: ${entry}`)
-    if (!check('every RTMP All scene item has a bounding box', bounds.failed.length === 0,
+    if (!check('scene items of RTMP All sources have the right box', bounds.failed.length === 0,
       bounds.failed.length ? bounds.failed.join(', ') : `${sources.length} sources in every scene`)) return
 
     const setup = await addBlurFilters(checkClient, sources, { created: createdFilters })

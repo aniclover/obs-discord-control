@@ -7,7 +7,7 @@ const { FakeObsServer } = require('./test/fakes/obs-server.cjs')
 const { runCheck } = require('./hub-check-cover.cjs')
 const { FakeObs, encodePng } = require('./fake-obs.cjs')
 const {
-  assertSweep, assertSigintWhileUnanswered, assertFrozenConnect, assertFrozenConnectSigint,
+  spawnCheck, assertSweep, assertSigintWhileUnanswered, assertFrozenConnect, assertFrozenConnectSigint,
   assertFrozenReconnect, assertLateCreate, assertLateTransition
 } = require('./test/hub-check-helpers.cjs')
 
@@ -20,7 +20,7 @@ function hub(ended = 0) {
     const out = await call(req, data)
     if (req === 'TriggerStudioModeTransition') {
       setImmediate(() => {
-        // What the bot's RTMP All sync does on a scene change.
+        // Another client changes the RTMP All items during the run.
         const programSources = new Set((fake.scenes[fake.program] || [])
           .filter((i) => i.inputKind === 'ffmpeg_source').map((i) => i.sourceName))
         for (const item of fake.scenes['RTMP All']) item.sceneItemEnabled = programSources.has(item.sourceName)
@@ -98,13 +98,30 @@ test('a restore OBS did not take for an RTMP All item is reported as FAIL', asyn
   assert.match(line(lines, 'still changed in OBS'), /RTMP All item/)
 })
 
+test('still changed in OBS names each RTMP All item once', async () => {
+  const fake = hub()
+  let restoring = false
+  const call = fake.call.bind(fake)
+  fake.call = async (req, data) => {
+    if (req === 'RemoveSourceFilter') restoring = true
+    if (restoring && req === 'SetSceneItemEnabled') throw Object.assign(new Error('500 synthetic'), { code: 500 })
+    return call(req, data)
+  }
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false)
+  const changed = line(lines, 'still changed in OBS')
+  for (const name of ['RTMP 2', 'REC 1']) {
+    assert.equal((changed.match(new RegExp(`RTMP All item "${name}"`, 'g')) ?? []).length, 1, changed)
+  }
+})
+
 test('an item without a bounding box fails the cover check before changing filters', async () => {
   const fake = hub()
   const item = fake.scenes['Scene B'][0]
   item.sceneItemTransform = { ...item.sceneItemTransform, boundsType: 'OBS_BOUNDS_NONE' }
   const { result, lines } = await run(fake)
   assert.equal(result.passed, false)
-  assert.match(line(lines, 'every RTMP All scene item has a bounding box'), /^FAIL .*Scene B \/ RTMP 2/)
+  assert.match(line(lines, 'scene items of RTMP All sources have the right box'), /^FAIL .*Scene B \/ RTMP 2/)
   assert.equal(fake.count('CreateSourceFilter'), 0)
   untouched(fake)
 })
@@ -116,12 +133,15 @@ test('bounds ruling in the cover check: RTMP All at scale 0 passes, a visible it
   for (const [name, transform] of [
     ['scale above 0', { boundsType: 'OBS_BOUNDS_NONE', scaleX: 1, scaleY: 1 }],
     ['a bounding box with a size', { boundsType: 'OBS_BOUNDS_STRETCH', boundsWidth: 1920, boundsHeight: 1080, scaleX: 0, scaleY: 0 }],
+    ['missing scale', { boundsType: 'OBS_BOUNDS_NONE', scaleX: undefined, scaleY: undefined }],
+    ['missing bounds type', { boundsType: undefined, scaleX: 0, scaleY: 0 }],
+    ['missing box size', { boundsType: 'OBS_BOUNDS_STRETCH', boundsWidth: undefined, boundsHeight: undefined, scaleX: 0, scaleY: 0 }],
   ]) {
     const fake = hub()
     fake.scenes['RTMP All'][0].sceneItemTransform = { ...fake.scenes['RTMP All'][0].sceneItemTransform, ...transform }
     const { result, lines } = await run(fake)
     assert.equal(result.passed, false, `${name}: ${lines.join('\n')}`)
-    assert.match(line(lines, 'every RTMP All scene item has a bounding box'), /^FAIL .*RTMP All \/ RTMP 1/, name)
+    assert.match(line(lines, 'scene items of RTMP All sources have the right box'), /^FAIL .*RTMP All \/ RTMP 1/, name)
     assert.equal(fake.count('CreateSourceFilter'), 0, name)
   }
 })
@@ -321,7 +341,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     server.obs.call = async (req, data) => {
       const result = await call(req, data)
       if (req === 'TriggerStudioModeTransition') {
-        // What the bot's RTMP All sync does on a scene change.
+        // Another client changes the RTMP All items during the run.
         const programSources = new Set((server.obs.scenes[server.obs.program] || [])
           .filter((i) => i.inputKind === 'ffmpeg_source').map((i) => i.sourceName))
         for (const item of server.obs.scenes['RTMP All']) item.sceneItemEnabled = programSources.has(item.sourceName)
@@ -346,6 +366,41 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     }
   })
 }
+
+test('a lost connection after the RTMP All items changed restores them and exits 1', { timeout: 60000 }, async () => {
+  const { code, out, server } = await spawnCheck('hub-check-cover.cjs', async ({ server, call }) => {
+    let dropped = false
+    server.obs.call = async (req, data) => {
+      const result = await call(req, data)
+      if (!dropped && req === 'TriggerStudioModeTransition') {
+        dropped = true
+        setImmediate(() => server.dropClients())
+      }
+      return result
+    }
+  }, { HUB_CHECK_POLL_SECS: '0.05' })
+  assert.equal(code, 1, out)
+  assert.match(out, /RESULT: FAIL/)
+  assert.ok(server.obs.scenes['RTMP All'].every((i) => i.sceneItemEnabled), 'RTMP All items restored')
+})
+
+test('a connection lost during the RTMP All item restore reconnects once and restores them', { timeout: 60000 }, async () => {
+  const { code, out, server } = await spawnCheck('hub-check-cover.cjs', async ({ server, call }) => {
+    let dropped = false
+    server.obs.call = async (req, data) => {
+      const result = await call(req, data)
+      if (!dropped && req === 'SetSceneItemEnabled') {
+        dropped = true
+        setImmediate(() => server.dropClients())
+      }
+      return result
+    }
+  }, { HUB_CHECK_POLL_SECS: '0.05' })
+  assert.equal(code, 0, out)
+  assert.match(out, /RESULT: PASS/)
+  assert.ok(server.obs.scenes['RTMP All'].every((i) => i.sceneItemEnabled), 'RTMP All items restored')
+  assert.ok(server.identifyCount >= 2, `identifyCount ${server.identifyCount}`)
+})
 
 test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 60000 }, async () => {
   const server = new FakeObsServer()
