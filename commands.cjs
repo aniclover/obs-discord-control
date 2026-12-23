@@ -252,12 +252,19 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'} (${this.obs.blurSource})\`\nMute: \`${this.obs.muteOn ? 'on' : 'off'} (${this.obs.muteSource})\`${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'} (${this.obs.blurSource})\`\nMute: \`${this.#muteStatus()}\`${timetableLine}` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
   }
   
+  /** `on` only once the silence is confirmed. */
+  #muteStatus() {
+    const {muteOn, muteSource, muteUnconfirmed} = this.obs
+    if (!muteUnconfirmed) return `${muteOn ? 'on' : 'off'} (${muteSource})`
+    return muteOn ? `NOT CONFIRMED, sound may be on (${muteSource})` : `off (${muteSource}), fader not restored yet`
+  }
+
   #timestamp() {
     return new Date().toLocaleString( 'sv', { timeZoneName: 'short' } );
   }
@@ -326,7 +333,7 @@ module.exports.CommandManager = class {
       const text = on === 'auto'
         ? `${this.#who(interaction)} set mute to auto (now ${this.obs.muteOn ? 'on' : 'off'}).`
         : `${this.#who(interaction)} turned mute ${(result?.on ?? this.obs.muteOn) ? 'on' : 'off'}.`
-      await this.#post(text)
+      await this.#post(this.obs.muteUnconfirmed ? `${text} The faders are not confirmed yet: check the levels.` : text)
     } catch (err) {
       console.log('Mute failed: '+err)
       await this.#post(`${this.#who(interaction)} tried to turn mute ${on === null ? 'on/off' : on === 'auto' ? 'auto' : on ? 'on' : 'off'}, but the switch failed (mute is ${this.obs.muteOn ? 'on' : 'off'}): ${err.message}`).catch(() => {})

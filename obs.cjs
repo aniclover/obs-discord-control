@@ -7,6 +7,8 @@ const RTMP_ALL_SCENE = 'RTMP All'
 const OBS_RESOURCE_NOT_FOUND = 600
 
 const RECONNECT_INTERVAL_MS = 5000
+// A fader that is not confirmed where it should be is looked at again this often.
+const FADER_RETRY_MS = 2000
 
 const MIN_PRIORITY_UPDATE_INTERVAL_MS = 1000;
 
@@ -158,25 +160,28 @@ module.exports.ObsManager = class {
   #blurInFlightMove = null
   #programMoves = 0 // program scene changes seen; tells a switch whether the program has moved since its press
 
-  // Mute: one switch for the program sound. muteOn is the committed state.
-  // muteSource: who set it. 'manual' (a press) holds until auto or the program settles on another scene;
-  // 'auto' follows the cover endpoint.
+  // Mute: a flag on top of the faders. muteOn says whether the program is wanted silent; muteSource who set it:
+  // 'manual' (a press) holds until auto or the program settles on another scene, 'auto' follows the cover endpoint.
   muteOn = false
   muteScene = null
   muteSource = 'auto'
   #muteStateFile = 'mute-state.json'
-  #muteInFlight = null
-  #muteInFlightTarget = null
-  #muteInFlightMove = null
-  // source name -> {foundDB, wroteDB, restoreDB, pending, moved}. foundDB is the level the mute found;
-  // restoreDB is the level unmute restores (the transition target for a source the bot's transition brings
-  // in); wroteDB is the level the bot last left the fader at, so a person's move is left alone.
-  #muteTargets = new Map()
+  // Sources whose fader is not simply their own: silenced by the mute, or not yet put back. By source name:
+  // base: the level the source should play at without mute. Transitions, presses and a person's move set it.
+  // at: the level the fader was last known to be at. sent: a level sent and not known to have arrived.
+  // moved: a person moved the fader during the mute, so the mute leaves it alone.
+  #faders = new Map()
+  #writes = new Map() // source name -> the latest fader job: one write at a time per source
+  #retryTimer = null
+  #muteShown = false // muteUnconfirmed as the status box last heard it
+  #muteSwitches = 0 // setMute calls still writing
+  #muteGeneration = 0
+  #muteBefore = null // the flag before the switches still writing
+  #awaitingMuteLoad = false // from connect until the saved mute state is read: nothing may overwrite it
   #coverMuteAfterMs = 20000
   #coverTrueSince = null
   #coverFresh = false
   #coverMuteTimer = null
-  #unreconciledMute = false // connected without an endpoint answer: the first answer re-checks the sound
   #restoredAutoMute = false // restart while auto-muted: keep the sound off until cover says false
   // While either is set, the scene the program left may still be on the stream (see #transitionPending).
   #botAwaitingEnd = false // the bot's own transition, from the press
@@ -223,21 +228,14 @@ module.exports.ObsManager = class {
     }
   }
 
-  #saveMuteState(on = this.muteOn, scene = this.muteScene, source = this.muteSource) {
+  // Written whole and renamed into place: a crash leaves the old file or the new one.
+  #saveMuteState() {
     const sources = {}
-    for (const [name, rec] of this.#muteTargets) {
-      if (!rec) continue
-      const saved = {}
-      if (Number.isFinite(rec.foundDB)) saved.foundDB = rec.foundDB
-      if (Number.isFinite(rec.wroteDB)) saved.wroteDB = rec.wroteDB
-      if (Number.isFinite(rec.restoreDB)) saved.restoreDB = rec.restoreDB
-      if (rec.pending) saved.pending = true
-      if (rec.moved) saved.moved = true
-      sources[name] = saved
-    }
-    const state = {on, scene, source, sources}
+    for (const [name, {base, at, sent, moved}] of this.#faders) sources[name] = {base, at, sent, moved}
+    const state = {on: this.muteOn, scene: this.muteScene, source: this.muteSource, sources}
     try {
-      fs.writeFileSync(this.#muteStateFile, JSON.stringify(state))
+      fs.writeFileSync(`${this.#muteStateFile}.tmp`, JSON.stringify(state))
+      fs.renameSync(`${this.#muteStateFile}.tmp`, this.#muteStateFile)
     } catch (err) {
       console.log('Could not save mute state: '+err)
     }
@@ -249,31 +247,6 @@ module.exports.ObsManager = class {
     } catch (err) {
       return {on: false, scene: null, source: 'auto'}
     }
-  }
-
-  #restoreMuteTarget(saved) {
-    if (!saved) return
-    if (saved.sources && typeof saved.sources === 'object') {
-      for (const [name, rec] of Object.entries(saved.sources)) {
-        if (!rec || typeof rec !== 'object') continue
-        const restoreDB = Number.isFinite(rec.restoreDB) ? rec.restoreDB
-          : Number.isFinite(rec.foundDB) ? rec.foundDB
-            : Number.isFinite(rec.targetDB) ? rec.targetDB : undefined
-        if (!Number.isFinite(restoreDB)) continue
-        const foundDB = Number.isFinite(rec.foundDB) ? rec.foundDB : restoreDB
-        const wroteDB = Number.isFinite(rec.wroteDB) ? rec.wroteDB : SILENT_DB
-        this.#muteTargets.set(name, {
-          foundDB, wroteDB, restoreDB, pending: !!rec.pending, moved: !!rec.moved
-        })
-      }
-      return
-    }
-    if (!saved.on || !Number.isFinite(saved.targetDB)) return
-    const name = saved.sourceName ?? this.programSources[0]?.sourceName
-    if (!name) return
-    this.#muteTargets.set(name, {
-      foundDB: saved.targetDB, wroteDB: SILENT_DB, restoreDB: saved.targetDB, pending: false, moved: false
-    })
   }
 
   #loadBlurState() {
@@ -431,7 +404,6 @@ module.exports.ObsManager = class {
     }
     this.#armCoverMuteTimer()
     const results = await Promise.allSettled([this.#applyAuto(), this.#applyMuteAuto()])
-    this.#armCoverMuteTimer()
     const failed = results.find((r) => r.status === 'rejected')
     if (failed) throw failed.reason
   }
@@ -463,273 +435,262 @@ module.exports.ObsManager = class {
     this.#priorityUpdate()
   }
 
-  /**
-   * The one mute switch. On: silence the program source (and the incoming source during a transition)
-   * and remember the level each should return to. Off: restore the source now in program to its
-   * remembered level; every other fader is left as it is.
-   */
-  async setMute(on, source = 'manual') {
-    on = !!on
-    if (!this.isConnected) return {on: this.muteOn, skipped: true}
-    const press = {scene: this.programSceneName, move: this.#programMoves}
+  // ---- Mute ----
+  // What a source's fader should be at: muted and heard (and not taken by a person) ? -inf : its base level.
+  // Every fader write goes through #queue, one at a time per source. Whoever wants another level changes the flag
+  // or the base; #bring writes the fader and only counts it as there once OBS has said so.
 
-    while (this.#muteInFlight) {
-      if (this.#muteInFlightTarget === on && this.#muteInFlightMove === press.move) {
-        const joined = await this.#muteInFlight
-        if (source === 'manual' && this.muteSource !== 'manual' && !this.#superseded(press)) {
-          this.muteSource = 'manual'
-          this.#restoredAutoMute = false
-          this.#saveMuteState()
-        }
-        return joined
-      }
-      await this.#muteInFlight.catch(() => {})
-    }
-    if (press.move !== this.#programMoves || (source === 'auto' && this.#autoMuteMustWait(on))) {
-      await this.#followProgram()
-      return {on: this.muteOn, skipped: true}
-    }
+  /** Is this source on the stream, as far as the mute has to care? */
+  #heard(name) {
+    const named = (source) => source.sourceName === name
+    if (this.programSources.some(named)) return true
+    if (this.#transitionRunning && this.#transitionNames.has(name)) return true
+    // The program is not read, or a transition may still show the scene it left: what was held stays held.
+    if (this.#notRead.program) return this.#faders.has(name)
+    if (this.#transitionRunning || this.#transitionPending()) return this.#faders.has(name) || this.previewSources.some(named)
+    return false
+  }
 
-    this.#muteInFlightTarget = on
-    this.#muteInFlightMove = press.move
-    const run = this.#applyMute(on, source, press).finally(() => {
-      this.#muteInFlight = null
-      this.#muteInFlightTarget = null
-      this.#muteInFlightMove = null
+  #silenced(name) {
+    return this.muteOn && this.#heard(name)
+  }
+
+  #wanted(name, fader) {
+    return this.#silenced(name) && !fader.moved ? SILENT_DB : fader.base
+  }
+
+  /** The level the source should play at without mute. */
+  #baseOf(source) {
+    return this.#faders.get(source.sourceName)?.base ?? source.dB
+  }
+
+  /** True while the faders are not known to be what the flag says. */
+  get muteUnconfirmed() {
+    if (!this.muteOn) return this.#faders.size > 0
+    if (!this.isConnected || this.#notRead.program) return true
+    const names = new Set(this.programSources.map((s) => s.sourceName))
+    if (this.#transitionRunning) for (const name of this.#transitionNames) names.add(name)
+    return [...names].some((name) => {
+      const fader = this.#faders.get(name)
+      return !fader || fader.sent !== undefined || !sameLevel(fader.at, SILENT_DB)
     })
-    this.#muteInFlight = run
-    const result = await run
-    if (source === 'manual' && press.move !== this.#programMoves) await this.#followProgram()
-    return result
   }
 
-  async toggleMute() {
-    return this.setMute(!this.muteOn)
+  #queue(name, job) {
+    const before = this.#writes.get(name)
+    const run = before ? before.then(job) : job()
+    const settled = run.then(() => {}, () => {}).then(() => {
+      if (this.#writes.get(name) === settled) this.#writes.delete(name)
+    })
+    this.#writes.set(name, settled)
+    return run
   }
 
-  #transitionMuteTarget(source) {
-    const targetDB = this.transitionTargetDB
-    if (isAtFadeFloor(source)) return targetDB > MUTE_DB ? targetDB : source.dB
-    return Math.max(source.dB, targetDB)
+  async #writeFader(name, dB) {
+    if (dB <= SILENT_DB) await this.#silence(name)
+    else await this.#changeDB(name, dB)
   }
 
-  async #setSourceLevel(source, dB) {
-    if (dB <= SILENT_DB) await this.#silence(source.sourceName)
-    else await this.#changeDB(source.sourceName, dB)
-    source.dB = dB
+  async #readFader(name) {
+    return (await this.#call('GetInputVolume', {inputName: name})).inputVolumeDb
   }
 
-  #restoreTargetForSource(source) {
-    const entry = this.#transitionInfo?.sources.get(source.sourceName)
-    if (entry) return entry.restoreDB
-    return source.dB
-  }
-
-  #muteTargetsForOn() {
-    const out = []
-    const seen = new Set()
-    const add = (s) => {
-      if (!s || seen.has(s.sourceName)) return
-      seen.add(s.sourceName)
-      out.push(s)
-    }
-    for (const s of this.programSources) add(s)
-    if (this.#transitionPending() || this.#transitionRunning || this.#transitionInfo) {
-      for (const s of this.previewSources) add(s)
-    }
-    if (this.#transitionInfo) {
-      for (const entry of this.#transitionInfo.sources.values()) add(entry.source)
-    }
-    return out
-  }
-
-  #unmuteTargetSources() {
-    const out = []
-    const seen = new Set()
-    const add = (s) => {
-      if (!s || seen.has(s.sourceName)) return
-      seen.add(s.sourceName)
-      out.push(s)
-    }
-    const info = this.#transitionInfo
-    if (info) {
-      const switched = this.programSceneName === info.press.previewScene
-      const current = switched ? this.programSources : this.previewSources
-      const matching = current.filter((s) => info.sources.get(s.sourceName)?.role === 'preview')
-      if (matching.length > 0) for (const s of matching) add(s)
-      else for (const entry of info.sources.values()) if (entry.role === 'preview') add(entry.source)
-      return out
-    }
-    for (const s of this.programSources) add(s)
-    return out
-  }
-
-  async #applyMute(on, source, press) {
-    if (on) return this.#applyMuteOn(source, press)
-    return this.#applyMuteOff(source, press)
-  }
-
-  async #applyMuteOn(source, press) {
-    if (this.#transitionInfo?.run) this.#transitionInfo.run.muteStopped = true
-    if (this.#notRead.program || this.#reading.program > 0) {
-      throw new Error('the program media sources could not be read')
-    }
-    await this.#ensureProgramSource({ required: true })
-    if (this.programSources.length === 0) throw new Error('the program scene has no media source to mute')
-    const scene = press.scene
-    const wasOn = this.muteOn
-    const changed = !wasOn
-    const prev = {
-      muteOn: this.muteOn,
-      muteScene: this.muteScene,
-      muteSource: this.muteSource,
-      restoredAutoMute: this.#restoredAutoMute,
-      records: new Map([...this.#muteTargets].map(([name, rec]) => [name, { ...rec }]))
-    }
-    const targets = this.#muteTargetsForOn()
-    for (const s of targets) {
-      if (this.#muteTargets.has(s.sourceName)) continue
-      try {
-        const volume = await this.#call('GetInputVolume', { inputName: s.sourceName })
-        if (Number.isFinite(volume?.inputVolumeDb)) s.dB = volume.inputVolumeDb
-      } catch {}
-      this.#muteTargets.set(s.sourceName, {
-        foundDB: s.dB,
-        wroteDB: s.dB,
-        restoreDB: this.#restoreTargetForSource(s),
-        pending: true,
-        moved: false
-      })
-    }
-    const intentSource = this.#superseded(press) ? 'auto' : source
-    // Save the intent and every level before the first write: a lost answer or a crash still restores.
-    this.#saveMuteState(true, scene, intentSource)
-    const written = []
+  /** Start holding a source: its base is where its fader is now. Saved before anything is written. */
+  async #adopt(source) {
+    let dB = source.dB
     try {
-      for (const s of targets) {
-        const rec = this.#muteTargets.get(s.sourceName)
-        if (!rec || rec.moved || !rec.pending) continue
-        if (isAtInf(s)) {
-          s.dB = SILENT_DB
-          rec.wroteDB = SILENT_DB
-          rec.pending = false
-          continue
-        }
-        try {
-          await this.#silence(s.sourceName)
-          s.dB = SILENT_DB
-          rec.wroteDB = SILENT_DB
-          rec.pending = false
-          written.push(s)
-        } catch (err) {
-          if (err?.unanswered) {
-            // A write without an answer counts as possibly done: keep the saved intent and levels.
-            s.dB = SILENT_DB
-            rec.wroteDB = SILENT_DB
-            rec.pending = false
-            written.push(s)
-            continue
-          }
+      dB = await this.#readFader(source.sourceName)
+    } catch (err) {
+      console.log(`Mute: could not read the level of ${source.sourceName}: ${err}`)
+    }
+    if (!Number.isFinite(dB)) throw new Error(`the level of ${source.sourceName} could not be read`)
+    const fader = {base: dB, at: dB, moved: false}
+    this.#faders.set(source.sourceName, fader)
+    this.#saveMuteState()
+    return fader
+  }
+
+  /** Read a held fader. A level the bot did not put there is a person's move: it becomes the base. */
+  async #look(name, fader) {
+    let dB
+    try {
+      dB = await this.#readFader(name)
+    } catch (err) {
+      console.log(`Mute: could not read the level of ${name}: ${err}`)
+      if (err?.code === OBS_RESOURCE_NOT_FOUND) this.#faders.delete(name)
+      return
+    }
+    if (!Number.isFinite(dB)) return
+    // The base itself counts as the bot's: OBS may come back from a restart with the levels from before the mute.
+    if (![fader.at, fader.sent, fader.base].some((known) => sameLevel(dB, known))) {
+      fader.base = dB
+      fader.moved = true
+    }
+    fader.at = dB
+    fader.sent = undefined
+  }
+
+  /** Write a held fader to what it should be. Throws if it is not known to be there. */
+  async #bring(source, fader) {
+    const name = source.sourceName
+    const wanted = this.#wanted(name, fader)
+    if (fader.sent !== undefined || !sameLevel(fader.at, wanted)) {
+      fader.sent = wanted
+      this.#saveMuteState()
+      try {
+        await this.#writeFader(name, wanted)
+        fader.at = wanted
+        fader.sent = undefined
+      } catch (err) {
+        // Refused or unanswered: only the fader says what happened.
+        await this.#look(name, fader)
+        if (fader.sent !== undefined || !sameLevel(fader.at, wanted)) {
+          this.#saveMuteState()
           throw err
         }
       }
-    } catch (err) {
-      for (const s of written) {
-        const rec = prev.records.get(s.sourceName) ?? this.#muteTargets.get(s.sourceName)
-        if (Number.isFinite(rec?.restoreDB)) {
-          try { await this.#setSourceLevel(s, rec.restoreDB) } catch {}
-        }
-      }
-      this.muteOn = prev.muteOn
-      this.muteScene = prev.muteScene
-      this.muteSource = prev.muteSource
-      this.#restoredAutoMute = prev.restoredAutoMute
-      this.#muteTargets = prev.records
-      this.#saveMuteState(prev.muteOn, prev.muteScene, prev.muteSource)
-      throw err
     }
-    this.muteOn = true
-    this.muteScene = scene
-    this.muteSource = this.#superseded(press) ? 'auto' : source
-    if (source === 'manual') this.#restoredAutoMute = false
+    source.dB = fader.at
+    // Where it should be and nothing to hide: the fader speaks for itself again.
+    if (!this.#silenced(name) && sameLevel(fader.at, fader.base)) this.#faders.delete(name)
     this.#saveMuteState()
-    this.#priorityUpdate()
-    if (changed && source === 'auto' && this.coverConfigured) {
-      const elapsed = this.#coverTrueSince !== null ? Date.now() - this.#coverTrueSince : null
-      console.log(`Cover: mute on${elapsed !== null ? ` after ${elapsed} ms` : ''}`)
-    }
-    return {on: true}
   }
 
-  async #applyMuteOff(source, press) {
-    const scene = press.scene
-    const wasOn = this.muteOn
-    const prev = { muteOn: this.muteOn, muteScene: this.muteScene, muteSource: this.muteSource }
-    const intentSource = this.#superseded(press) ? 'auto' : source
-    // Save the off intent before the first write; keep the levels until every fader is restored.
-    this.#saveMuteState(false, scene, intentSource)
-    const restored = new Set()
-    const restoreProgram = async () => {
-      for (const s of this.#unmuteTargetSources()) {
-        if (restored.has(s.sourceName)) continue
-        const rec = this.#muteTargets.get(s.sourceName)
-        if (!rec || rec.moved) continue
-        try {
-          const volume = await this.#call('GetInputVolume', { inputName: s.sourceName })
-          if (Number.isFinite(volume?.inputVolumeDb)) s.dB = volume.inputVolumeDb
-        } catch {}
-        const atWritten = sameLevel(s.dB, rec.wroteDB)
-        const pendingMaybe = rec.pending &&
-          (sameLevel(s.dB, SILENT_DB) || sameLevel(s.dB, rec.foundDB))
-        if (!atWritten && !pendingMaybe) continue // a person moved the fader: leave it
-        restored.add(s.sourceName)
-        await this.#setSourceLevel(s, rec.restoreDB)
-        rec.wroteDB = rec.restoreDB
-        rec.pending = false
+  /**
+   * Set the base level of a source: a transition step or a press. A source the mute holds stays at -inf and takes
+   * the level when the mute lets go. Resolves to the level the fader is at.
+   */
+  #setLevel(source, dB) {
+    const name = source.sourceName
+    const connection = this.#connection.signal
+    return this.#queue(name, async () => {
+      connection.throwIfAborted()
+      const fader = this.#faders.get(name) ?? (this.#silenced(name) ? await this.#adopt(source) : null)
+      if (!fader) {
+        await this.#writeFader(name, dB)
+        return dB
+      }
+      fader.base = dB
+      await this.#bring(source, fader)
+      return fader.at
+    })
+  }
+
+  /** Bring every fader the mute has a say in to what it should be. Returns the first error, or null. */
+  async #settleFaders() {
+    if (!this.isConnected || this.#awaitingMuteLoad) return null
+    const sources = new Map()
+    const add = (source) => { if (!sources.has(source.sourceName)) sources.set(source.sourceName, source) }
+    for (const source of [...this.programSources, ...this.previewSources]) add(source)
+    for (const name of this.#transitionNames) add({sourceName: name})
+    for (const [name, fader] of this.#faders) add({sourceName: name, dB: fader.at})
+    const results = await Promise.allSettled([...sources.values()].map((source) => this.#queue(source.sourceName, async () => {
+      let fader = this.#faders.get(source.sourceName)
+      if (fader) await this.#look(source.sourceName, fader)
+      else if (this.#silenced(source.sourceName)) fader = await this.#adopt(source)
+      if (fader && this.#faders.has(source.sourceName)) await this.#bring(source, fader)
+    })))
+    this.#afterSettle()
+    const failed = results.find((r) => r.status === 'rejected')
+    if (failed) console.log('Mute: a fader is not where it should be: '+failed.reason)
+    return failed?.reason ?? null
+  }
+
+  #afterSettle() {
+    const unconfirmed = this.muteUnconfirmed
+    if (unconfirmed !== this.#muteShown) {
+      this.#muteShown = unconfirmed
+      this.#priorityUpdate()
+    }
+    clearTimeout(this.#retryTimer)
+    this.#retryTimer = null
+    if (!unconfirmed || !this.isConnected || this.#closed) return
+    this.#retryTimer = setTimeout(() => { this.#settleFaders() }, FADER_RETRY_MS)
+    this.#retryTimer.unref()
+  }
+
+  /**
+   * The one mute switch. The flag changes at once; the faders follow. Rejects, with the flag as before, when OBS
+   * refuses to silence or the program cannot be read. An automatic call never touches a manual hold.
+   */
+  async setMute(on, source = 'manual') {
+    on = !!on
+    const skipped = () => ({on: this.muteOn, skipped: true})
+    const notOurs = () => source === 'auto' && (this.muteSource === 'manual' || this.#autoMuteMustWait(on))
+    if (!this.isConnected || this.#awaitingMuteLoad || notOurs()) return skipped()
+    const press = {scene: this.programSceneName, move: this.#programMoves}
+    if (on) {
+      if (this.#notRead.program || this.#reading.program > 0) throw new Error('the program media sources could not be read')
+      await this.#ensureProgramSource()
+      if (notOurs() || press.move !== this.#programMoves) {
+        await this.#followProgram()
+        return skipped()
       }
     }
-    try {
-      await restoreProgram()
-      if (press.move !== this.#programMoves) await restoreProgram()
-    } catch (err) {
-      this.#saveMuteState(prev.muteOn, prev.muteScene, prev.muteSource)
-      throw err
+    if (this.#muteSwitches === 0) {
+      this.#muteBefore = {on: this.muteOn, scene: this.muteScene, source: this.muteSource, restored: this.#restoredAutoMute}
     }
-    this.muteOn = false
-    this.muteScene = scene
+    const changed = this.muteOn !== on
+    const generation = ++this.#muteGeneration
+    this.muteOn = on
+    this.muteScene = press.scene
     this.muteSource = this.#superseded(press) ? 'auto' : source
-    if (source === 'manual') this.#restoredAutoMute = false
-    this.#muteTargets.clear()
-    this.#saveMuteState()
+    if (source === 'manual') {
+      this.#restoredAutoMute = false
+      // An explicit press takes back a fader a person moved.
+      for (const fader of this.#faders.values()) fader.moved = false
+    }
+    this.#saveMuteState() // before the first write
+    this.#muteSwitches++
+    try {
+      const failure = await this.#settleFaders()
+      // A newer switch has taken over: its outcome counts.
+      if (generation !== this.#muteGeneration) return {on: this.muteOn}
+      if (on && failure && isRefusal(failure)) {
+        const before = this.#muteBefore
+        this.muteOn = before.on
+        this.muteScene = before.scene
+        this.muteSource = before.source
+        this.#restoredAutoMute = before.restored
+        this.#saveMuteState()
+        await this.#settleFaders()
+        throw failure
+      }
+    } finally {
+      this.#muteSwitches--
+    }
     this.#priorityUpdate()
-    if (wasOn && source === 'auto' && this.coverConfigured) console.log('Cover: mute off')
-    return {on: false}
+    if (changed && source === 'auto' && this.coverConfigured) {
+      const elapsed = on && this.#coverTrueSince !== null ? Date.now() - this.#coverTrueSince : null
+      console.log(`Cover: mute ${on ? 'on' : 'off'}${elapsed !== null ? ` after ${elapsed} ms` : ''}`)
+    }
+    return {on: this.muteOn}
+  }
+
+  /** While a switch is still writing, a second press asks for the same thing again. */
+  async toggleMute() {
+    return this.setMute(this.#muteSwitches > 0 ? this.muteOn : !this.muteOn)
   }
 
   #autoMuteMustWait(on) {
-    const waitTransition = this.#transitionPending() && (this.muteOn || !on)
-    return waitTransition || this.#notRead.program || this.#reading.program > 0
+    return (!on && this.#transitionPending()) || this.#notRead.program || this.#reading.program > 0
   }
 
   /** The program source list is normally read on connect or a scene event; read it on demand in tests too. */
-  async #ensureProgramSource({ required = false } = {}) {
+  async #ensureProgramSource() {
+    const unread = () => new Error('the program media sources could not be read')
     if (this.programSources.length > 0) return
-    if (!this.isConnected || !this.programSceneName || this.programSceneName === 'unknown') {
-      if (required) throw new Error('the program media sources could not be read')
-      return
-    }
+    if (!this.programSceneName || this.programSceneName === 'unknown') throw unread()
+    let sources
     try {
-      const sources = await this.#fetchSources(this.programSceneName)
-      if (sources.length > 0) {
-        this.programSources = sources
-        for (const source of sources) this.#readMedia(source.sourceName)
-      }
+      sources = await this.#fetchSources(this.programSceneName)
     } catch (err) {
       console.log('Mute: could not read the program source: '+err)
-      if (required) throw new Error('the program media sources could not be read')
-      return
+      throw unread()
     }
-    if (required && this.programSources.length === 0) throw new Error('the program scene has no media source to mute')
+    if (sources.length === 0) throw new Error('the program scene has no media source to mute')
+    this.programSources = sources
+    for (const source of sources) this.#readMedia(source.sourceName)
   }
 
   #autoMuteTarget() {
@@ -741,40 +702,17 @@ module.exports.ObsManager = class {
     return Date.now() - this.#coverTrueSince >= this.#coverMuteAfterMs
   }
 
+  /** Switch if the endpoint asks for it and the flag is auto's; otherwise look after the faders. */
   async #applyMuteAuto() {
-    if (this.muteSource !== 'auto' || this.#awaitingReconcile) return
-    // A switch still in flight may commit after the endpoint changed: apply the latest target once it lands.
-    if (this.#muteInFlight) await this.#muteInFlight.catch(() => {})
+    if (this.#awaitingReconcile || this.#awaitingMuteLoad) return
     const target = this.#autoMuteTarget()
-    if (target === null || this.#notRead.program || this.#reading.program > 0) {
-      this.#armCoverMuteTimer()
+    if (this.muteSource !== 'auto' || target === null || target === this.muteOn || this.#autoMuteMustWait(target)) {
+      // Before the await: a timer can fire a millisecond early, and the step must not fall between the two.
+      this.#armCoverMuteTimer(target === false)
+      await this.#settleFaders()
       return
     }
-    const force = this.#unreconciledMute
-    if (target && this.muteOn) {
-      try {
-        await this.#ensureMutedProgram()
-        if (force && this.isConnected) this.#unreconciledMute = false
-      } finally {
-        this.#armCoverMuteTimer()
-      }
-      return
-    }
-    // Automatic off waits for a transition to end; the transition-ended handler re-runs this.
-    if (!target && this.muteOn && this.#transitionPending()) {
-      this.#armCoverMuteTimer()
-      return
-    }
-    if (!force && target === this.muteOn) {
-      this.#armCoverMuteTimer()
-      return
-    }
-    try {
-      await this.setMute(target, 'auto')
-      if (force && this.isConnected) this.#unreconciledMute = false
-    } finally {
-      this.#armCoverMuteTimer()
-    }
+    await this.setMute(target, 'auto')
   }
 
   #clearCoverMuteTimer() {
@@ -782,16 +720,17 @@ module.exports.ObsManager = class {
     this.#coverMuteTimer = null
   }
 
-  #armCoverMuteTimer() {
+  /** notDue: the step was just found not to be due yet, so it is looked at again however little time is left. */
+  #armCoverMuteTimer(notDue = false) {
     this.#clearCoverMuteTimer()
     if (!this.coverConfigured || !this.coverState || !this.#coverFresh || this.#coverTrueSince === null) return
     if (this.muteSource !== 'auto' || this.muteOn || this.#awaitingReconcile) return
     const remaining = this.#coverMuteAfterMs - (Date.now() - this.#coverTrueSince)
-    if (remaining <= 0) return
+    if (remaining <= 0 && !notDue) return
     this.#coverMuteTimer = setTimeout(() => {
       this.#coverMuteTimer = null
       this.#onCoverMuteDue().catch((err) => console.log('Cover mute failed: '+err))
-    }, remaining)
+    }, Math.max(1, remaining))
   }
 
   async #onCoverMuteDue() {
@@ -799,104 +738,29 @@ module.exports.ObsManager = class {
     await this.#applyMuteAuto()
   }
 
-  /** Keep every media source now in program at -inf while mute is on; retry a refused write on later polls. */
-  async #ensureMutedProgram() {
-    if (!this.muteOn || !this.isConnected || this.programSources.length === 0) return
-    if (this.#muteInFlightTarget === false) return
-    let changed = false
-    let failed = null
-    for (const source of this.programSources) {
-      let rec = this.#muteTargets.get(source.sourceName)
-      if (!rec) {
-        try {
-          const volume = await this.#call('GetInputVolume', { inputName: source.sourceName })
-          if (Number.isFinite(volume?.inputVolumeDb)) source.dB = volume.inputVolumeDb
-        } catch {}
-        rec = {
-          foundDB: source.dB,
-          wroteDB: source.dB,
-          restoreDB: this.#restoreTargetForSource(source),
-          pending: true,
-          moved: false
-        }
-        this.#muteTargets.set(source.sourceName, rec)
-        changed = true
-      }
-      if (rec.moved || !rec.pending) continue
-      if (!sameLevel(source.dB, rec.foundDB) && !sameLevel(source.dB, SILENT_DB)) {
-        // A person moved the fader since the mute found it: leave their move alone.
-        rec.moved = true
-        rec.restoreDB = source.dB
-        rec.wroteDB = source.dB
-        rec.pending = false
-        changed = true
-        continue
-      }
-      if (isAtInf(source)) {
-        rec.wroteDB = SILENT_DB
-        rec.pending = false
-        changed = true
-        continue
-      }
-      this.#saveMuteState()
-      try {
-        await this.#silence(source.sourceName)
-        source.dB = SILENT_DB
-        rec.wroteDB = SILENT_DB
-        rec.pending = false
-        changed = true
-      } catch (err) {
-        if (err?.unanswered) {
-          source.dB = SILENT_DB
-          rec.wroteDB = SILENT_DB
-          rec.pending = false
-          changed = true
-        } else {
-          rec.pending = true
-          failed = err
-        }
-      }
-    }
-    if (changed) this.#saveMuteState()
-    if (failed) throw failed
-  }
-
+  /** On connect: take up the saved flag and levels, finishing whatever a crash or a lost connection left. */
   async reconcileMute() {
     const move = this.#programMoves
-    await this.#reconcileMute()
-    if (move !== this.#programMoves) await this.#followProgram()
-  }
-
-  async #reconcileMute() {
-    this.#unreconciledMute = false
-    this.#restoredAutoMute = false
-    await this.#ensureProgramSource()
-    this.#muteTargets.clear()
     const saved = this.#loadMuteState()
-    if (saved.source === 'manual' && saved.scene === this.programSceneName) {
-      this.muteSource = 'manual'
-      this.muteScene = saved.scene
-      this.#restoreMuteTarget(saved)
-      await this.setMute(saved.on, 'manual')
-      return
+    this.#faders.clear()
+    for (const [name, rec] of Object.entries(saved.sources ?? {})) {
+      if (!Number.isFinite(rec?.base)) continue
+      this.#faders.set(name, {base: rec.base, at: rec.at, sent: rec.sent, moved: !!rec.moved})
     }
-    this.muteSource = 'auto'
+    const manual = saved.source === 'manual' && saved.scene === this.programSceneName
+    this.muteSource = manual ? 'manual' : 'auto'
     this.muteOn = !!saved.on
-    this.muteScene = saved.on ? saved.scene : null
-    if (saved.on) {
-      this.#restoreMuteTarget(saved)
-      this.#restoredAutoMute = true
+    this.muteScene = saved.scene
+    this.#restoredAutoMute = !manual && this.muteOn
+    if (this.#restoredAutoMute && this.coverState === true) this.#coverTrueSince ??= Date.now()
+    this.#awaitingMuteLoad = false
+    try {
+      await this.#ensureProgramSource()
+    } catch (err) {
+      console.log('Mute: '+err.message)
     }
-    if (this.coverConfigured && this.coverState === null) {
-      // Nothing known about the endpoint: leave the fader as it is.
-      this.#unreconciledMute = true
-      return
-    }
-    if (this.coverState === true && this.#restoredAutoMute && this.#coverTrueSince === null) {
-      this.#coverTrueSince = Date.now()
-    }
-    const target = this.#autoMuteTarget()
-    if (target !== null) await this.setMute(target, 'auto')
+    await this.#applyMuteAuto()
+    if (move !== this.#programMoves) await this.#followProgram()
   }
 
   // Ruling: the blur never comes off while the picture it hides can still be on the stream.
@@ -982,7 +846,6 @@ module.exports.ObsManager = class {
     this.#clearTransition()
     this.#releaseLeftHold()
     if (this.#blurInFlight) await this.#blurInFlight.catch(() => {})
-    if (this.#muteInFlight) await this.#muteInFlight.catch(() => {})
     let update = null
     try {
       const read = this.#reads.program
@@ -1072,10 +935,10 @@ module.exports.ObsManager = class {
     if (!this.isConnected || (this.previewSources.length < 1 && !this.#notRead.preview)) return;
 
     const source = this.previewSources[0]
-    const heldByMute = !!source && this.muteOn && this.#muteTargets.has(source.sourceName)
+    const heldByMute = !!source && this.#silenced(source.sourceName)
     // Moving the fader of a source the bot left at the floor would put it on the stream: only the target changes.
     // So too while the preview is being read or the mute holds this source.
-    if (source && !isAtFadeFloor(source) && !heldByMute) await this.#changeDB(source.sourceName, dB)
+    if (source && !isAtFadeFloor(source) && !heldByMute) await this.#setLevel(source, dB)
     this.transitionTargetDB = dB;
   }
 
@@ -1083,8 +946,7 @@ module.exports.ObsManager = class {
     if (!this.isConnected || this.previewSources.length < 1) return null;
 
     const source = this.previewSources[0]
-    await this.#silence(source.sourceName)
-    source.dB = SILENT_DB
+    source.dB = await this.#setLevel(source, SILENT_DB)
     return { sourceName: source.sourceName }
   }
 
@@ -1099,10 +961,8 @@ module.exports.ObsManager = class {
       muteCleared = true
     }
     let movedTo = null
-    const heldByMute = this.muteOn && this.#muteTargets.has(source.sourceName)
-    if (!heldByMute && isAtFadeFloor(source)) {
-      await this.#changeDB(source.sourceName, this.transitionTargetDB)
-      source.dB = this.transitionTargetDB
+    if (!this.#silenced(source.sourceName) && isAtFadeFloor(source)) {
+      source.dB = await this.#setLevel(source, this.transitionTargetDB)
       movedTo = this.transitionTargetDB
     }
     return { sourceName: source.sourceName, movedTo, currentDB: source.dB, muteCleared }
@@ -1184,9 +1044,8 @@ module.exports.ObsManager = class {
   // True from the press until the crossfade has ended and the studio transition has been sent. A second
   // press inside that window would start a second fade over the first (#6).
   #transitionRunning = false
-  // The sources and intended levels of the bot's transition, while it is running. Mute uses them to know what
-  // the fade was going to and which sources must be stopped/silenced.
-  #transitionInfo = null
+  // The sources of the bot's transition while it is running: the mute holds them too.
+  #transitionNames = new Set()
 
   async transition() {
     if (!this.isConnected) return;
@@ -1215,8 +1074,8 @@ module.exports.ObsManager = class {
       // The pair this transition is for, and the levels to put back if it is stopped before the switch (#30).
       programScene: this.programSceneName,
       previewScene: this.previewSceneName,
-      programDB: this.programSources[0]?.dB,
-      previewDB: this.previewSources[0]?.dB,
+      programDB: this.programSources[0] && this.#baseOf(this.programSources[0]),
+      previewDB: this.previewSources[0] && this.#baseOf(this.previewSources[0]),
       deadline: Date.now() + STOP_DEADLINE_MS,
       fadeMs: this.transitionCrossfadeDurationSecs * 1000,
       visualDelayMs: this.transitionVisualDelaySecs * 1000,
@@ -1228,26 +1087,13 @@ module.exports.ObsManager = class {
     const stop = new AbortController()
     const run = {
       refused: new Map(), written: new Set(), unanswered: 0,
-      muteStopped: this.muteOn,
       signal: AbortSignal.any([connection, stop.signal]),
       noted: (request) => request.catch((err) => {
         if (err?.unanswered) run.unanswered++
         throw err
       }),
     }
-    const transitionSources = new Map()
-    for (const s of press.programSources) {
-      transitionSources.set(s.sourceName, { source: s, role: 'program', restoreDB: SILENT_DB })
-    }
-    for (const [i, s] of press.previewSources.entries()) {
-      if (transitionSources.has(s.sourceName)) continue
-      transitionSources.set(s.sourceName, {
-        source: s,
-        role: 'preview',
-        restoreDB: i === 0 ? this.#transitionMuteTarget(s) : s.dB
-      })
-    }
-    this.#transitionInfo = { press, sources: transitionSources, run, muteStopped: this.muteOn }
+    this.#transitionNames = new Set([...press.programSources, ...press.previewSources].map((s) => s.sourceName))
 
     try {
       if (press.previewSource?.isLocal) {
@@ -1298,7 +1144,8 @@ module.exports.ObsManager = class {
         }
       } finally {
         this.#transitionRunning = false
-        if (this.#transitionInfo?.press === press) this.#transitionInfo = null
+        this.#transitionNames = new Set()
+        await this.#settleFaders()
       }
       this.#giveUpOnTransitionEnd().catch((err) => console.log('Blur transition check failed: '+err))
       return notice
@@ -1399,12 +1246,10 @@ module.exports.ObsManager = class {
     const set = async (source, dB) => {
       if (connection.aborted) return false
       const name = source.sourceName
-      if (this.muteOn && this.#muteTargets.has(name)) dB = SILENT_DB
       asked.set(name, dB)
       failed.set(name, 'no answer from OBS')
       try {
-        await run.noted(dB <= SILENT_DB ? this.#silence(name) : this.#changeDB(name, dB))
-        source.dB = dB
+        source.dB = await run.noted(this.#setLevel(source, dB))
         failed.delete(name)
         return true
       } catch (err) {
@@ -1441,12 +1286,11 @@ module.exports.ObsManager = class {
     const wanted = new Map()
     for (const [source, dB] of [[programSource, programDB], [previewSource, targetDB]]) {
       if (!source) continue
-      const wantDB = this.muteOn && this.#muteTargets.has(source.sourceName) ? SILENT_DB : dB
-      if (!(wanted.get(source.sourceName)?.dB >= wantDB)) wanted.set(source.sourceName, {source, dB: wantDB})
+      if (!(wanted.get(source.sourceName)?.dB >= dB)) wanted.set(source.sourceName, {source, dB})
     }
     // All at once, each only once.
     await inTime(Promise.all([...wanted.values()]
-      .filter(({source, dB}) => !(source.dB > dB) && asked.get(source.sourceName) !== dB)
+      .filter(({source, dB}) => !(this.#baseOf(source) > dB) && asked.get(source.sourceName) !== dB)
       .map(({source, dB}) => set(source, dB))))
     return this.#levelsNotice(failed, [...wanted.keys()].filter((name) => !failed.has(name)))
   }
@@ -1611,78 +1455,49 @@ module.exports.ObsManager = class {
     }
 
     // A preview source at -inf starts its fade at the floor, but only when the target is above the floor:
-    // lifting it otherwise would put it on the stream without a fade.
-    const previewOriginalDB = previewSource.dB
-    const previewAtFloor = isAtFadeFloor(previewSource)
+    // lifting it otherwise would put it on the stream without a fade. The levels are the base levels: under mute
+    // the fade goes on unheard, and is where it should be when the mute lets go.
+    const previewDB = this.#baseOf(previewSource)
+    const programDB = this.#baseOf(programSource)
+    const previewAtFloor = isAtFadeFloor({dB: previewDB})
     const liftPreview = previewAtFloor && targetDB > MUTE_DB
     // The fade goes up from the floor, also after a refused lift.
-    const previewStartDB = liftPreview ? MUTE_DB : previewSource.dB
-    // The level the incoming source would play at without mute; remembered while mute is on.
-    const previewMuteTarget = previewAtFloor
-      ? (targetDB > MUTE_DB ? targetDB : previewOriginalDB)
-      : Math.max(previewOriginalDB, targetDB)
-
+    const previewStartDB = liftPreview ? MUTE_DB : previewDB
     // The preview only moves up: one already at or above the target is left alone, as before #4.
     const previewFades = (!previewAtFloor || liftPreview) && previewStartDB < targetDB
     // The program only moves down: one already at or below the floor gets the -inf write and no fade.
-    const programFades = programSource.dB > MUTE_DB
+    const programFades = programDB > MUTE_DB
     const previewSteps = previewFades ? fadeSteps(previewStartDB, targetDB) : 0
-    const programSteps = programFades ? fadeSteps(programSource.dB, MUTE_DB) : 0
+    const programSteps = programFades ? fadeSteps(programDB, MUTE_DB) : 0
     console.log(`Crossfade: ${previewSteps} nudges of ${previewSource.sourceName}, ${programSteps} of ${programSource.sourceName}`)
     if (!previewFades) {
       console.log(`Crossfade: source ${previewSource.sourceName} is at or above ${targetDB}`)
     }
 
-    const silencePreviewForMute = async () => {
-      if (!this.#muteTargets.has(previewSource.sourceName)) {
-        this.#muteTargets.set(previewSource.sourceName, {
-          foundDB: previewSource.dB,
-          wroteDB: previewSource.dB,
-          restoreDB: previewMuteTarget,
-          pending: true,
-          moved: false
-        })
-        this.#saveMuteState()
-      }
-      const outcome = await this.#transitionWrite(previewSource, run,
-        () => this.#silenceProgram(previewSource), {silencing: true})
-      const rec = this.#muteTargets.get(previewSource.sourceName)
-      if (rec && outcome !== 'refused') {
-        rec.wroteDB = SILENT_DB
-        rec.pending = false
-        this.#saveMuteState()
-      }
-    }
-
     // A fade with an unanswered write sends no more steps, only its final write: a silent OBS costs few time
     // limits (#25). An unanswered play request counts for the incoming fade: it has spent one already.
     let previewStalled = !!playUnanswered
-    if (liftPreview && !previewStalled && !this.muteOn) {
+    // Muted: the incoming source is held before the picture can switch, also when it has no fade.
+    if (this.#silenced(previewSource.sourceName)) {
+      await this.#transitionWrite(previewSource, run,
+        async () => { previewSource.dB = await this.#setLevel(previewSource, previewDB) }, {silencing: true})
+    }
+    if (liftPreview && !previewStalled) {
       const lift = await this.#transitionWrite(previewSource, run,
-        () => this.#changeDB(previewSource.sourceName, MUTE_DB))
-      if (lift === 'ok') previewSource.dB = MUTE_DB
+        async () => { previewSource.dB = await this.#setLevel(previewSource, MUTE_DB) })
       previewStalled = lift === 'unanswered'
     }
     const fadePreview = async () => {
-      if (this.muteOn) {
-        await silencePreviewForMute()
-        return
-      }
       if (previewSteps === 0) return
       const stalled = previewStalled ||
-        await this.#fadeSource(previewSource, previewStartDB, targetDB, fadeMs, run, { stopOnMute: true })
-      if (this.muteOn) {
-        await silencePreviewForMute()
-        return
-      }
+        await this.#fadeSource(previewSource, previewStartDB, targetDB, fadeMs, run)
       if (!stalled) return
-      const last = await this.#transitionWrite(previewSource, run,
-        () => this.#changeDB(previewSource.sourceName, targetDB))
-      if (last === 'ok') previewSource.dB = targetDB
+      await this.#transitionWrite(previewSource, run,
+        async () => { previewSource.dB = await this.#setLevel(previewSource, targetDB) })
     }
     const fadeProgram = async () => {
       if (programSteps === 0) return
-      await this.#fadeSource(programSource, programSource.dB, MUTE_DB, fadeMs, run, { stopOnMute: true })
+      await this.#fadeSource(programSource, programDB, MUTE_DB, fadeMs, run)
     }
     // Both fades stop before the transition counts as ended (#25).
     const failed = (await Promise.allSettled([fadePreview(), fadeProgram()])).find((r) => r.status === 'rejected')
@@ -1691,28 +1506,25 @@ module.exports.ObsManager = class {
     // between the floor and -inf is not silent either, so it is silenced here too. Only after both fades: until
     // the incoming source is up, this one is what the stream hears.
     await this.#transitionWrite(programSource, run,
-      () => this.#silenceProgram(programSource), {silencing: true})
+      async () => { programSource.dB = await this.#setLevel(programSource, SILENT_DB) }, {silencing: true})
   }
 
   // One fade step per tick, and the next tick waits for OBS to answer. A tick that comes due while OBS is
   // still answering is dropped, so two writes never overlap. Callers pass one direction; every write is
   // clamped to the target, so the last step lands on it and none goes past it.
   // Returns true when it gave up on an unanswered write with steps still to go.
-  async #fadeSource(source, startDB, targetDB, durationMs, run, { stopOnMute = false } = {}) {
+  async #fadeSource(source, startDB, targetDB, durationMs, run) {
     const steps = fadeSteps(startDB, targetDB)
     if (steps < 1) return false
     const stepDB = targetDB > startDB ? NUDGE_DB : -NUDGE_DB
     const intervalMs = durationMs / steps
     for (let step = 1; step <= steps; step++) {
-      if (stopOnMute && (this.muteOn || run.muteStopped)) return false
       const tickStart = Date.now()
       const nextDB = startDB + step * stepDB
       const valueDB = stepDB > 0 ? Math.min(nextDB, targetDB) : Math.max(nextDB, targetDB)
       const outcome = await this.#transitionWrite(source, run,
-        () => this.#changeDB(source.sourceName, valueDB))
-      if (outcome === 'ok') source.dB = valueDB
+        async () => { source.dB = await this.#setLevel(source, valueDB) })
       if (outcome === 'unanswered') return step < steps
-      if (stopOnMute && (this.muteOn || run.muteStopped)) return false
       const remainingMs = intervalMs - (Date.now() - tickStart)
       if (remainingMs > 0) await sleep(remainingMs, run.signal)
     }
@@ -1743,16 +1555,10 @@ module.exports.ObsManager = class {
     let source = this.programSources[0];
     if (deltaDB > 0 && this.muteOn) return 'Program is muted.'
     if (deltaDB < 0 && isAtInf(source)) return 'Program source is already at -inf.'
-    const nextDB = source.dB + deltaDB;
+    const nextDB = Math.max(source.dB + deltaDB, SILENT_DB);
 
     try {
-      if (nextDB <= SILENT_DB) {
-        await this.#silence(source.sourceName)
-        source.dB = SILENT_DB
-      } else {
-        await this.#changeDB(source.sourceName, nextDB)
-        source.dB = nextDB
-      }
+      source.dB = await this.#setLevel(source, nextDB)
     } catch (err) {
       console.log('Program volume change failed: '+err)
       return `OBS rejected the program volume change: ${err?.message ?? err}`
@@ -1763,10 +1569,10 @@ module.exports.ObsManager = class {
   async #changeDeltaPreviewDB(deltaDB) {
     if (this.previewSources.length < 1) return;
     let source = this.previewSources[0];
-    if (this.muteOn && this.#muteTargets.has(source.sourceName)) return;
+    if (this.#silenced(source.sourceName)) return;
     source.dB += deltaDB;
 
-    await this.#changeDB(source.sourceName, source.dB)
+    await this.#setLevel(source, source.dB)
   }
 
   async #playSource(sourceName) {
@@ -1776,11 +1582,6 @@ module.exports.ObsManager = class {
 
   async #silence(sourceName) {
     await this.#call('SetInputVolume', { inputName: sourceName, inputVolumeMul: 0 })
-  }
-
-  async #silenceProgram(source) {
-    await this.#silence(source.sourceName)
-    source.dB = SILENT_DB
   }
 
   async #changeDB(sourceName, newDB) {
@@ -1842,6 +1643,9 @@ module.exports.ObsManager = class {
     })
     this.obs.on('InputVolumeChanged', (data) => {
       this.#noteDuringRead(data.inputName, {dB: data.inputVolumeDb})
+      // A held fader that moved with nothing of ours on the way: look at it now, not at the next retry.
+      const fader = this.#faders.get(data.inputName)
+      if (fader && !this.#writes.has(data.inputName) && !sameLevel(data.inputVolumeDb, fader.at)) this.#settleFaders()
       let changed = false
       for (const sources of [this.previewSources, this.programSources]) {
         for (const source of sources) {
@@ -2028,11 +1832,6 @@ module.exports.ObsManager = class {
     if (await this.#readSources('program', name)) {
       this.#logFailure(this.#syncRtmpAll());
       try {
-        await this.#ensureMutedProgram()
-      } catch (err) {
-        console.log('Mute follow failed: '+err)
-      }
-      try {
         await this.#applyMuteAuto()
       } catch (err) {
         console.log('Mute scene check failed: '+err)
@@ -2052,7 +1851,8 @@ module.exports.ObsManager = class {
     if (!await this.#readSources('preview', name)) return
 
     if (!duringTransition && this.previewSources.length > 0 && this.previewSources[0]) {
-      this.transitionTargetDB = isAtInf(this.previewSources[0]) ? DEFAULT_TARGET_DB : this.previewSources[0].dB;
+      const dB = this.#baseOf(this.previewSources[0])
+      this.transitionTargetDB = dB <= SILENT_DB ? DEFAULT_TARGET_DB : dB;
     }
     this.#logFailure(this.#syncRtmpAll());
   }
@@ -2141,6 +1941,7 @@ module.exports.ObsManager = class {
   async #onOBSConnected() {
     clearInterval(this.#reconnectInterval)
     this.#awaitingReconcile = true
+    this.#awaitingMuteLoad = true
     this.#markNotRead('program')
     this.#markNotRead('preview')
     this.isConnected = true
@@ -2175,6 +1976,7 @@ module.exports.ObsManager = class {
       }
     } finally {
       this.#awaitingReconcile = false
+      this.#awaitingMuteLoad = false
     }
     this.#priorityUpdate();
     this.refreshTimetable();
@@ -2186,6 +1988,7 @@ module.exports.ObsManager = class {
     clearInterval(this.#reconnectInterval)
     clearTimeout(this.#priorityUpdateTimeout)
     this.#clearCoverMuteTimer()
+    clearTimeout(this.#retryTimer)
     this.#initOBS()
   }
 

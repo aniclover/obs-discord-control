@@ -120,7 +120,8 @@ module.exports.CoverWatcher = class {
         await this.#say(`Blur turned ${this.#obs.blurOn ? 'on' : 'off'} by the copyright watch.`)
       }
       if (muteChanged) {
-        await this.#say(`Mute turned ${this.#obs.muteOn ? 'on' : 'off'} by the copyright watch.`)
+        const unsure = this.#obs.muteUnconfirmed ? ' The faders are not confirmed yet: check the levels.' : ''
+        await this.#say(`Mute turned ${this.#obs.muteOn ? 'on' : 'off'} by the copyright watch.${unsure}`)
       }
       this.#lastBlur = this.#obs.blurOn
       this.#lastMute = this.#obs.muteOn

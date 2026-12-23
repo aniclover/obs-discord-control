@@ -432,7 +432,7 @@ test('mute saves its intent and levels before the first write, and an unanswered
     ? savedBeforeWrite.sources.find((s) => s.sourceName === 'RTMP 1')
     : savedBeforeWrite.sources?.['RTMP 1']
   assert.ok(savedSource, JSON.stringify(savedBeforeWrite))
-  assert.equal(savedSource.restoreDB ?? savedSource.foundDB ?? savedSource.targetDB, -6)
+  assert.equal(savedSource.base, -6)
   assert.equal(m.muteOn, true)
   await m.setMute(false)
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
