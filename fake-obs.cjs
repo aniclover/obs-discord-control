@@ -13,6 +13,17 @@ const SRC = (name) => ({ sourceName: name, inputKind: 'ffmpeg_source', sceneItem
     cropLeft: 0, cropRight: 0, cropTop: 0, cropBottom: 0,
   } })
 
+// Items under "RTMP All" stay at scale 0 with no box: the scene is in the overlay only for its audio meters.
+const RTMP_ALL_ITEM = (name) => {
+  const item = SRC(name)
+  item.sceneItemTransform = {
+    ...item.sceneItemTransform,
+    boundsType: 'OBS_BOUNDS_NONE', boundsWidth: 0, boundsHeight: 0,
+    scaleX: 0, scaleY: 0, width: 0, height: 0,
+  }
+  return item
+}
+
 function encodeImage(width, height, channels, colorType, pixel) {
   const raw = Buffer.alloc(height * (1 + width * channels))
   let o = 0
@@ -67,7 +78,7 @@ class FakeObs extends EventEmitter {
   constructor() {
     super()
     this.scenes = {
-      'RTMP All': [SRC('RTMP 1'), SRC('RTMP 2'), SRC('REC 1')],
+      'RTMP All': [RTMP_ALL_ITEM('RTMP 1'), RTMP_ALL_ITEM('RTMP 2'), RTMP_ALL_ITEM('REC 1')],
       'Scene A': [SRC('RTMP 1'), { sourceName: 'Header', inputKind: 'image_source', sceneItemEnabled: true }],
       'Scene B': [SRC('RTMP 2')],
       'DSK 1': [{ sourceName: 'Header', inputKind: 'image_source', sceneItemEnabled: true }],

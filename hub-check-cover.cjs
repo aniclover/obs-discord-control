@@ -16,7 +16,7 @@ const { CoverWatcher } = require('./cover.cjs')
 const { FakeCover } = require('./fake-cover.cjs')
 const { addBlurFilters } = require('./hub-check-filters.cjs')
 const {
-  snapshotFilters, listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil,
+  snapshotFilters, snapshotSceneItems, listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil,
   boundsProblems, blurChainProblems, detailKept, gate, waitFor, restoreAfterRun, failDetail, main, envNumber,
   BLUR_RATIO, RESTORE_TOLERANCE, DETAIL_KEEP
 } = require('./hub-check-blur.cjs')
@@ -86,7 +86,11 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       const list = await inScene(name)
       if (list.length > 0 && !same(list, expectedA)) { sceneB = name; expectedB = list; break }
     }
-    recorded = { scenes, filters: await snapshotFilters(client, sources) }
+    recorded = {
+      scenes,
+      filters: await snapshotFilters(client, sources),
+      sceneItems: await snapshotSceneItems(client, RTMP_ALL_SCENE),
+    }
     const audio = await snapshotAudio(client, sources)
     const start = await measureScene(client, scenes.program)
     if (!check('recorded scenes, filters, audio and starting picture',
@@ -229,6 +233,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       parts: [
         { recorded: { scenes: recorded?.scenes } },
         { recorded: { filters: recorded?.filters }, sources, created: createdFilters },
+        { recorded: { sceneItems: recorded?.sceneItems } },
       ],
       check
     })

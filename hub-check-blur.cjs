@@ -345,6 +345,17 @@ function enabledBlurSources(snapshot) {
   return [...snapshot].filter(([, filters]) => filters.get(BLUR_FILTER_NAME) === true).map(([name]) => name).sort()
 }
 
+// The enabled state of every scene item under "RTMP All": the bot toggles them on scene changes.
+async function snapshotSceneItems(client, sceneName = RTMP_ALL_SCENE) {
+  const { sceneItems } = await client.call('GetSceneItemList', { sceneName })
+  return {
+    sceneName,
+    items: sceneItems.map((i) => ({
+      sceneItemId: i.sceneItemId, sourceName: i.sourceName, sceneItemEnabled: i.sceneItemEnabled
+    }))
+  }
+}
+
 async function currentScenes(client) {
   const program = (await client.call('GetCurrentProgramScene')).currentProgramSceneName
   let preview = null
@@ -397,8 +408,9 @@ const isCropped = (t) =>
   (t.cropLeft ?? 0) > 0 || (t.cropRight ?? 0) > 0 || (t.cropTop ?? 0) > 0 || (t.cropBottom ?? 0) > 0
 
 // Every enabled on-canvas scene item that shows a source under RTMP All needs a bounding box, or Blur
-// shrinks it to a thumbnail. Disabled and wholly-off-canvas items are listed as not checked; enabled cropped
-// items without bounds are a warning. Groups are read too (GetGroupSceneItemList).
+// shrinks it to a thumbnail. Under "RTMP All" itself the items stay at scale 0 with no box (the scene only
+// feeds the audio meters); an item there that is visible fails. Disabled and wholly-off-canvas items are
+// listed as not checked; enabled cropped items without bounds are a warning. Groups are read too.
 async function boundsProblems(client, sources) {
   const listed = new Set(sources)
   const { baseWidth, baseHeight } = await client.call('GetVideoSettings')
@@ -415,8 +427,17 @@ async function boundsProblems(client, sources) {
     for (const item of sceneItems) {
       if (!listed.has(item.sourceName)) continue
       const t = item.sceneItemTransform ?? {}
-      if (t.boundsType !== 'OBS_BOUNDS_NONE') continue
       const where = `${sceneName} / ${item.sourceName}`
+      if (sceneName === RTMP_ALL_SCENE) {
+        const scaleX = Number.isFinite(t.scaleX) ? t.scaleX : 1
+        const scaleY = Number.isFinite(t.scaleY) ? t.scaleY : 1
+        const boxed = t.boundsType !== 'OBS_BOUNDS_NONE' &&
+          ((Number.isFinite(t.boundsWidth) && t.boundsWidth > 0) ||
+            (Number.isFinite(t.boundsHeight) && t.boundsHeight > 0))
+        if (scaleX !== 0 || scaleY !== 0 || boxed) out.failed.push(`${where} (visible in ${RTMP_ALL_SCENE})`)
+        continue
+      }
+      if (t.boundsType !== 'OBS_BOUNDS_NONE') continue
       if (item.sceneItemEnabled === false) { out.notChecked.push(`${where} (disabled)`); continue }
       if (t.scaleX === 0 || t.scaleY === 0) { out.failed.push(`${where} (scale 0)`); continue }
       const rect = itemRect(t)
@@ -518,6 +539,7 @@ async function retry(fn) {
 
 const FILTER_WRITES = new Set(['CreateSourceFilter', 'RemoveSourceFilter', 'SetSourceFilterEnabled', 'SetSourceFilterIndex'])
 const SCENE_WRITES = new Set(['TriggerStudioModeTransition', 'SetCurrentProgramScene', 'SetCurrentPreviewScene'])
+const SCENE_ITEM_WRITES = new Set(['SetSceneItemEnabled'])
 
 function describeWrite({ request, data = {} }) {
   const source = data.sourceName ?? data.sceneName ?? data.inputName
@@ -613,6 +635,7 @@ async function restoreState(client, { recorded, sources, created = [], timedOut 
   const anyTimedOut = timedOut.length > 0
   const filterTimedOut = timedOut.filter((w) => FILTER_WRITES.has(w.request))
   const sceneTimedOut = timedOut.filter((w) => SCENE_WRITES.has(w.request))
+  const sceneItemTimedOut = timedOut.filter((w) => SCENE_ITEM_WRITES.has(w.request))
 
   if (recorded?.filters) {
     const failed = []
@@ -675,6 +698,56 @@ async function restoreState(client, { recorded, sources, created = [], timedOut 
       left.push(`scene program "${recorded.scenes.program}" (not verified)`)
       if (recorded.scenes.preview) left.push(`scene preview "${recorded.scenes.preview}" (not verified)`)
     }
+  }
+
+  if (recorded?.sceneItems) {
+    const { sceneName, items } = recorded.sceneItems
+    const force = sceneItemTimedOut.length > 0
+    const problems = []
+    const leftItems = []
+    const label = (item) => `${sceneName} item "${item.sourceName}"`
+    const read = async () => {
+      const { sceneItems } = await retry(() => client.call('GetSceneItemList', { sceneName }))
+      return new Map(sceneItems.map((i) => [i.sceneItemId, i.sceneItemEnabled]))
+    }
+    let current
+    try {
+      current = await read()
+    } catch (err) {
+      problems.push(`read failed: ${err?.message ?? err}`)
+    }
+    for (const item of items) {
+      if (!force && current !== undefined && current.get(item.sceneItemId) === item.sceneItemEnabled) continue
+      try {
+        await retry(() => client.call('SetSceneItemEnabled', {
+          sceneName, sceneItemId: item.sceneItemId, sceneItemEnabled: item.sceneItemEnabled
+        }))
+      } catch (err) {
+        problems.push(`${label(item)} set failed: ${err?.message ?? err}`)
+        leftItems.push(`${label(item)} (enabled ${item.sceneItemEnabled}, not set)`)
+      }
+    }
+    try {
+      const after = await read()
+      for (const item of items) {
+        if (after.get(item.sceneItemId) !== item.sceneItemEnabled) {
+          const now = after.has(item.sceneItemId) ? (after.get(item.sceneItemId) ? 'enabled' : 'disabled') : 'absent'
+          const want = item.sceneItemEnabled ? 'enabled' : 'disabled'
+          problems.push(`${label(item)} is ${now}, expected ${want}`)
+          leftItems.push(`${label(item)} (${now}, expected ${want})`)
+        }
+      }
+    } catch (err) {
+      problems.push(`not verified: ${err?.message ?? err}`)
+      for (const item of items) leftItems.push(`${label(item)} (not verified)`)
+    }
+    // A failed first read is fine if the blind writes and the verifying read both worked.
+    const verified = problems.every((p) => p.startsWith('read failed'))
+    const detail = !verified ? problems.join('; ')
+      : anyTimedOut ? 'a timed-out write may still take effect: check it'
+        : `${items.length} items in "${sceneName}"`
+    step(`${sceneName} scene items restored`, verified && !anyTimedOut, detail)
+    for (const entry of leftItems) left.push(entry)
   }
 
   if (left.length > 0) step('still changed in OBS', false, left.join('; '))
@@ -754,12 +827,13 @@ async function runCheck(client, { env = process.env, log = console.log, stateFil
     if (!check('not streaming or recording', !stream.outputActive && !record.outputActive,
       `stream ${stream.outputActive ? 'active' : 'off'}, recording ${record.outputActive ? 'active' : 'off'}`)) return
 
-    // 2. Record scenes and every filter under RTMP All.
+    // 2. Record scenes, every filter and the scene items under RTMP All.
     const scenes = await currentScenes(checkClient)
     manager.programSceneName = scenes.program
     sources = await listMediaSources(checkClient, RTMP_ALL_SCENE)
     const filters = await snapshotFilters(checkClient, sources)
-    recorded = { scenes, filters }
+    const sceneItems = await snapshotSceneItems(checkClient, RTMP_ALL_SCENE)
+    recorded = { scenes, filters, sceneItems }
     const dskScenes = await findDskScenes(checkClient, env)
     const programSources = new Set(await listMediaSources(checkClient, scenes.program))
     const expectedOn = sources.filter((s) => programSources.has(s)).sort()
@@ -898,7 +972,7 @@ async function main(run = runCheck) {
   setTimeout(() => process.exit(process.exitCode), 5000).unref()
 }
 
-module.exports = { runCheck, decodePng, sharpness, tileRanges, detailKept, snapshotFilters, restoreState,
+module.exports = { runCheck, decodePng, sharpness, tileRanges, detailKept, snapshotFilters, snapshotSceneItems, restoreState,
   restoreAfterRun, findDskScenes, listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil,
   boundsProblems, blurChainProblems, studioTransition, gate, waitFor, connectionClient, Interrupted, failDetail, main,
   envNumber, BLUR_RATIO, RESTORE_TOLERANCE, DETAIL_KEEP, DETAIL_RANGE }

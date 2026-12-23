@@ -85,6 +85,7 @@ test('a good hub passes, every step has a PASS line, and nothing is left behind'
   assert.ok(lines.some((l) => l.startsWith('PASS  program picture still fills the frame')))
   assert.ok(lines.some((l) => l.startsWith('NOTE') && /Program pane/.test(l) && /not measured/.test(l)))
   assert.ok(noFilters(fake), 'created filters removed')
+  assert.ok(fake.scenes['RTMP All'].every((i) => i.sceneItemEnabled), 'RTMP All items restored')
   assert.equal(fake.program, 'Scene A')
   assert.equal(fake.preview, 'Scene B')
 })
@@ -146,6 +147,10 @@ test('bounds ruling: on-canvas fails, scale 0 fails, disabled and off-canvas are
       passed: false, fail: /Scene B \/ RTMP 2.*scale 0/,
     },
     {
+      name: 'enabled with a proper box', overrides: { boundsType: 'OBS_BOUNDS_STRETCH', boundsWidth: 1920, boundsHeight: 1080 },
+      passed: true,
+    },
+    {
       name: 'disabled', overrides: {}, enabled: false, passed: true,
       note: /NOTE  not checked: Scene B \/ RTMP 2 \(disabled\)/,
     },
@@ -189,6 +194,28 @@ test('bounds ruling: on-canvas fails, scale 0 fails, disabled and off-canvas are
         c.fail, c.name)
     }
     if (c.note) assert.ok(lines.some((l) => c.note.test(l)), `${c.name}: ${lines.join('\n')}`)
+  }
+})
+
+test('bounds ruling: RTMP All items stay at scale 0 and pass; a visible item there fails, naming it', async () => {
+  const good = fresh()
+  assert.equal(good.scenes['RTMP All'][0].sceneItemTransform.boundsType, 'OBS_BOUNDS_NONE')
+  assert.equal(good.scenes['RTMP All'][0].sceneItemTransform.scaleX, 0)
+  const ok = await run(good)
+  assert.equal(ok.result.passed, true, ok.lines.join('\n'))
+
+  const cases = [
+    ['scale above 0', { boundsType: 'OBS_BOUNDS_NONE', scaleX: 1, scaleY: 1 }],
+    ['a bounding box with a size', { boundsType: 'OBS_BOUNDS_STRETCH', boundsWidth: 1920, boundsHeight: 1080, scaleX: 0, scaleY: 0 }],
+  ]
+  for (const [name, transform] of cases) {
+    const fake = fresh()
+    fake.scenes['RTMP All'][0].sceneItemTransform = { ...fake.scenes['RTMP All'][0].sceneItemTransform, ...transform }
+    const { result, lines } = await run(fake)
+    assert.equal(result.passed, false, `${name}: ${lines.join('\n')}`)
+    assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
+      /RTMP All \/ RTMP 1/, name)
+    assert.equal(fake.count('CreateSourceFilter'), 0, name)
   }
 })
 
