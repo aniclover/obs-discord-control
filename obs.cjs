@@ -186,7 +186,7 @@ module.exports.ObsManager = class {
   #programMoves = 0 // program scene changes seen; tells a switch whether the program has moved since its press
 
   // Mute: a flag on top of the faders. muteOn says whether the program is wanted silent; muteSource who set it:
-  // 'manual' (a press) holds until auto or the program settles on another scene, 'auto' follows the cover endpoint.
+  // 'manual' (a press) holds until auto or the program settles on another scene; 'auto' is off (the watch never mutes).
   muteOn = false
   muteScene = null
   muteSource = 'auto'
@@ -450,7 +450,7 @@ module.exports.ObsManager = class {
     this.#priorityUpdate()
   }
 
-  /** /obs mute state:auto: drop the manual hold; the endpoint's state applies. */
+  /** /obs mute state:auto: drop the manual hold; mute turns off (the watch never mutes). */
   async releaseMuteHold() {
     if (this.muteSource === 'manual') {
       this.muteSource = 'auto'
@@ -762,13 +762,13 @@ module.exports.ObsManager = class {
   async setMute(on, source = 'manual') {
     on = !!on
     const skipped = () => ({on: this.muteOn, skipped: true})
-    const notOurs = () => source === 'auto' && (this.muteSource === 'manual' || this.#autoMuteMustWait(on))
+    const notOurs = () => source === 'auto' && (this.muteSource === 'manual' || this.#autoMuteMustWait())
     if (!this.isConnected || this.#awaitingMuteLoad || notOurs()) return skipped()
     const press = {scene: this.programSceneName, move: this.#programMoves}
     if (on) {
       if (this.#notRead.program || this.#reading.program > 0) throw new Error('the program media sources could not be read')
       await this.#ensureProgramSource()
-      if (notOurs() || press.move !== this.#programMoves) {
+      if (press.move !== this.#programMoves) {
         await this.#followProgram()
         return skipped()
       }
@@ -776,7 +776,6 @@ module.exports.ObsManager = class {
     if (this.#muteSwitches === 0) {
       this.#muteBefore = {on: this.muteOn, scene: this.muteScene, source: this.muteSource}
     }
-    const changed = this.muteOn !== on
     const generation = ++this.#muteGeneration
     this.muteOn = on
     this.muteScene = press.scene
@@ -798,7 +797,7 @@ module.exports.ObsManager = class {
       if (generation !== this.#muteGeneration) return {on: this.muteOn}
       if (on && failure) {
         const before = this.#muteBefore
-        this.muteOn = before.on
+        this.muteOn = before.source === 'auto' ? false : before.on
         this.muteScene = before.scene
         this.muteSource = before.source
         this.#saveMuteState()
@@ -817,8 +816,8 @@ module.exports.ObsManager = class {
     return this.setMute(this.#muteSwitches > 0 ? this.muteOn : !this.muteOn)
   }
 
-  #autoMuteMustWait(on) {
-    return (!on && this.#transitionPending()) || this.#notRead.program || this.#reading.program > 0
+  #autoMuteMustWait() {
+    return this.#transitionPending() || this.#notRead.program || this.#reading.program > 0
   }
 
   /** The program source list is normally read on connect or a scene event; read it on demand in tests too. */
@@ -841,7 +840,7 @@ module.exports.ObsManager = class {
   /** The watch never mutes: auto mute is off; a manual hold is left alone. */
   async #applyMuteAuto() {
     if (this.#awaitingReconcile || this.#awaitingMuteLoad) return
-    if (this.muteSource !== 'auto' || !this.muteOn || this.#autoMuteMustWait(false)) {
+    if (this.muteSource !== 'auto' || !this.muteOn || this.#autoMuteMustWait()) {
       await this.#settleFaders()
       return
     }

@@ -91,7 +91,7 @@ test('defaults: poll every 2 s and give up a poll after 1.5 s', async (t) => {
     return { ok: true, json: async () => ({ cover: false }) }
   })
   try {
-    const obs = { blurOn: false, muteOn: false, setCoverState: async () => {}, noteCoverUnavailable: () => {} }
+    const obs = { blurOn: false, muteOn: false, setCoverState: async () => {} }
     const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-')), 'state.json')
     const w = new CoverWatcher({ get: (k) => k === 'unison_cover_url' ? 'http://example.invalid/cover' : k === 'blur_state_file' ? stateFile : undefined }, obs, async () => {})
     w.start()
@@ -121,7 +121,7 @@ test('a failing endpoint backs off to 10 s and returns to the normal interval on
     return { ok: true, json: async () => ({ cover: false }) }
   })
   try {
-    const obs = { blurOn: false, muteOn: false, coverConfigured: false, setCoverState: async () => {}, noteCoverUnavailable: () => {} }
+    const obs = { blurOn: false, muteOn: false, coverConfigured: false, setCoverState: async () => {} }
     const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-')), 'state.json')
     const w = new CoverWatcher({ get: (k) => k === 'unison_cover_url' ? 'http://example.invalid/cover' : k === 'cover_poll_secs' ? 2 : k === 'blur_state_file' ? stateFile : undefined }, obs, async () => {})
     w.start()

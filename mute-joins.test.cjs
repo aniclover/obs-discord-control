@@ -248,10 +248,64 @@ test('a refused write is tried again without a poll, and until then is not calle
   assert.deepEqual([level(s.fake, 1), s.m.muteUnconfirmed], [-6, false])
 })
 
+
+// --- A refused mute press during a release after a cut never leaves an automatic mute on. ---
+
+test('2: a refused mute press during a release after a cut never leaves the program silent', async (t) => {
+  const { m, fake, hooks } = setup(t)
+  fake.inputs['RTMP 2'].volumeDb = TARGET
+  m.previewSources[0].dB = TARGET
+  await m.setMute(true)
+  let releaseApplied
+  const applied = new Promise((resolve) => { releaseApplied = resolve })
+  const orig = fake.call.bind(fake)
+  let delayed = false
+  fake.call = async (req, data = {}) => {
+    const out = await orig(req, data)
+    if (!delayed && req === 'SetInputVolume' && data.inputName === 'RTMP 2' && data.inputVolumeMul !== 0) {
+      delayed = true
+      releaseApplied()
+      await tick(80)
+    }
+    return out
+  }
+  fake.program = 'Scene B'
+  fake.emit('SceneTransitionStarted', {})
+  fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' })
+  await waitFor(() => m.programSceneName === 'Scene B' && m.programSources.some((s) => s.sourceName === 'RTMP 2'))
+  const f = fail(hooks, (req, data) => isWrite('RTMP 2')(req, data) && data.inputVolumeMul === 0, refusal)
+  fake.emit('SceneTransitionEnded', {})
+  await applied
+  const press = m.setMute(true)
+  await assert.rejects(press)
+  f.stop()
+  await tick(3000)
+  assert.deepEqual([m.muteOn, m.muteSource, level(fake, 1), level(fake, 2)], [false, 'auto', -6, TARGET])
+})
+
+test('2: a manual press while a release after a cut is in flight repeats the release', async (t) => {
+  const { m, fake, hooks } = setup(t)
+  fake.inputs['RTMP 2'].volumeDb = TARGET
+  m.previewSources[0].dB = TARGET
+  await m.setMute(true)
+  fake.program = 'Scene B'
+  fake.emit('SceneTransitionStarted', {})
+  fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' })
+  await waitFor(() => m.programSceneName === 'Scene B' && m.programSources.some((s) => s.sourceName === 'RTMP 2'))
+  const g = gate(hooks, (req, data) => isWrite('RTMP 2')(req, data) && data.inputVolumeMul !== 0)
+  fake.emit('SceneTransitionEnded', {})
+  await waitFor(() => g.held)
+  const press = m.toggleMute()
+  g.release()
+  await press
+  await tick(100)
+  assert.deepEqual([m.muteOn, level(fake, 1), level(fake, 2)], [false, -6, TARGET])
+})
+
 // --- The joins, one row each. ---
-// The mute step `op` by `owner` happens before, during or after a transition from RTMP 1 to RTMP 2, or during one
-// whose trigger OBS refuses. The first fader write it sends to the program source succeeds, is refused, or is not
-// answered (and not applied). Then, with or without a restart, the endpoint is polled, and finally mute is taken off.
+// The mute step `op` happens before, during or after a transition from RTMP 1 to RTMP 2, or during one whose trigger
+// OBS refuses. The first fader write it sends to the program source succeeds, is refused, or is not answered (and not
+// applied). Then, with or without a restart, the mute state is reconciled, and finally mute is taken off.
 const rows = []
 for (const op of ['on', 'off']) {
   for (const phase of ['before', 'during', 'after', 'refused']) {

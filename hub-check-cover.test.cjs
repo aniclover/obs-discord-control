@@ -416,6 +416,53 @@ test('a connection lost during the RTMP All item restore reconnects once and res
   assert.ok(server.identifyCount >= 2, `identifyCount ${server.identifyCount}`)
 })
 
+
+test('a fader that moves and comes back during the no-mute wait fails the step', async () => {
+  const fake = hub()
+  const lines = []
+  const result = await runCheck(fake, {
+    env: { HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_NO_MUTE_WAIT_MS: '500' },
+    log: (l) => {
+      lines.push(l)
+      if (/program scene and audio unchanged by the cover/.test(l)) {
+        setTimeout(() => { fake.inputs['RTMP 1'].volumeDb = -20 }, 80)
+        setTimeout(() => { fake.inputs['RTMP 1'].volumeDb = -6 }, 220)
+      }
+    },
+  })
+  assert.equal(result.passed, false, lines.join('\n'))
+  assert.match(line(lines, 'does not mute or move a fader'), /^FAIL /)
+})
+
+test('SIGINT during the no-mute wait stops it and restores OBS at once', { timeout: 60000 }, async () => {
+  const server = new FakeObsServer()
+  server.obs.filters = {}
+  await server.start()
+  const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05' } })
+  let out = ''
+  let sentAt = 0
+  child.stdout.on('data', (d) => {
+    out += d
+    if (!sentAt && /program scene and audio unchanged by the cover/.test(out)) {
+      sentAt = Date.now()
+      setTimeout(() => child.kill('SIGINT'), 100)
+    }
+  })
+  try {
+    const code = await new Promise((resolve) => child.on('close', resolve))
+    const after = Date.now() - sentAt
+    assert.equal(code, 1, out)
+    assert.match(out, /RESULT: FAIL/)
+    assert.ok(sentAt > 0, out)
+    assert.ok(after < 5000, `restore took ${after} ms after SIGINT`)
+    untouched(server.obs)
+  } finally {
+    child.kill('SIGKILL')
+    await server.stop()
+  }
+})
+
 test('a lost connection while cover is on restores every fader and exits 1', { timeout: 60000 }, async () => {
   const server = new FakeObsServer()
   server.obs.filters = {}

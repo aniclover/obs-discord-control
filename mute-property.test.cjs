@@ -302,22 +302,50 @@ test('an older write that lands after the silence is silenced again', async (t) 
 
 // --- Round 3, point 3: a muted transition raises nothing, also not a fader a person moved. ---
 
+test('a muted transition does not fade up a fader a person moved', async (t) => {
+  const s = await muted(t)
+  await transition(s)
+  await s.adv(500)
+  s.move('RTMP 2', -20)
+  await s.adv(10000)
+  assert.equal(s.db('RTMP 2'), -20)
+  assert.equal(s.m.muteOn, false)
+  clean(s)
+})
+
 // --- A crash in a muted fade keeps both levels, and the scene in program says which. ---
 
-for (const [when, delay, program, want] of [['before', 5, 'Scene A', [-6, INF]]]) {
+for (const [when, delay, program, want] of [['before', 5, 'Scene A', [-6, INF]], ['after', 0.1, 'Scene B', [INF, -12]]]) {
   test(`a bot crash in the middle of a muted fade, ${when} the switch`, async (t) => {
     const s = await muted(t)
     s.m.transitionVisualDelaySecs = delay
     s.m.transitionTargetDB = -12
     await transition(s)
-    await s.adv(1000)
+    await s.adv(when === 'after' ? 120 : 1000)
     assert.equal(s.fake.program, program)
     await s.restartBot()
-    if (program === 'Scene A') await s.m.setMute(false)
+    await s.m.setMute(false)
     await s.adv(1000)
     assert.deepEqual([s.db('RTMP 1'), s.db('RTMP 2')], want)
   })
 }
+
+test('mute state:auto waits for the end of a transition', async (t) => {
+  const s = await muted(t, -12)
+  const { done } = await transition(s)
+  await s.adv(100)
+  const release = s.m.releaseMuteHold()
+  await s.adv(100)
+  assert.equal(s.m.muteOn, true)
+  assert.equal(s.db('RTMP 2'), INF, 'sound does not come back mid-transition')
+  await s.adv(3000)
+  await release
+  await done
+  await s.adv(1000)
+  assert.equal(s.m.muteOn, false)
+  assert.equal(s.db('RTMP 2'), -12)
+  clean(s)
+})
 
 // --- The preview is held too, and its buttons change only the level for later. ---
 

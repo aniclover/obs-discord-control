@@ -31,7 +31,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 
 // client: a connected obs-websocket client (or a fake). Returns { checks: [{name, ok, detail}], passed }.
 // signal: aborting it stops the check, which then restores like after any other end.
-async function runCheck(client, { env = process.env, log = console.log, signal, deadlineMs = SWITCH_DEADLINE_MS, noMuteWaitMs } = {}) {
+async function runCheck(client, { env = process.env, log = console.log, signal, deadlineMs = SWITCH_DEADLINE_MS } = {}) {
   const checks = []
   const check = (name, ok, detail = '') => {
     checks.push({ name, ok, detail })
@@ -39,7 +39,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     return ok
   }
   const pollSecs = envNumber(env.HUB_CHECK_POLL_SECS, 2)
-  const waitNoMuteMs = noMuteWaitMs ?? envNumber(env.HUB_CHECK_NO_MUTE_WAIT_MS, NO_MUTE_WAIT_MS)
+  const waitNoMuteMs = envNumber(env.HUB_CHECK_NO_MUTE_WAIT_MS, NO_MUTE_WAIT_MS)
   const shotDir = env.HUB_CHECK_SHOT_DIR
 
   const bot = gate(client, signal)
@@ -162,14 +162,14 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       `detail tiles kept ${kept.kept}/${kept.total} (needs >= ${(DETAIL_KEEP * 100).toFixed(0)}%)`)
     check('program scene and audio unchanged by the cover', await programIs(scenes.program) && await audioSame())
 
-    if (waitNoMuteMs > 0) await sleep(waitNoMuteMs)
+    const moved = await waitFor(async () => manager.muteOn || !(await audioSame()), waitNoMuteMs, signal)
     const faderAfterWait = await programFader()
     const audioAfterWait = await snapshotAudio(client, sources)
     check(`cover: true does not mute or move a fader for ${waitNoMuteMs} ms`,
-      !manager.muteOn && faderAfterWait.inputVolumeMul !== 0 &&
+      !moved && !manager.muteOn && faderAfterWait.inputVolumeMul !== 0 &&
         Math.abs(faderAfterWait.inputVolumeDb - recordedProgram.volumeDb) <= 0.05 &&
         same(audioAfterWait, audio),
-      `mute ${manager.muteOn ? 'on' : 'off'}, fader ${faderAfterWait.inputVolumeDb} dB (expected ${recordedProgram.volumeDb} dB), audio ${same(audioAfterWait, audio) ? 'unchanged' : 'changed'}`)
+      `mute ${manager.muteOn ? 'on' : 'off'}, fader ${faderAfterWait.inputVolumeDb} dB (expected ${recordedProgram.volumeDb} dB), audio ${same(audioAfterWait, audio) ? 'unchanged' : 'changed'}${moved ? ', moved during the wait' : ''}`)
 
     endpoint.down = true
     ok = await twoPolls()
