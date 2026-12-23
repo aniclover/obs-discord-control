@@ -16,8 +16,8 @@ main({
   meterWindowMs: 40,
   settleWaitMs: 10,
   mediaRestoreWaitMs: 30,
-  createManager: (nconf) => {
-    const manager = new ObsManager(nconf, null)
+  createManager: (nconf, options) => {
+    const manager = new ObsManager(nconf, null, options)
     manager.transitionCrossfadeDurationSecs = Number(process.env.CHECK_XF ?? 0.05)
     manager.transitionVisualDelaySecs = Number(process.env.CHECK_VD ?? 0)
     return manager
@@ -34,24 +34,37 @@ async function startFake({ transitionMs = 0 } = {}) {
   obs.scenes['RTMP All'].find((item) => item.sourceName === 'RTMP 2').sceneItemEnabled = false
   obs.filters = { 'RTMP 1': { Blur: true }, 'RTMP 2': { Blur: false }, 'REC 1': { Blur: false } }
   obs.inputs['RTMP 2'].muted = true
-  let activeUntil = 0
+  obs.out = obs.program
+  let active = false
+  let swap = null
+  // OBS Studio Mode: the requested program is reported at once, a second transition is ignored while one
+  // runs, and when the transition ends the preview becomes the scene that was in program before it.
+  const setProgram = (sceneName) => {
+    const last = obs.program
+    obs.program = sceneName
+    if (last !== obs.preview) swap = last
+    if (active) return {}
+    active = true
+    obs.emit('obsEvent', 'SceneTransitionStarted', { transitionName: 'Fade' })
+    const end = () => {
+      if (swap) {
+        obs.preview = swap
+        obs.emit('obsEvent', 'CurrentPreviewSceneChanged', { sceneName: swap })
+      }
+      swap = null
+      active = false
+      obs.out = sceneName
+      obs.emit('obsEvent', 'SceneTransitionEnded', { transitionName: 'Fade' })
+      obs.emit('obsEvent', 'CurrentProgramSceneChanged', { sceneName: obs.program })
+    }
+    setTimeout(end, transitionMs || 16)
+    return {}
+  }
   const base = obs.call.bind(obs)
   obs.call = async (req, data) => {
-    if (req === 'TriggerStudioModeTransition') {
-      if (Date.now() < activeUntil) return {}
-      const oldProgram = obs.program
-      obs.program = obs.preview
-      obs.emit('obsEvent', 'CurrentProgramSceneChanged', { sceneName: obs.program })
-      activeUntil = Date.now() + transitionMs
-      const end = () => {
-        obs.preview = oldProgram
-        obs.emit('obsEvent', 'CurrentPreviewSceneChanged', { sceneName: oldProgram })
-        obs.emit('obsEvent', 'SceneTransitionEnded', { transitionName: 'Fade' })
-      }
-      if (transitionMs) setTimeout(end, transitionMs)
-      else setImmediate(end)
-      return {}
-    }
+    if (req === 'TriggerStudioModeTransition') return setProgram(obs.preview)
+    if (req === 'SetCurrentProgramScene') return setProgram(data.sceneName)
+    if (req === 'GetCurrentSceneTransitionCursor') return { transitionCursor: active ? 0.5 : 1 }
     return base(req, data)
   }
   const meters = setInterval(() => {
@@ -68,6 +81,7 @@ async function startFake({ transitionMs = 0 } = {}) {
   }, 20)
   await server.start()
   const snapshot = () => ({
+    out: obs.out,
     program: obs.program,
     preview: obs.preview,
     items: Object.fromEntries(obs.scenes['RTMP All'].map((item) => [item.sourceName, item.sceneItemEnabled])),
@@ -78,6 +92,10 @@ async function startFake({ transitionMs = 0 } = {}) {
   })
   return {
     server, obs, snapshot,
+    async waitForIdle() {
+      for (let i = 0; i < 100 && active; i++) await sleep(20)
+      await sleep(30)
+    },
     stop() { clearInterval(meters) }
   }
 }
@@ -119,7 +137,7 @@ async function withRun(options, fn) {
 }
 
 test('a real manager restores everything after SIGINT during a 600 ms transition', { timeout: 30000 }, async () => {
-  await withRun({ transitionMs: 600 }, async ({ server, snapshot, cwd }) => {
+  await withRun({ transitionMs: 600 }, async ({ server, snapshot, cwd, waitForIdle }) => {
     const before = snapshot()
     const { code, out } = await runChild(server, {
       cwd,
@@ -136,6 +154,7 @@ test('a real manager restores everything after SIGINT during a 600 ms transition
         }
       }
     })
+    await waitForIdle()
     assert.equal(code, 1, out)
     assert.match(out, /RESULT: FAIL/)
     assert.match(out, /PASS  program and preview scenes restored/)
@@ -209,6 +228,33 @@ test('a real manager restores when SIGINT lands while GetInputList is unanswered
   })
 })
 
+test('a real manager restores after a connection drop inside a 600 ms transition', { timeout: 30000 }, async () => {
+  await withRun({ transitionMs: 600 }, async ({ server, snapshot, cwd, waitForIdle }) => {
+    const before = snapshot()
+    const { code, out } = await runChild(server, {
+      cwd,
+      env: { CHECK_XF: '0.05', CHECK_VD: '0' },
+      setup(child, srv) {
+        let dropped = false
+        const call = srv.obs.call.bind(srv.obs)
+        srv.obs.call = async (req, data) => {
+          const result = await call(req, data)
+          if (!dropped && req === 'TriggerStudioModeTransition') {
+            dropped = true
+            setTimeout(() => srv.dropClients(), 100)
+          }
+          return result
+        }
+      }
+    })
+    await waitForIdle()
+    assert.equal(code, 1, out)
+    assert.match(out, /RESULT: FAIL/)
+    assert.match(out, /PASS  program and preview scenes restored/)
+    assert.deepEqual(snapshot(), before)
+  })
+})
+
 test('a real manager waits for an in-flight transition trigger before restoring', { timeout: 30000 }, async () => {
   await withRun({}, async ({ server, snapshot, cwd }) => {
     const before = snapshot()
@@ -237,6 +283,9 @@ test('a real manager waits for an in-flight transition trigger before restoring'
 test('a real manager waits for an in-flight fade write before restoring', { timeout: 30000 }, async () => {
   await withRun({}, async ({ server, snapshot, cwd }) => {
     const before = snapshot()
+    let delayedApplied
+    const applied = new Promise((resolve) => { delayedApplied = resolve })
+    let appliedNow = false
     const { code, out } = await runChild(server, {
       cwd,
       env: { CHECK_XF: '0.5', CHECK_VD: '0.2' },
@@ -249,11 +298,17 @@ test('a real manager waits for an in-flight fade write before restoring', { time
             delayed = true
             setTimeout(() => child.kill('SIGINT'), 30)
             await sleep(300)
+            const result = await call(req, data)
+            appliedNow = true
+            delayedApplied()
+            return result
           }
           return call(req, data)
         }
       }
     })
+    await Promise.race([applied, sleep(2000)])
+    assert.equal(appliedNow, true, 'the delayed fade write was not reached')
     assert.equal(code, 1, out)
     assert.match(out, /RESULT: FAIL/)
     assert.deepEqual(snapshot(), before)

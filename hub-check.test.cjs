@@ -79,6 +79,8 @@ function stateClient({
             inputName, inputKind: inputName === 'Master' ? 'wasapi_output_capture' : 'ffmpeg_source'
           }))
         }
+      case 'GetCurrentSceneTransitionCursor':
+        return { transitionCursor: 1 }
       case 'GetCurrentProgramScene':
         return { currentProgramSceneName: state.scenes.program }
       case 'GetCurrentPreviewScene':
@@ -155,6 +157,63 @@ function stateClient({
         if (next) state.media[args.inputName] = next
         return {}
       }
+      default:
+        throw new Error(`unexpected call ${name}`)
+    }
+  }
+  return client
+}
+
+// A fake following OBS Studio Mode: SetCurrentProgramScene reports the requested scene at once, a second
+// transition is ignored while one runs, and the preview is swapped to the old program when it ends.
+function studioClient({
+  transitionMs = 20,
+  scenes = { program: 'Scene A', preview: 'Scene B' }
+} = {}) {
+  const { EventEmitter } = require('node:events')
+  const state = { scenes: { ...scenes }, active: false, swap: null }
+  const calls = []
+  const client = new EventEmitter()
+  client.state = state
+  client.calls = calls
+  const setProgram = (sceneName) => {
+    const last = state.scenes.program
+    state.scenes.program = sceneName
+    if (last !== state.scenes.preview) state.swap = last
+    if (state.active) return {}
+    state.active = true
+    client.emit('SceneTransitionStarted', { transitionName: 'Fade' })
+    const end = () => {
+      if (state.swap) {
+        state.scenes.preview = state.swap
+        client.emit('CurrentPreviewSceneChanged', { sceneName: state.swap })
+      }
+      state.swap = null
+      state.active = false
+      client.emit('SceneTransitionEnded', { transitionName: 'Fade' })
+      client.emit('CurrentProgramSceneChanged', { sceneName: state.scenes.program })
+    }
+    if (transitionMs) setTimeout(end, transitionMs)
+    else setImmediate(end)
+    return {}
+  }
+  client.call = async (name, args = {}) => {
+    calls.push({ name, ...args })
+    switch (name) {
+      case 'GetCurrentSceneTransitionCursor':
+        return { transitionCursor: state.active ? 0.5 : 1 }
+      case 'GetCurrentProgramScene':
+        return { currentProgramSceneName: state.scenes.program }
+      case 'GetCurrentPreviewScene':
+        return { currentPreviewSceneName: state.scenes.preview }
+      case 'SetCurrentProgramScene':
+        return setProgram(args.sceneName)
+      case 'TriggerStudioModeTransition':
+        return setProgram(state.scenes.preview)
+      case 'SetCurrentPreviewScene':
+        state.scenes.preview = args.sceneName
+        client.emit('CurrentPreviewSceneChanged', { sceneName: state.scenes.preview })
+        return {}
       default:
         throw new Error(`unexpected call ${name}`)
     }
@@ -674,12 +733,67 @@ test('restore never triggers a studio transition after a timed-out trigger; it s
   assert.match(steps[0].detail, /a timed-out write may still take effect/)
 })
 
+test('restore does not rewrite the program scene after a timed-out trigger when it is already right', async () => {
+  const client = studioClient({ transitionMs: 25 })
+  const steps = await restoreState({
+    scenes: { program: 'Scene A', preview: 'Scene B' },
+    client,
+    timedOut: [{ request: 'TriggerStudioModeTransition', data: {} }]
+  })
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.deepStrictEqual(client.state.scenes, { program: 'Scene A', preview: 'Scene B' })
+  assert.ok(!client.calls.some((c) => c.name === 'SetCurrentProgramScene'), JSON.stringify(client.calls))
+  assert.ok(!client.calls.some((c) => c.name === 'SetCurrentPreviewScene'), JSON.stringify(client.calls))
+  assert.strictEqual(steps[0].ok, false)
+  assert.match(steps[0].detail, /program "Scene A", preview "Scene B"/)
+  assert.match(steps[0].detail, /a timed-out write may still take effect/)
+})
+
+test('restore waits for the program transition to end before setting the preview and reading back', async () => {
+  const client = studioClient({ transitionMs: 25, scenes: { program: 'DSK 1', preview: 'Scene A' } })
+  const steps = await restoreState({ scenes: { program: 'Scene A', preview: 'Scene B' }, client })
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.strictEqual(steps[0].ok, true, steps[0].detail)
+  assert.deepStrictEqual(client.state.scenes, { program: 'Scene A', preview: 'Scene B' })
+  const programAt = client.calls.findIndex((c) => c.name === 'SetCurrentProgramScene')
+  const previewAt = client.calls.findIndex((c) => c.name === 'SetCurrentPreviewScene')
+  assert.ok(programAt >= 0 && previewAt > programAt, JSON.stringify(client.calls))
+  assert.ok(client.calls.slice(programAt + 1, previewAt).some((c) => c.name === 'GetCurrentSceneTransitionCursor'),
+    JSON.stringify(client.calls))
+})
+
+test('restore fails with the scenes to set by hand when an OBS transition outlasts the deadline', async () => {
+  const client = studioClient({ transitionMs: 200, scenes: { program: 'Scene B', preview: 'Scene A' } })
+  const steps = await restoreState({
+    scenes: { program: 'Scene A', preview: 'Scene C' },
+    client,
+    transitionWaitMs: 40
+  })
+  assert.strictEqual(steps[0].ok, false)
+  assert.match(steps[0].detail, /set program "Scene A" and preview "Scene C" by hand/)
+  assert.ok(!client.calls.some((c) => c.name === 'SetCurrentPreviewScene'), JSON.stringify(client.calls))
+})
+
+test('restore waits for a transition already running before writing the program scene', async () => {
+  const client = studioClient({ transitionMs: 200, scenes: { program: 'Scene B', preview: 'Scene A' } })
+  await client.call('TriggerStudioModeTransition')
+  const steps = await restoreState({
+    scenes: { program: 'Scene A', preview: 'Scene B' },
+    client,
+    transitionWaitMs: 40
+  })
+  assert.strictEqual(steps[0].ok, false)
+  assert.match(steps[0].detail, /set program "Scene A" and preview "Scene B" by hand/)
+  assert.ok(!client.calls.some((c) => c.name === 'SetCurrentProgramScene'), JSON.stringify(client.calls))
+})
+
 test('restore waits for a running transition to end before reading or writing scenes', async () => {
   const client = stateClient({ scenes: { program: 'Scene B', preview: 'Scene B' } })
   const order = []
+  let waits = 0
   client.waitForTransition = async () => {
     order.push('wait')
-    client.state.scenes = { program: 'Scene B', preview: 'Scene A' }
+    if (++waits === 1) client.state.scenes = { program: 'Scene B', preview: 'Scene A' }
     return true
   }
   const call = client.call

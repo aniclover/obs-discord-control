@@ -172,9 +172,9 @@ async function ensurePlaying(manager, press, sourceName, signal, call = manager.
 
 // Check 1's restore parts, all through the shared restore code: scenes by name, the Blur filters the manager
 // may switch off, faders, media playback, then the "RTMP All" snapshot taken before ObsManager exists.
-function checkRestoreParts({ scenes, filters, sources = [], levels, media, sceneItems, mediaWaitMs = 1000 }) {
+function checkRestoreParts({ scenes, filters, sources = [], levels, media, sceneItems, mediaWaitMs = 1000, transitionWaitMs }) {
   const parts = []
-  if (scenes) parts.push({ recorded: { scenes } })
+  if (scenes) parts.push({ recorded: { scenes }, ...(transitionWaitMs !== undefined ? { transitionWaitMs } : {}) })
   if (filters) parts.push({ recorded: { filters }, sources })
   if (levels) {
     const audio = [...levels].map(([inputName, level]) => ({ inputName, ...level }))
@@ -196,8 +196,12 @@ function checkRestoreParts({ scenes, filters, sources = [], levels, media, scene
   return parts
 }
 
-async function restoreState({ scenes, filters, sources, levels, media, sceneItems, client, timedOut = [], mediaWaitMs = 1000 }) {
-  return restoreOnce(client, checkRestoreParts({ scenes, filters, sources, levels, media, sceneItems, mediaWaitMs }), timedOut)
+async function restoreState({
+  scenes, filters, sources, levels, media, sceneItems, client, timedOut = [], mediaWaitMs = 1000, transitionWaitMs
+}) {
+  return restoreOnce(client, checkRestoreParts({
+    scenes, filters, sources, levels, media, sceneItems, mediaWaitMs, transitionWaitMs
+  }), timedOut)
 }
 
 // The arguments are for tests: a stub client and manager, a spy for the restore, and an exit that returns.
@@ -306,7 +310,6 @@ async function main({
 
   try {
     manager = createManager(nconf, { client: bot.botClient, autoConnect: false, requestTimeoutMs: timeoutMs })
-    if (manager.obs !== bot.botClient && typeof manager.useClient === 'function') manager.useClient(bot.botClient)
     if (manager.obs === bot.botClient && typeof manager.connectNow === 'function') await manager.connectNow()
     commands = new CommandManager(nconf, manager, { streamListMsg: '' })
 

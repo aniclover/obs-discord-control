@@ -8,7 +8,11 @@ const RTMP_ALL_SCENE = 'RTMP All'
 const REQUEST_TIMEOUT_MS = 5000
 const RETRIES = 3
 const RETRY_MS = 200
-const TRANSITION_END_WAIT_MS = 8000
+// OBS's own cursor (GetCurrentSceneTransitionCursor) survives a reconnect and is 1.0 when inactive.
+// The event wait is kept for a scene transition override, which the selected transition's cursor does not follow.
+const TRANSITION_EVENT_WAIT_MS = 8000
+const TRANSITION_END_WAIT_MS = 30000
+const TRANSITION_POLL_MS = 50
 
 const envNumber = (value, fallback) => {
   if (value === undefined || value === null || String(value).trim() === '') return fallback
@@ -188,7 +192,7 @@ function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEO
       () => { if (isTrigger && transitionEvents === before && !wasActive) transitionActive = false })
   }
   const reidentify = (data, signal) => runRequest(() => client.reidentify(data), null, signal)
-  const waitForTransition = (timeoutMs = TRANSITION_END_WAIT_MS) => {
+  const waitForTransition = (timeoutMs = TRANSITION_EVENT_WAIT_MS) => {
     if (!transitionActive) return Promise.resolve(true)
     return new Promise((resolve) => {
       let done = false
@@ -237,6 +241,35 @@ async function retry(fn) {
     }
   }
   throw last
+}
+
+async function transitionCursor(client) {
+  const out = await retry(() => client.call('GetCurrentSceneTransitionCursor'))
+  const cursor = out?.transitionCursor
+  return typeof cursor === 'number' ? cursor : 1
+}
+
+async function waitForOBSIdle(client, timeoutMs = TRANSITION_END_WAIT_MS) {
+  const deadline = Date.now() + timeoutMs
+  if (typeof client.waitForTransition === 'function') {
+    const remaining = Math.max(0, deadline - Date.now())
+    if (remaining > 0) {
+      try { await client.waitForTransition(Math.min(TRANSITION_EVENT_WAIT_MS, remaining)) } catch {}
+    }
+  }
+  for (;;) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return false
+    let cursor
+    try {
+      cursor = await transitionCursor(client)
+    } catch (err) {
+      if (err?.connectionLost || err instanceof Interrupted) throw err
+      cursor = 1
+    }
+    if (cursor >= 1) return true
+    await sleep(Math.min(TRANSITION_POLL_MS, Math.max(0, deadline - Date.now())))
+  }
 }
 
 async function currentScenes(client) {
@@ -501,18 +534,14 @@ async function restoreSource(client, source, recordedFilters, createdFilters = n
 // Undo everything: restore the filters of every source one by one (a failure on one never skips the others),
 // then put the program and preview scenes back, the RTMP All scene items and the audio levels. A failure leaves
 // an explicit list of what is still changed. A write that timed out may still land after the restore reads
-// OBS: undo it blindly and never call the affected restore clean.
-async function restoreState(client, { recorded, sources, created = [], timedOut = [] }) {
+// OBS: undo filters, items and audio blindly; scenes are only rewritten when they differ, and no affected
+// restore is called clean.
+async function restoreState(client, { recorded, sources, created = [], timedOut = [], transitionWaitMs = TRANSITION_END_WAIT_MS }) {
   const steps = []
   const step = (name, ok, detail = '') => steps.push({ name, ok, detail })
   const left = []
-  // A transition still running in OBS can swap the preview after any scene write sent now. Wait for it first.
-  if (typeof client.waitForTransition === 'function') {
-    try { await client.waitForTransition(TRANSITION_END_WAIT_MS) } catch {}
-  }
   const anyTimedOut = timedOut.length > 0
   const filterTimedOut = timedOut.filter((w) => FILTER_WRITES.has(w.request))
-  const sceneTimedOut = timedOut.filter((w) => SCENE_WRITES.has(w.request))
   const sceneItemTimedOut = timedOut.filter((w) => SCENE_ITEM_WRITES.has(w.request))
   const audioTimedOut = timedOut.filter((w) => AUDIO_WRITES.has(w.request))
 
@@ -549,33 +578,50 @@ async function restoreState(client, { recorded, sources, created = [], timedOut 
   }
 
   if (recorded?.scenes) {
-    const forceScenes = sceneTimedOut.length > 0
+    const want = recorded.scenes
+    const byHand = `set program "${want.program}"${want.preview ? ` and preview "${want.preview}"` : ''} by hand`
+    const failScenes = (detail) => {
+      step('program and preview scenes restored', false, detail)
+      left.push(`scene program "${want.program}" (set by hand)`)
+      if (want.preview) left.push(`scene preview "${want.preview}" (set by hand)`)
+    }
     try {
-      const now = await retry(() => currentScenes(client))
-      if (forceScenes || now.program !== recorded.scenes.program) {
-        await retry(() => client.call('SetCurrentProgramScene', { sceneName: recorded.scenes.program }))
-      }
-      if (recorded.scenes.preview && (forceScenes || now.preview !== recorded.scenes.preview)) {
-        await retry(() => client.call('SetCurrentPreviewScene', { sceneName: recorded.scenes.preview }))
-      }
-      const after = await retry(() => currentScenes(client))
-      const scenesOk = after.program === recorded.scenes.program && after.preview === recorded.scenes.preview
-      const ok = scenesOk && !anyTimedOut
-      step('program and preview scenes restored', ok,
-        `program "${after.program}", preview "${after.preview}"` +
-        (scenesOk && anyTimedOut ? ', a timed-out write may still take effect: check it' : ''))
-      if (!scenesOk) {
-        if (after.program !== recorded.scenes.program) {
-          left.push(`scene program "${after.program}" (expected "${recorded.scenes.program}")`)
+      if (!await waitForOBSIdle(client, transitionWaitMs)) {
+        failScenes(`transition still running after ${transitionWaitMs} ms; ${byHand}`)
+      } else {
+        let now = await retry(() => currentScenes(client))
+        let programSettled = true
+        if (now.program !== want.program) {
+          await retry(() => client.call('SetCurrentProgramScene', { sceneName: want.program }))
+          programSettled = await waitForOBSIdle(client, transitionWaitMs)
         }
-        if (after.preview !== recorded.scenes.preview) {
-          left.push(`scene preview "${after.preview}" (expected "${recorded.scenes.preview}")`)
+        if (!programSettled) {
+          failScenes(`transition still running after ${transitionWaitMs} ms; ${byHand}`)
+        } else {
+          now = await retry(() => currentScenes(client))
+          if (want.preview && now.preview !== want.preview) {
+            await retry(() => client.call('SetCurrentPreviewScene', { sceneName: want.preview }))
+          }
+          const after = await retry(() => currentScenes(client))
+          const scenesOk = after.program === want.program && (!want.preview || after.preview === want.preview)
+          const ok = scenesOk && !anyTimedOut
+          step('program and preview scenes restored', ok,
+            `program "${after.program}", preview "${after.preview}"` +
+            (scenesOk && anyTimedOut ? ', a timed-out write may still take effect: check it' : ''))
+          if (!scenesOk) {
+            if (after.program !== want.program) {
+              left.push(`scene program "${after.program}" (expected "${want.program}")`)
+            }
+            if (want.preview && after.preview !== want.preview) {
+              left.push(`scene preview "${after.preview}" (expected "${want.preview}")`)
+            }
+          }
         }
       }
     } catch (err) {
       step('program and preview scenes restored', false, err?.message ?? String(err))
-      left.push(`scene program "${recorded.scenes.program}" (not verified)`)
-      if (recorded.scenes.preview) left.push(`scene preview "${recorded.scenes.preview}" (not verified)`)
+      left.push(`scene program "${want.program}" (not verified)`)
+      if (want.preview) left.push(`scene preview "${want.preview}" (not verified)`)
     }
   }
 

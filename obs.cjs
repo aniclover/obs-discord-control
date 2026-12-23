@@ -2199,19 +2199,6 @@ module.exports.ObsManager = class {
     await this.#onOBSConnected()
   }
 
-  /** Hub checks: move a manager built by a test seam onto the shared check client before setup. */
-  useClient(client) {
-    if (this.obs === client) return
-    clearInterval(this.#reconnectInterval)
-    this.#reconnectInterval = null
-    const wasClosed = this.#closed
-    this.#closed = true
-    try { Promise.resolve(this.obs.disconnect()).catch(() => {}) } catch {}
-    this.#closed = wasClosed
-    this.obs = client
-    this.#attachClient()
-  }
-
   /** Stops reconnecting and disconnects. Used by tests; the bot itself never calls it. */
   close() {
     this.#closed = true

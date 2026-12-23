@@ -50,13 +50,13 @@ It prints one `PASS`/`FAIL` line per step and exits `1` if any step fails:
 6. the outgoing source's fader is -inf (obs-websocket reports -100 dB) and its OBS mute is off;
 7. the new program source is heard and `Master` carries no other media source;
 8. silencing the new program source takes `Master` to -inf;
-9. the original program and preview scenes are restored by name after any running transition has ended (the restore never triggers a studio transition);
+9. the original program and preview scenes are restored by name after OBS's transition cursor reaches 1.0 (the restore never triggers a studio transition); if the transition outlasts the wait, the step fails and names the scenes to set by hand;
 10. the `Blur` filters the manager switched off are restored to the step 1 state;
 11. every fader and mute the check touched is restored;
 12. media playback is restored;
 13. the "RTMP All" scene items are restored to the step 1 snapshot.
 
-A restore that fails is printed as `FAIL` and the run exits `1`. The restore reads OBS back after writing: every `Blur` filter, "RTMP All" item and fader still changed is named in the `FAIL` detail and again under `still changed in OBS`. Ctrl-C and `SIGTERM` print `stopping and restoring OBS, please wait`, then restore before exiting. The restore code is shared with the blur and cover checks (`hub-check-restore.cjs`).
+A restore that fails is printed as `FAIL` and the run exits `1`. The restore reads OBS back after writing: every `Blur` filter, "RTMP All" item and fader still changed is named in the `FAIL` detail and again under `still changed in OBS`. The scene restore waits for any running transition, sets the program only when it differs, waits for that transition, then sets the preview and reads both back; if a wait runs out it prints the program and preview to set by hand. Ctrl-C and `SIGTERM` print `stopping and restoring OBS, please wait`, then restore before exiting. The restore code is shared with the blur and cover checks (`hub-check-restore.cjs`).
 
 ## Blur
 
@@ -91,7 +91,7 @@ The status box shows `Mute: on (auto)` only once every held source and every med
 
 Drives `ObsManager`'s blur switch against a real OBS over obs-websocket and reads the result back, including a scene screenshot (issue #10). It needs the hub, so it is not part of `npm test`. No Discord token, no `config.yaml`, no stream, no recording.
 
-Environment: `OBS_HUB_WS_ADDRESS` (required, for example `ws://<obs-host>:4455`), `OBS_HUB_WS_PASSWORD` (optional). Optional tuning: `HUB_CHECK_DSK_SCENES` (comma list of downstream-keyer scenes; default every scene named `DSK ...`), `HUB_CHECK_BLUR_RATIO` (default `0.5`), `HUB_CHECK_RESTORE_TOLERANCE` (default `0.25`), `HUB_CHECK_REQUEST_TIMEOUT_MS` (default `5000`; a non-positive value uses the default). Every obs-websocket request the check sends, and the connect and reconnect handshake, has this time limit; a timeout is treated as a lost connection (reconnect once, restore, else list what is still changed). A change whose request timed out may still land in OBS, so the restore tries its undo blindly and prints it as FAIL with `may still take effect: check it`. Ctrl-C can take three time limits (about 15 s by default) before the restore is done.
+Environment: `OBS_HUB_WS_ADDRESS` (required, for example `ws://<obs-host>:4455`), `OBS_HUB_WS_PASSWORD` (optional). Optional tuning: `HUB_CHECK_DSK_SCENES` (comma list of downstream-keyer scenes; default every scene named `DSK ...`), `HUB_CHECK_BLUR_RATIO` (default `0.5`), `HUB_CHECK_RESTORE_TOLERANCE` (default `0.25`), `HUB_CHECK_REQUEST_TIMEOUT_MS` (default `5000`; a non-positive value uses the default). Every obs-websocket request the check sends, and the connect and reconnect handshake, has this time limit; a timeout is treated as a lost connection (reconnect once, restore, else list what is still changed). A change whose request timed out may still land in OBS, so the restore tries its undo blindly (the scenes are only rewritten when they differ) and prints it as FAIL with `may still take effect: check it`. Ctrl-C waits for any running OBS transition before restoring, so it can take longer than the request time limit.
 
 ```
 OBS_HUB_WS_ADDRESS=ws://<obs-host>:4455 OBS_HUB_WS_PASSWORD=... node hub-check-blur.cjs

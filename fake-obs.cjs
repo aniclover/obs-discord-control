@@ -130,6 +130,7 @@ class FakeObs extends EventEmitter {
         outputWidth: this.video.baseWidth, outputHeight: this.video.baseHeight,
         fpsNumerator: 60, fpsDenominator: 1
       }
+      case 'GetCurrentSceneTransitionCursor': return { transitionCursor: 1 }
       case 'GetCurrentProgramScene': return { currentProgramSceneName: this.program }
       case 'GetCurrentPreviewScene':
         if (!this.studioMode) throw Object.assign(new Error('506 studio mode is not active'), { code: 506 })

@@ -222,7 +222,7 @@ async function assertLateTransition(script) {
   assert.ok(!/RESULT: PASS/.test(out), out)
   assert.match(out, /FAIL  TriggerStudioModeTransition  — may still take effect: check it/)
   assert.ok(!/PASS .*restored/.test(out), out)
-  assert.ok(server.requestsOf('SetCurrentProgramScene').length > 0, out)
+  assert.equal(server.requestsOf('SetCurrentProgramScene').length, 0, out)
   assert.equal(server.obs.program, 'Scene B', 'the late transition landed')
 }
 
