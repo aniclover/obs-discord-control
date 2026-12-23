@@ -178,6 +178,8 @@ const blurMuteButtonActionRow = new ActionRowBuilder()
 
 
 // The buttons that report why a press did nothing, as the operator knows them.
+const { MUTED_PRESS } = require('./obs.cjs')
+
 const BUTTON_NAMES = {
   prevPlayPause: 'Preview play/pause (⏯️)',
   prevReload: 'Preview reload (🔃)',
@@ -287,8 +289,13 @@ module.exports.CommandManager = class {
     } catch (err) {
       // Expect an error because content is null, so do nothing
     }
+    if (interaction.customId === 'selectPreviewDB' && this.obs.muteOn) await this.#notify(interaction, MUTED_PRESS)
   }
 
+  /** What a volume reply adds while the mute is on. */
+  #mutedNote() {
+    return this.obs.muteOn ? `. ${MUTED_PRESS}` : ''
+  }
 
   #who(interaction) {
     return interaction.member?.displayName ?? interaction.user?.globalName ?? interaction.user?.username ?? 'someone'
@@ -370,9 +377,11 @@ module.exports.CommandManager = class {
         break;
       case "prevLouder":
         this.obs.nudgePreviewLouder();
+        if (this.obs.muteOn) notice = MUTED_PRESS;
         break;
       case "prevSofter":
         this.obs.nudgePreviewSofter();
+        if (this.obs.muteOn) notice = MUTED_PRESS;
         break;
       case "prevPlayPause":
         failure = this.#named(interaction, this.obs.playPausePreviewSource());
@@ -478,23 +487,23 @@ module.exports.CommandManager = class {
               interaction.reply("Requested target greater than 0 dB. Ignoring...");
             } else {
               this.obs.setPreviewSourceVolume(db_prev)?.catch(logFailure)
-              interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)`)
+              interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)${this.#mutedNote()}`)
             }
             break;
           case "mute_preview": {
             const muted = interaction.options.getBoolean('muted')
             if (muted) {
               const result = await this.obs.mutePreviewSource()
-              interaction.reply(result ? `Preview source ${result.sourceName} set to -inf` : 'No preview source')
+              interaction.reply(result ? `Preview source ${result.sourceName} set to -inf${this.#mutedNote()}` : 'No preview source')
             } else {
               const result = await this.obs.unmutePreviewSource()
               if (!result) {
                 interaction.reply('No preview source')
               } else {
                 const mute = result.muteCleared ? ' (OBS mute cleared)' : ''
-                interaction.reply(result.movedTo === null
+                interaction.reply((result.movedTo === null
                   ? `Preview source ${result.sourceName} already at ${result.currentDB.toFixed(1)} dB${mute}`
-                  : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`)
+                  : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`) + this.#mutedNote())
               }
             }
             break

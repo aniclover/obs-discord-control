@@ -52,12 +52,12 @@ test('setMute(true) silences the program fader and remembers its level; off rest
   m.transitionTargetDB = -12.5 // different from the program source's own level
   await m.setMute(true)
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
-  assert.equal(fake.inputs['RTMP 2'].volumeDb, -12)
+  assert.equal(fake.inputs['RTMP 2'].volumeDb, -100, 'the preview is held too')
   assert.equal(fake.count('SetInputMute'), 0, 'uses the fader, not OBS mute')
   assert.equal(m.muteOn, true)
   assert.equal(m.muteSource, 'manual')
   assert.deepEqual(fake.log.filter(([r]) => r === 'SetInputVolume').map(([, d]) => d),
-    [{ inputName: 'RTMP 1', inputVolumeMul: 0 }])
+    [{ inputName: 'RTMP 1', inputVolumeMul: 0 }, { inputName: 'RTMP 2', inputVolumeMul: 0 }])
 
   await m.setMute(false)
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
@@ -81,11 +81,12 @@ test('program volume buttons do not raise a muted program; unmute restores the r
   await m.setMute(true)
   fake.log.length = 0
   assert.match(await m.nudgeProgramLouder(), /mute/i)
-  assert.equal(await m.nudgeProgramSofter(), 'Program source is already at -inf.')
+  assert.match(await m.nudgeProgramSofter(), /takes effect when mute goes off/)
   assert.equal(fake.count('SetInputVolume'), 0)
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  await m.nudgeProgramSofter()
   await m.setMute(false)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6.5, 'the presses changed the base level')
 })
 
 test('a transition during mute keeps the incoming source at -inf; mute off raises only the source now in program', async (t) => {
@@ -454,22 +455,23 @@ test('a refused mute forgets the level of the mute that did not happen', async (
 test('a scene cut while muted retries a refused silence write on the next poll', async (t) => {
   const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
   m.coverConfigured = true
+  fake.scenes['Scene C'] = [SRC('REC 1')]
   await m.setCoverState(true)
   assert.equal(m.muteOn, true)
   let refuse = true
-  fake.failIf = (req, data) => refuse && req === 'SetInputVolume' && data.inputName === 'RTMP 2' && data.inputVolumeMul === 0
-  fake.program = 'Scene B'
+  fake.failIf = (req, data) => refuse && req === 'SetInputVolume' && data.inputName === 'REC 1' && data.inputVolumeMul === 0
+  fake.program = 'Scene C'
   fake.emit('SceneTransitionStarted', {})
-  fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' })
+  fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene C' })
   fake.emit('SceneTransitionEnded', {})
-  await waitFor(() => m.programSceneName === 'Scene B' && m.programSources[0]?.sourceName === 'RTMP 2', { message: 'program updated' })
-  await waitFor(() => fake.log.some(([r, d]) => r === 'SetInputVolume' && d.inputName === 'RTMP 2' && d.inputVolumeMul === 0), { message: 'silence attempt' })
+  await waitFor(() => m.programSceneName === 'Scene C' && m.programSources[0]?.sourceName === 'REC 1', { message: 'program updated' })
+  await waitFor(() => fake.log.some(([r, d]) => r === 'SetInputVolume' && d.inputName === 'REC 1' && d.inputVolumeMul === 0), { message: 'silence attempt' })
   await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.equal(fake.inputs['RTMP 2'].volumeDb, -12)
+  assert.equal(fake.inputs['REC 1'].volumeDb, -20)
   assert.equal(m.muteOn, true)
   refuse = false
   await m.setCoverState(true)
-  assert.equal(fake.inputs['RTMP 2'].volumeDb, -100)
+  assert.equal(fake.inputs['REC 1'].volumeDb, -100)
 })
 
 test('a program scene follow does not undo a person moving a muted fader', async (t) => {

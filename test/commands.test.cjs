@@ -353,6 +353,18 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Requested target greater than 0 dB. Ignoring...'])
     })
 
+    it('while muted, preview volume presses say that they take effect when mute goes off', async () => {
+      await readyManager()
+      obs.muteOn = true
+      const cmd = slashInteraction('preview_volume', { db: -7.5 })
+      manager.interact(cmd)
+      const press = buttonInteraction('prevLouder')
+      manager.interact(press)
+      await waitFor(() => press.of('followUp').length === 1, { message: 'button note' })
+      assert.match(press.of('followUp')[0].args[0].content, /takes effect when mute goes off/)
+      assert.match(JSON.stringify(cmd.of('reply')[0].args[0]), /takes effect when mute goes off/)
+    })
+
     it('preview_volume sets the preview source volume', async () => {
       await readyManager()
       const cmd = slashInteraction('preview_volume', { db: -7.5 })
