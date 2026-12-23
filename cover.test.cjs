@@ -64,6 +64,49 @@ test('defaults: poll every 2 s and give up a poll after 1.5 s', async (t) => {
   }
 })
 
+test('a failing endpoint backs off to 10 s and returns to the normal interval on the first good answer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let requests = 0
+  let fail = true
+  const fetchSpy = mock.method(global, 'fetch', async () => {
+    requests++
+    if (fail) return { ok: false, status: 503 }
+    return { ok: true, json: async () => ({ cover: false }) }
+  })
+  try {
+    const obs = { blurOn: false, muteOn: false, coverConfigured: false, setCoverState: async () => {}, noteCoverUnavailable: () => {} }
+    const w = new CoverWatcher({ get: (k) => k === 'unison_cover_url' ? 'http://example.invalid/cover' : k === 'cover_poll_secs' ? 2 : undefined }, obs, async () => {})
+    w.start()
+    await new Promise(setImmediate)
+    assert.equal(requests, 1)
+    t.mock.timers.tick(3999)
+    await new Promise(setImmediate)
+    assert.equal(requests, 1, 'first failure waits 4 s, not 2 s')
+    t.mock.timers.tick(1)
+    await new Promise(setImmediate)
+    assert.equal(requests, 2)
+    t.mock.timers.tick(8000)
+    await new Promise(setImmediate)
+    assert.equal(requests, 3)
+    t.mock.timers.tick(10000)
+    await new Promise(setImmediate)
+    assert.equal(requests, 4)
+    t.mock.timers.tick(10000)
+    await new Promise(setImmediate)
+    assert.equal(requests, 5, 'backoff stays capped at 10 s')
+    fail = false
+    t.mock.timers.tick(10000)
+    await new Promise(setImmediate)
+    assert.equal(requests, 6, 'first good answer returns to the normal interval')
+    t.mock.timers.tick(2000)
+    await new Promise(setImmediate)
+    assert.equal(requests, 7)
+    w.stop()
+  } finally {
+    fetchSpy.mock.restore()
+  }
+})
+
 test('polling: with a url it polls on its interval with the bearer token; without one it never requests', async () => {
   const a = await setup()
   // A fetch already on its way can reach the endpoint after stop(): count once it has settled.
@@ -209,6 +252,7 @@ test('outage keeps the state and posts once per outage', async () => {
   assert.equal(m.blurOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
   assert.equal(posts.filter(p => /unreachable/.test(p)).length, 1)
+  assert.match(posts.find((p) => /unreachable/.test(p)), /blur and mute stay as they are/)
   endpoint.down = false
   endpoint.set({ cover: false })
   await w.poll()
@@ -519,7 +563,7 @@ test('a checkedAt that is not a timestamp is not repeated in the stale post', as
   const { w, endpoint, posts } = await setup()
   endpoint.set({ stale: true, checkedAt: 'Bearer SECRETTOKEN123' }) // e.g. a URL that echoes headers
   await w.poll()
-  assert.deepEqual(posts, ['Copyright watch stale since unknown; blur stays as it is.'])
+  assert.deepEqual(posts, ['Copyright watch stale since unknown; blur and mute stay as they are.'])
 })
 
 // A manager driven through the real connect path, with the reconnect timer fired by hand.

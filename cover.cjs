@@ -2,6 +2,7 @@
 // The cover never touches OBS itself: it only calls setBlur through the manager.
 
 const DEFAULT_TIMEOUT_SECS = 1.5
+const BACKOFF_MAX_MS = 10000
 // The endpoint's text is posted only if it is a timestamp: a wrong URL could echo the request headers back.
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:?\d{2})?$/
 
@@ -17,6 +18,7 @@ module.exports.CoverWatcher = class {
   #started = false
   #stale = false
   #outage = false
+  #failures = 0
   #lastBlur = false
   #lastMute = false
 
@@ -43,11 +45,17 @@ module.exports.CoverWatcher = class {
     if (!this.#url || this.#running) return
     this.#running = true
     this.#started = true
+    this.#failures = 0
     const loop = async () => {
       await this.poll()
-      if (this.#running) this.#timer = setTimeout(loop, this.#intervalMs)
+      if (this.#running) this.#timer = setTimeout(loop, this.#delayMs())
     }
     loop()
+  }
+
+  #delayMs() {
+    if (this.#failures === 0) return this.#intervalMs
+    return Math.max(this.#intervalMs, Math.min(BACKOFF_MAX_MS, this.#intervalMs * 2 ** this.#failures))
   }
 
   stop() {
@@ -82,21 +90,23 @@ module.exports.CoverWatcher = class {
     }
     if (this.#started && !this.#running) return // stopped mid-poll: act on nothing
     if (failure) {
+      this.#failures++
       this.#obs.noteCoverUnavailable?.()
       console.log('Cover poll failed: '+failure)
       if (!this.#outage) {
         this.#outage = true
-        await this.#say(`Copyright watch unreachable (${failure}); blur stays as it is.`)
+        await this.#say(`Copyright watch unreachable (${failure}); blur and mute stay as they are.`)
       }
       return
     }
+    this.#failures = 0
     this.#outage = false
 
     if (body.stale) {
       this.#obs.noteCoverUnavailable?.()
       if (!this.#stale) {
         this.#stale = true
-        await this.#say(`Copyright watch stale since ${TIMESTAMP.test(body.checkedAt) ? body.checkedAt : 'unknown'}; blur stays as it is.`)
+        await this.#say(`Copyright watch stale since ${TIMESTAMP.test(body.checkedAt) ? body.checkedAt : 'unknown'}; blur and mute stay as they are.`)
       }
       return
     }

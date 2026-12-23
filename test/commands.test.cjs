@@ -124,14 +124,17 @@ describe('CommandManager with discord.js stubbed', () => {
   })
 
   describe('status box', () => {
-    it('ready() posts a status box with the five control rows and fills in the embed', async () => {
+    it('ready() posts a status box within Discord limits: at most 5 rows and 5 components per row', async () => {
       await readyManager()
       const [sent] = channel.of('send')
-      assert.deepEqual(sent.args[0].components.map((row) => componentIds({ components: [row] })), [
-        ['upScene', 'downScene', 'ttRetract', 'ttAdvance', 'blur', 'mute'],
+      const rows = sent.args[0].components
+      assert.ok(rows.length <= 5, `${rows.length} rows`)
+      for (const row of rows) assert.ok(row.components.length <= 5, `${row.components.length} components in a row`)
+      assert.deepEqual(rows.map((row) => componentIds({ components: [row] })), [
+        ['upScene', 'downScene', 'ttRetract', 'ttAdvance'],
         ['selectPreviewDB'],
         ['prevPlayPause', 'prevReload', 'prevRetransform', 'prevSofter', 'prevLouder'],
-        ['selectProgramDB'],
+        ['blur', 'mute'],
         ['progPlayPause', 'progReload', 'transition', 'progSofter', 'progLouder'],
       ])
       const embed = channel.lastMessage.of('edit')[0].args[0].embeds[0]
@@ -322,13 +325,12 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.ok(values.every((v) => Number.isFinite(parseFloat(v)) && parseFloat(v) <= 0))
     })
 
-    it('selectProgramDB (placeholder N/A menu) does not touch OBS', async () => {
+    it('the placeholder program volume menu is gone; Blur and Mute take its row', async () => {
       await readyManager()
-      const pick = selectInteraction('selectProgramDB', ['N/A'])
-      manager.interact(pick)
-      await settle()
-      assert.deepEqual(obs.calls, [])
-      assert.equal(pick.of('deferUpdate').length, 1)
+      const ids = channel.of('send')[0].args[0].components.flatMap((row) => componentIds({ components: [row] }))
+      assert.ok(!ids.includes('selectProgramDB'))
+      assert.ok(ids.includes('blur'))
+      assert.ok(ids.includes('mute'))
     })
   })
 
@@ -442,6 +444,17 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.deepEqual(obs.calls.at(-1), ['releaseMuteHold'])
       assert.deepEqual(auto.of('reply').map((c) => c.args[0]), [{ content: 'Mute: auto', ephemeral: true }])
       assert.match(channel.of('send').at(-1).args[0].content, /set mute to auto \(now off\)/)
+    })
+
+    it('mute failure posts the reason and keeps mute off', async () => {
+      await readyManager()
+      obs.setMute = async () => { throw new Error('the program sources could not be read') }
+      const sends = channel.of('send').length
+      const cmd = slashInteraction('mute', { state: 'on' })
+      manager.interact(cmd)
+      await waitFor(() => channel.of('send').length === sends + 1, { message: 'mute failure post' })
+      const content = channel.of('send').at(-1).args[0].content
+      assert.match(content, /switch failed \(mute is off\): the program sources could not be read/)
     })
 
     it('list_scenes fetches the scene list from OBS and replies', async () => {

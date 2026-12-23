@@ -135,15 +135,7 @@ const sceneButtonActionRow = new ActionRowBuilder()
       new ButtonBuilder()
       .setCustomId('ttAdvance')
       .setEmoji('➡️')
-      .setStyle('Danger'),
-    new ButtonBuilder()
-      .setCustomId('blur')
-      .setLabel('Blur')
-      .setStyle('Secondary'),
-    new ButtonBuilder()
-      .setCustomId('mute')
-      .setLabel('Mute')
-      .setStyle('Secondary')
+      .setStyle('Danger')
   )
 
 
@@ -171,12 +163,17 @@ const previewDBSelectRow = new ActionRowBuilder()
       .addOptions(dbOptions)
   )
 
-const programDBSelectRow = new ActionRowBuilder()
+// Blur and Mute take the row of the old placeholder program volume menu.
+const blurMuteButtonActionRow = new ActionRowBuilder()
   .addComponents(
-    new StringSelectMenuBuilder()
-      .setCustomId('selectProgramDB')
-      .setPlaceholder('Program dB')
-      .addOptions([ { label: "N/A", value: "N/A"} ])
+    new ButtonBuilder()
+      .setCustomId('blur')
+      .setLabel('Blur')
+      .setStyle('Secondary'),
+    new ButtonBuilder()
+      .setCustomId('mute')
+      .setLabel('Mute')
+      .setStyle('Secondary')
   )
 
 
@@ -230,7 +227,7 @@ module.exports.CommandManager = class {
   
   async #newStatusBox() {
     this.message = await this.channel.send({embeds: [statusEmbed],
-      components: [sceneButtonActionRow, previewDBSelectRow, previewButtonActionRow, programDBSelectRow, programButtonActionRow]});
+      components: [sceneButtonActionRow, previewDBSelectRow, previewButtonActionRow, blurMuteButtonActionRow, programButtonActionRow]});
     this.#updateEmbed();
     this.message.edit({embeds: [statusEmbed]})
   }
