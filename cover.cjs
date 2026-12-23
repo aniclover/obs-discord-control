@@ -49,7 +49,6 @@ module.exports.CoverWatcher = class {
   #started = false
   #failures = 0
   #lastBlur = false
-  #lastMute = false
   #postQueue = Promise.resolve()
   #outageSince = null
   #logical = 'good' // 'good' | 'outage' | 'off'
@@ -80,7 +79,6 @@ module.exports.CoverWatcher = class {
     this.#obs = obs
     this.#post = post
     this.#lastBlur = obs.blurOn
-    this.#lastMute = obs.muteOn
     obs.coverConfigured = !!this.#url
     const saved = this.#loadCoverOutage()
     if (saved) {
@@ -114,7 +112,6 @@ module.exports.CoverWatcher = class {
     this.#running = false
     clearTimeout(this.#timer)
     this.#clearOutageTimer()
-    this.#obs.noteCoverUnavailable?.()
   }
 
   #stopped() {
@@ -163,7 +160,7 @@ module.exports.CoverWatcher = class {
     const bracket = this.#outageCause === 'stale'
       ? `no fresh reading from YouTube since ${staleSince(this.#staleCheckedAt)}`
       : `no answer for ${formatDuration(this.#outageNoticeMs)}`
-    return `⚠️ The copyright watch is not working (${bracket}). Blur and Mute stay as they are. Watch YouTube Studio yourself and use the buttons. I will post here when it is back.`
+    return `⚠️ The copyright watch is not working (${bracket}). Blur stays as it is. Watch YouTube Studio yourself and use the buttons. I will post here when it is back.`
   }
 
   #stalePostsAtOnce() {
@@ -284,7 +281,6 @@ module.exports.CoverWatcher = class {
     if (this.#stopped()) return // stopped mid-poll: act on nothing
     if (failure) {
       this.#failures++
-      this.#obs.noteCoverUnavailable?.()
       console.log('Cover poll failed: '+failure)
       this.#logical = 'outage'
       this.#outageCause = 'noanswer'
@@ -296,7 +292,6 @@ module.exports.CoverWatcher = class {
     this.#failures = 0
 
     if (body.active === false) {
-      this.#obs.noteCoverUnavailable?.()
       this.#clearOutageTimer()
       this.#logical = 'off'
       this.#outageCause = null
@@ -309,7 +304,6 @@ module.exports.CoverWatcher = class {
     }
 
     if (body.stale) {
-      this.#obs.noteCoverUnavailable?.()
       this.#logical = 'outage'
       this.#outageCause = 'stale'
       this.#staleCheckedAt = body.checkedAt
@@ -333,24 +327,17 @@ module.exports.CoverWatcher = class {
     }
 
     let blurLine = null
-    let muteLine = null
     try {
       await this.#obs.setCoverState(body.cover)
       if (this.#obs.blurOn !== this.#lastBlur && this.#obs.blurSource === 'auto') {
         blurLine = `Blur turned ${this.#obs.blurOn ? 'on' : 'off'} by the copyright watch.`
       }
-      if (this.#obs.muteOn !== this.#lastMute && this.#obs.muteSource === 'auto') {
-        const unsure = this.#obs.muteUnconfirmed ? ' The faders are not confirmed yet: check the levels.' : ''
-        muteLine = `Mute turned ${this.#obs.muteOn ? 'on' : 'off'} by the copyright watch.${unsure}`
-      }
       this.#lastBlur = this.#obs.blurOn
-      this.#lastMute = this.#obs.muteOn
     } catch (err) {
       console.log('Cover switch failed, will retry on the next poll: '+err)
     }
     if (this.#stopped()) return
     this.#syncNotice()
     if (blurLine) this.#enqueuePost(blurLine)
-    if (muteLine) this.#enqueuePost(muteLine)
   }
 }

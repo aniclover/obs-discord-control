@@ -20,7 +20,7 @@ async function studio(t) {
   t.mock.method(console, 'log', () => {})
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] })
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mute-property-'))
-  const conf = { blur_state_file: path.join(dir, 'blur.json'), unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 }
+  const conf = { blur_state_file: path.join(dir, 'blur.json'), unison_cover_url: 'http://example.invalid/cover' }
   const fake = new FakeObs()
   fake.scenes['Scene C'] = [{ ...SRC('REC 1'), sceneItemId: 1 }]
   fake.scenes['Scene D'] = [{ sourceName: 'Header', inputKind: 'image_source', sceneItemId: 1, sceneItemEnabled: true }]
@@ -197,13 +197,13 @@ async function done(s, work) {
   assert.ok(over, 'still not answered after 10 s')
 }
 
-// A running bot with the program muted by the copyright watch; RTMP 2 in preview at the given level.
+// A running bot with the program muted by a person; RTMP 2 in preview at the given level.
 async function muted(t, previewDB = INF) {
   const s = await studio(t)
   s.move('RTMP 2', previewDB)
   s.preview('Scene B')
   await s.adv(100)
-  await s.m.setCoverState(true)
+  await s.m.setMute(true)
   await s.adv(100)
   assert.equal(s.db('RTMP 1'), INF)
   return s
@@ -230,29 +230,33 @@ const LEAVING = {
   'a transition OBS refuses': async (s) => { s.refuse((req) => req === 'TriggerStudioModeTransition'); await transition(s) },
 }
 for (const [label, leave] of Object.entries(LEAVING)) {
-  test(`muted, then ${label}: nothing silenced comes back`, async (t) => {
+  test(`muted, then ${label}: the manual mute is released and sound comes back`, async (t) => {
     const s = await muted(t, label === 'a transition OBS refuses' ? -12 : INF)
     await leave(s)
     await s.adv(12000)
     clean(s)
-    assert.equal(s.m.muteOn, true)
-    assert.equal(s.db('RTMP 1'), INF)
-    assert.equal(s.db('RTMP 2'), INF)
+    const stillOnAir = label === 'a transition OBS refuses' || label === 'a transition OBS does not answer'
+    if (stillOnAir) {
+      assert.equal(s.m.muteOn, true)
+      assert.equal(s.db('RTMP 1'), INF)
+    } else {
+      assert.equal(s.m.muteOn, false)
+      assert.equal(s.db('RTMP 1'), -6)
+    }
   })
 }
 
-test('mute off gives a source that left by a cut its level back', async (t) => {
+test('a manual mute released by a cut gives the source its level back', async (t) => {
   const s = await muted(t)
   s.cut('Scene B')
   await s.adv(1000)
-  await s.m.setCoverState(false)
-  await s.adv(1000)
+  assert.equal(s.m.muteOn, false)
   assert.equal(s.db('RTMP 1'), -6)
 })
 
 // --- Round 3, point 2: a silence never waits for an older write. ---
 
-for (const [label, how] of [['press', (s) => s.m.setMute(true)], ['automatic step', (s) => s.m.setCoverState(true)]]) {
+for (const [label, how] of [['press', (s) => s.m.setMute(true)]]) {
   test(`an unanswered program volume press does not delay the mute ${label}`, async (t) => {
     const s = await studio(t)
     s.hang(1e9, 'RTMP 1')
@@ -301,15 +305,11 @@ test('an older write that lands after the silence is silenced again', async (t) 
 test('a muted transition does not fade up a fader a person moved', async (t) => {
   const s = await muted(t)
   await transition(s)
-  await s.adv(1500)
+  await s.adv(500)
   s.move('RTMP 2', -20)
   await s.adv(10000)
   assert.equal(s.db('RTMP 2'), -20)
-  assert.equal(s.m.muteUnconfirmed, true)
-  await s.m.setMute(true)
-  assert.equal(s.db('RTMP 2'), INF)
-  await s.m.setMute(false)
-  assert.equal(s.db('RTMP 2'), -20)
+  assert.equal(s.m.muteOn, false)
   clean(s)
 })
 
@@ -321,14 +321,31 @@ for (const [when, delay, program, want] of [['before', 5, 'Scene A', [-6, INF]],
     s.m.transitionVisualDelaySecs = delay
     s.m.transitionTargetDB = -12
     await transition(s)
-    await s.adv(1000)
+    await s.adv(when === 'after' ? 120 : 1000)
     assert.equal(s.fake.program, program)
     await s.restartBot()
-    await s.m.setCoverState(false)
+    await s.m.setMute(false)
     await s.adv(1000)
     assert.deepEqual([s.db('RTMP 1'), s.db('RTMP 2')], want)
   })
 }
+
+test('mute state:auto waits for the end of a transition', async (t) => {
+  const s = await muted(t, -12)
+  const { done } = await transition(s)
+  await s.adv(100)
+  const release = s.m.releaseMuteHold()
+  await s.adv(100)
+  assert.equal(s.m.muteOn, true)
+  assert.equal(s.db('RTMP 2'), INF, 'sound does not come back mid-transition')
+  await s.adv(3000)
+  await release
+  await done
+  await s.adv(1000)
+  assert.equal(s.m.muteOn, false)
+  assert.equal(s.db('RTMP 2'), -12)
+  clean(s)
+})
 
 // --- The preview is held too, and its buttons change only the level for later. ---
 
@@ -338,7 +355,7 @@ test('Z1: muted, no transition, preview Unmute pressed: nothing is raised', asyn
   await s.m.unmutePreviewSource()
   await s.adv(100)
   assert.deepEqual([s.db('RTMP 2'), s.m.muteUnconfirmed], [INF, false])
-  await s.m.setCoverState(false)
+  await s.m.setMute(false)
   await s.adv(100)
   assert.equal(s.db('RTMP 2'), -12)
   clean(s)
@@ -350,7 +367,7 @@ test('a preview source that was up is silenced by the mute, and comes back after
   s.m.nudgePreviewSofter()
   await s.adv(100)
   assert.equal(s.db('RTMP 2'), INF)
-  await s.m.setCoverState(false)
+  await s.m.setMute(false)
   await s.adv(100)
   assert.equal(s.db('RTMP 2'), -12.5)
   clean(s)
@@ -368,7 +385,7 @@ test('Z2: a fade step lands after the mute has silenced, past its time limit', a
   await s.adv(1000)
   s.hang(8000, 'RTMP 1')
   await s.adv(100)
-  s.m.setCoverState(true).catch(() => {}) // not awaited: its answer needs the clock to move
+  s.m.setMute(true).catch(() => {}) // not awaited: its answer needs the clock to move
   await s.adv(12000)
   assert.deepEqual([s.db('RTMP 1'), s.m.muteUnconfirmed], [INF, false])
   clean(s)
@@ -411,11 +428,11 @@ test('Mute with the preview source deleted: the program is muted', async (t) => 
   clean(s)
 })
 
-test('cover: true with the preview source deleted: the program sound does not come back', async (t) => {
+test('a manual mute with the preview source deleted: the program is muted', async (t) => {
   const s = await withPreview(t)
   s.remove('RTMP 2')
   const written = writesToProgram(s)
-  for (let i = 0; i < 4; i++) await done(s, s.m.setCoverState(true))
+  await done(s, s.m.setMute(true))
   assert.deepEqual([written, s.m.muteOn, s.m.muteUnconfirmed], [[INF], true, false])
   clean(s)
 })
@@ -445,14 +462,14 @@ test('a refused source outside the program is silenced with the cut that puts it
   clean(s)
 })
 
-test('a refused source that a cut puts on air, still refused: the box says so at once', async (t) => {
+test('a refused source that a cut puts on air: the box says so, then the manual mute is released when the scene settles', async (t) => {
   const s = await withPreview(t)
   s.refuseAlways(silenceOf('RTMP 2'))
   await done(s, s.m.setMute(true))
   s.cut('Scene B')
   assert.equal(s.m.muteUnconfirmed, true)
   await s.adv(1000)
-  assert.deepEqual([s.m.muteOn, s.db('RTMP 2'), s.m.muteUnconfirmed], [true, -12, true])
+  assert.deepEqual([s.m.muteOn, s.db('RTMP 2'), s.m.muteUnconfirmed], [false, -12, false])
   clean(s)
 })
 

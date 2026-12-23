@@ -23,6 +23,7 @@ const {
   RTMP_ALL_SCENE, snapshotSceneItems, snapshotAudio, gate, waitFor, restoreAfterRun, failDetail, envNumber
 } = require('./hub-check-restore.cjs')
 const SWITCH_DEADLINE_MS = 15000 // #9: the cover switches within 15 s
+const NO_MUTE_WAIT_MS = 21000 // longer than the old 20 s mute wait
 const MIN_SHARPNESS = 1
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -38,8 +39,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     return ok
   }
   const pollSecs = envNumber(env.HUB_CHECK_POLL_SECS, 2)
-  const muteAfterSecs = envNumber(env.HUB_CHECK_MUTE_AFTER_SECS, 20)
-  const muteAfterMs = muteAfterSecs * 1000
+  const waitNoMuteMs = envNumber(env.HUB_CHECK_NO_MUTE_WAIT_MS, NO_MUTE_WAIT_MS)
   const shotDir = env.HUB_CHECK_SHOT_DIR
 
   const bot = gate(client, signal)
@@ -57,7 +57,7 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     const config = {
       blur_state_file: path.join(dir, 'blur-state.json'), tt_transition_direction: 'none', transition_advance_enabled: false,
       unison_cover_url: await endpoint.listen(), unison_cover_token: endpoint.token, cover_poll_secs: pollSecs,
-      cover_outage_notice_secs: pollSecs, cover_mute_after_secs: muteAfterSecs
+      cover_outage_notice_secs: pollSecs
     }
     const nconf = { get: (key) => config[key] }
 
@@ -162,42 +162,30 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       `detail tiles kept ${kept.kept}/${kept.total} (needs >= ${(DETAIL_KEEP * 100).toFixed(0)}%)`)
     check('program scene and audio unchanged by the cover', await programIs(scenes.program) && await audioSame())
 
-    const beforeMuteElapsed = Date.now() - t0
-    const faderBeforeMute = await programFader()
-    check('cover: true does not mute before cover_mute_after_secs',
-      beforeMuteElapsed < muteAfterMs && !manager.muteOn && faderBeforeMute.inputVolumeMul !== 0,
-      `${beforeMuteElapsed} ms < ${muteAfterMs} ms, mute ${manager.muteOn ? 'on' : 'off'}, fader ${faderBeforeMute.inputVolumeDb} dB`)
-
-    const muted = await waitFor(async () => manager.muteOn && (await programFader()).inputVolumeMul === 0,
-      muteAfterMs + deadlineMs + pollSecs * 1000, signal)
-    const muteElapsed = Date.now() - t0
-    const faderAfterMute = await programFader()
-    const afterMuteAudio = await snapshotAudio(client, sources)
-    const othersSame = same(afterMuteAudio.filter((a) => a.inputName !== programSource),
-      audio.filter((a) => a.inputName !== programSource))
-    const programMutedNow = afterMuteAudio.find((a) => a.inputName === programSource)
-    check('cover: true mutes the program source after cover_mute_after_secs',
-      muted && muteElapsed >= muteAfterMs && faderAfterMute.inputVolumeMul === 0 && faderAfterMute.inputVolumeDb <= -100,
-      `${muteElapsed} ms (needs >= ${muteAfterMs} ms), fader ${faderAfterMute.inputVolumeDb} dB, mul ${faderAfterMute.inputVolumeMul}`)
-    check('mute silences only the program fader, not OBS mute',
-      othersSame && programMutedNow?.muted === recordedProgram.muted,
-      `program OBS mute ${programMutedNow?.muted}, others ${othersSame ? 'unchanged' : 'changed'}`)
+    const moved = await waitFor(async () => manager.muteOn || !(await audioSame()), waitNoMuteMs, signal)
+    const faderAfterWait = await programFader()
+    const audioAfterWait = await snapshotAudio(client, sources)
+    check(`cover: true does not mute or move a fader for ${waitNoMuteMs} ms`,
+      !moved && !manager.muteOn && faderAfterWait.inputVolumeMul !== 0 &&
+        Math.abs(faderAfterWait.inputVolumeDb - recordedProgram.volumeDb) <= 0.05 &&
+        same(audioAfterWait, audio),
+      `mute ${manager.muteOn ? 'on' : 'off'}, fader ${faderAfterWait.inputVolumeDb} dB (expected ${recordedProgram.volumeDb} dB), audio ${same(audioAfterWait, audio) ? 'unchanged' : 'changed'}${moved ? ', moved during the wait' : ''}`)
 
     endpoint.down = true
     ok = await twoPolls()
-    let muteHeld = manager.muteOn && (await programFader()).inputVolumeMul === 0
-    check('endpoint unreachable: blur and mute hold, one not-working post',
-      ok && same(await blurred(), expectedA) && muteHeld && count(/not working/) === 1,
-      `${count(/not working/)} post(s), mute ${muteHeld ? 'held' : 'not held'}`)
+    let faderHeld = !manager.muteOn && same(await snapshotAudio(client, sources), audio)
+    check('endpoint unreachable: blur holds, no fader moves, one not-working post',
+      ok && same(await blurred(), expectedA) && faderHeld && count(/not working/) === 1,
+      `${count(/not working/)} post(s), blur [${(await blurred()).join(', ')}], fader ${(await programFader()).inputVolumeDb} dB`)
     endpoint.down = false
     endpoint.set({ cover: true, stale: false })
     await twoPolls() // a fresh answer says it is working again
     endpoint.set({ cover: false, stale: true })
     ok = await twoPolls()
-    muteHeld = manager.muteOn && (await programFader()).inputVolumeMul === 0
-    check('stale answer: blur and mute hold, one more not-working post',
-      ok && same(await blurred(), expectedA) && muteHeld && count(/not working/) === 2,
-      `${count(/not working/)} post(s), mute ${muteHeld ? 'held' : 'not held'}`)
+    faderHeld = !manager.muteOn && same(await snapshotAudio(client, sources), audio)
+    check('stale answer: blur holds, no fader moves, one more not-working post',
+      ok && same(await blurred(), expectedA) && faderHeld && count(/not working/) === 2,
+      `${count(/not working/)} post(s), blur [${(await blurred()).join(', ')}], fader ${(await programFader()).inputVolumeDb} dB`)
     endpoint.set({ cover: true, stale: false })
     await twoPolls()
 
@@ -240,15 +228,10 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     endpoint.set({ cover: false })
     t0 = Date.now()
     ok = same(beforeOff, expectedA) && await reaches([])
-    const programRestored = await waitFor(async () => {
-      if (manager.muteOn) return false
-      const fader = await programFader()
-      return fader.inputVolumeMul !== 0 && Math.abs(fader.inputVolumeDb - recordedProgram.volumeDb) <= 0.05
-    }, deadlineMs, signal)
     const off = Date.now() - t0
     const finalFader = await programFader()
-    check('cover: false switches blur off and restores the program fader',
-      ok && programRestored && await programIs(scenes.program),
+    check('cover: false switches blur off and leaves the fader alone',
+      ok && !manager.muteOn && await audioSame() && await programIs(scenes.program),
       `${off} ms, blur before [${beforeOff.join(', ')}], mute ${manager.muteOn ? 'on' : 'off'}, ` +
       `fader ${finalFader.inputVolumeDb} dB (expected ${recordedProgram.volumeDb} dB)`)
     const within = (v) => Math.abs(v - start.sharpness) <= start.sharpness * RESTORE_TOLERANCE

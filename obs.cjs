@@ -186,7 +186,7 @@ module.exports.ObsManager = class {
   #programMoves = 0 // program scene changes seen; tells a switch whether the program has moved since its press
 
   // Mute: a flag on top of the faders. muteOn says whether the program is wanted silent; muteSource who set it:
-  // 'manual' (a press) holds until auto or the program settles on another scene, 'auto' follows the cover endpoint.
+  // 'manual' (a press) holds until auto or the program settles on another scene; 'auto' is off (the watch never mutes).
   muteOn = false
   muteScene = null
   muteSource = 'auto'
@@ -210,11 +210,7 @@ module.exports.ObsManager = class {
   #muteGeneration = 0
   #muteBefore = null // the flag before the switches still writing
   #awaitingMuteLoad = false // from connect until the saved mute state is read: nothing may overwrite it
-  #coverMuteAfterMs = 20000
   #coverTrueSince = null
-  #coverFresh = false
-  #coverMuteTimer = null
-  #restoredAutoMute = false // restart while auto-muted: keep the sound off until cover says false
   // While either is set, the scene the program left may still be on the stream (see #transitionPending).
   #botAwaitingEnd = false // the bot's own transition, from the press
   #obsTransitioning = false // OBS reported a transition that has started and not ended
@@ -436,23 +432,12 @@ module.exports.ObsManager = class {
   /** The cover endpoint's latest fresh answer. A manual hold keeps it for later. */
   async setCoverState(cover) {
     this.coverState = cover
-    this.#coverFresh = true
     if (cover) {
       if (this.#coverTrueSince === null) this.#coverTrueSince = Date.now()
     } else {
       this.#coverTrueSince = null
-      this.#restoredAutoMute = false
     }
-    this.#armCoverMuteTimer()
-    const results = await Promise.allSettled([this.#applyAuto(), this.#applyMuteAuto()])
-    const failed = results.find((r) => r.status === 'rejected')
-    if (failed) throw failed.reason
-  }
-
-  /** A stale or failed poll changes nothing, and a pending mute step waits for a fresh answer. */
-  noteCoverUnavailable() {
-    this.#coverFresh = false
-    this.#clearCoverMuteTimer()
+    await this.#applyAuto()
   }
 
   /** /obs blur state:auto: drop the manual hold; the endpoint's state applies. */
@@ -465,11 +450,10 @@ module.exports.ObsManager = class {
     this.#priorityUpdate()
   }
 
-  /** /obs mute state:auto: drop the manual hold; the endpoint's state applies. */
+  /** /obs mute state:auto: drop the manual hold; mute turns off (the watch never mutes). */
   async releaseMuteHold() {
     if (this.muteSource === 'manual') {
       this.muteSource = 'auto'
-      this.#restoredAutoMute = false
       this.#saveMuteState()
     }
     await this.#applyMuteAuto()
@@ -778,27 +762,25 @@ module.exports.ObsManager = class {
   async setMute(on, source = 'manual') {
     on = !!on
     const skipped = () => ({on: this.muteOn, skipped: true})
-    const notOurs = () => source === 'auto' && (this.muteSource === 'manual' || this.#autoMuteMustWait(on))
+    const notOurs = () => source === 'auto' && (this.muteSource === 'manual' || this.#autoMuteMustWait())
     if (!this.isConnected || this.#awaitingMuteLoad || notOurs()) return skipped()
     const press = {scene: this.programSceneName, move: this.#programMoves}
     if (on) {
       if (this.#notRead.program || this.#reading.program > 0) throw new Error('the program media sources could not be read')
       await this.#ensureProgramSource()
-      if (notOurs() || press.move !== this.#programMoves) {
+      if (press.move !== this.#programMoves) {
         await this.#followProgram()
         return skipped()
       }
     }
     if (this.#muteSwitches === 0) {
-      this.#muteBefore = {on: this.muteOn, scene: this.muteScene, source: this.muteSource, restored: this.#restoredAutoMute}
+      this.#muteBefore = {on: this.muteOn, scene: this.muteScene, source: this.muteSource}
     }
-    const changed = this.muteOn !== on
     const generation = ++this.#muteGeneration
     this.muteOn = on
     this.muteScene = press.scene
     this.muteSource = this.#superseded(press) ? 'auto' : source
     if (source === 'manual') {
-      this.#restoredAutoMute = false
       // An explicit press takes back a fader a person moved.
       for (const fader of this.#faders.values()) fader.moved = false
     }
@@ -815,10 +797,9 @@ module.exports.ObsManager = class {
       if (generation !== this.#muteGeneration) return {on: this.muteOn}
       if (on && failure) {
         const before = this.#muteBefore
-        this.muteOn = before.on
+        this.muteOn = before.source === 'auto' ? false : before.on
         this.muteScene = before.scene
         this.muteSource = before.source
-        this.#restoredAutoMute = before.restored
         this.#saveMuteState()
         await this.#settleFaders()
         throw failure
@@ -827,10 +808,6 @@ module.exports.ObsManager = class {
       this.#muteSwitches--
     }
     this.#priorityUpdate()
-    if (changed && source === 'auto' && this.coverConfigured) {
-      const elapsed = on && this.#coverTrueSince !== null ? Date.now() - this.#coverTrueSince : null
-      console.log(`Cover: mute ${on ? 'on' : 'off'}${elapsed !== null ? ` after ${elapsed} ms` : ''}`)
-    }
     return {on: this.muteOn}
   }
 
@@ -839,8 +816,8 @@ module.exports.ObsManager = class {
     return this.setMute(this.#muteSwitches > 0 ? this.muteOn : !this.muteOn)
   }
 
-  #autoMuteMustWait(on) {
-    return (!on && this.#transitionPending()) || this.#notRead.program || this.#reading.program > 0
+  #autoMuteMustWait() {
+    return this.#transitionPending() || this.#notRead.program || this.#reading.program > 0
   }
 
   /** The program source list is normally read on connect or a scene event; read it on demand in tests too. */
@@ -860,49 +837,14 @@ module.exports.ObsManager = class {
     for (const source of sources) this.#readMedia(source.sourceName)
   }
 
-  #autoMuteTarget() {
-    if (this.coverState === null) return this.coverConfigured ? null : false
-    if (!this.coverState) return false
-    if (!this.#coverFresh) return null
-    if (this.#restoredAutoMute && this.muteSource === 'auto' && this.muteOn) return true
-    if (this.#coverTrueSince === null) return false
-    return Date.now() - this.#coverTrueSince >= this.#coverMuteAfterMs
-  }
-
-  /** Switch if the endpoint asks for it and the flag is auto's; otherwise look after the faders. */
+  /** The watch never mutes: auto mute is off; a manual hold is left alone. */
   async #applyMuteAuto() {
     if (this.#awaitingReconcile || this.#awaitingMuteLoad) return
-    const target = this.#autoMuteTarget()
-    if (this.muteSource !== 'auto' || target === null || target === this.muteOn || this.#autoMuteMustWait(target)) {
-      // Before the await: a timer can fire a millisecond early, and the step must not fall between the two.
-      this.#armCoverMuteTimer(target === false)
+    if (this.muteSource !== 'auto' || !this.muteOn || this.#autoMuteMustWait()) {
       await this.#settleFaders()
       return
     }
-    await this.setMute(target, 'auto')
-  }
-
-  #clearCoverMuteTimer() {
-    clearTimeout(this.#coverMuteTimer)
-    this.#coverMuteTimer = null
-  }
-
-  /** notDue: the step was just found not to be due yet, so it is looked at again however little time is left. */
-  #armCoverMuteTimer(notDue = false) {
-    this.#clearCoverMuteTimer()
-    if (!this.coverConfigured || !this.coverState || !this.#coverFresh || this.#coverTrueSince === null) return
-    if (this.muteSource !== 'auto' || this.muteOn || this.#awaitingReconcile) return
-    const remaining = this.#coverMuteAfterMs - (Date.now() - this.#coverTrueSince)
-    if (remaining <= 0 && !notDue) return
-    this.#coverMuteTimer = setTimeout(() => {
-      this.#coverMuteTimer = null
-      this.#onCoverMuteDue().catch((err) => console.log('Cover mute failed: '+err))
-    }, Math.max(1, remaining))
-  }
-
-  async #onCoverMuteDue() {
-    if (!this.#coverFresh || this.coverState !== true) return
-    await this.#applyMuteAuto()
+    await this.setMute(false, 'auto')
   }
 
   /**
@@ -930,8 +872,6 @@ module.exports.ObsManager = class {
     this.muteSource = manual ? 'manual' : 'auto'
     this.muteOn = !!saved.on
     this.muteScene = saved.scene
-    this.#restoredAutoMute = !manual && this.muteOn
-    if (this.#restoredAutoMute && this.coverState === true) this.#coverTrueSince ??= Date.now()
     this.#awaitingMuteLoad = false
     this.#unloaded = false
     try {
@@ -975,7 +915,6 @@ module.exports.ObsManager = class {
     }
     if (this.muteSource === 'manual' && this.muteScene !== this.programSceneName) {
       this.muteSource = 'auto'
-      this.#restoredAutoMute = false
       this.#saveMuteState()
     }
   }
@@ -1811,10 +1750,6 @@ module.exports.ObsManager = class {
     this.#blurStateFile = nconf.get('blur_state_file') || 'blur-state.json'
     this.#muteStateFile = nconf.get('mute_state_file') ||
       path.join(path.dirname(this.#blurStateFile), 'mute-state.json')
-    const rawMuteAfter = nconf.get('cover_mute_after_secs')
-    const muteAfter = rawMuteAfter === null || rawMuteAfter === undefined || String(rawMuteAfter).trim() === ''
-      ? 20 : Number(rawMuteAfter)
-    if (Number.isFinite(muteAfter) && muteAfter >= 0) this.#coverMuteAfterMs = muteAfter * 1000
     this.obsAddress = nconf.get('obs_hub_ws_address')
     this.obsPassword = nconf.get('obs_hub_ws_password')
 
@@ -2216,7 +2151,6 @@ module.exports.ObsManager = class {
     this.#closed = true
     clearInterval(this.#reconnectInterval)
     clearTimeout(this.#priorityUpdateTimeout)
-    this.#clearCoverMuteTimer()
     clearTimeout(this.#retryTimer)
     this.#initOBS()
   }
