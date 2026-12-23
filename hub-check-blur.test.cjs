@@ -32,6 +32,19 @@ const fresh = () => {
   }
   return f
 }
+const rtmpStates = (f) => Object.fromEntries(f.scenes['RTMP All'].map((i) => [i.sourceName, i.sceneItemEnabled]))
+// Another client changes the RTMP All items during the run.
+const changingRtmp = (f) => {
+  const call = f.call.bind(f)
+  f.call = async (req, data) => {
+    const out = await call(req, data)
+    if (req === 'TriggerStudioModeTransition') {
+      for (const item of f.scenes['RTMP All']) item.sceneItemEnabled = !item.sceneItemEnabled
+    }
+    return out
+  }
+  return f
+}
 const noFilters = (f) => Object.values(f.filters).every((v) => Object.keys(v).length === 0)
 const noBoundsItem = (overrides = {}) => {
   const base = SRC('RTMP 2')
@@ -77,7 +90,9 @@ test('sharpness: a checkerboard is sharper than a ramp; PNG filters decode', () 
 })
 
 test('a good hub passes, every step has a PASS line, and nothing is left behind', async () => {
-  const fake = fresh()
+  const fake = changingRtmp(fresh())
+  fake.scenes['RTMP All'].find((i) => i.sourceName === 'REC 1').sceneItemEnabled = false
+  const before = rtmpStates(fake)
   const { result, lines } = await run(fake)
   assert.equal(result.passed, true, lines.join('\n'))
   assert.match(lines.at(-1), /^RESULT: PASS \((\d+)\/\1 steps\)$/)
@@ -85,8 +100,25 @@ test('a good hub passes, every step has a PASS line, and nothing is left behind'
   assert.ok(lines.some((l) => l.startsWith('PASS  program picture still fills the frame')))
   assert.ok(lines.some((l) => l.startsWith('NOTE') && /Program pane/.test(l) && /not measured/.test(l)))
   assert.ok(noFilters(fake), 'created filters removed')
+  assert.deepEqual(rtmpStates(fake), before, 'RTMP All items restored')
   assert.equal(fake.program, 'Scene A')
   assert.equal(fake.preview, 'Scene B')
+})
+
+test('a failed step still restores the RTMP All item enabled states', async () => {
+  const fake = changingRtmp(fresh())
+  fake.scenes['RTMP All'].find((i) => i.sourceName === 'RTMP 2').sceneItemEnabled = false
+  const before = rtmpStates(fake)
+  const call = fake.call.bind(fake)
+  let changed = false
+  fake.call = async (req, data) => {
+    if (req === 'TriggerStudioModeTransition') changed = true
+    if (changed && req === 'GetSourceScreenshot') throw Object.assign(new Error('500 synthetic'), { code: 500 })
+    return call(req, data)
+  }
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false, lines.join('\n'))
+  assert.deepEqual(rtmpStates(fake), before)
 })
 
 const pictureCases = [
@@ -120,7 +152,7 @@ test('an item without a bounding box in any scene fails, naming scene and item, 
   fake.scenes['Scene B'][0].sceneItemTransform = { boundsType: 'OBS_BOUNDS_NONE' }
   const { result, lines } = await run(fake)
   assert.equal(result.passed, false)
-  assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
+  assert.match(lines.find((l) => l.startsWith('FAIL  scene items of RTMP All sources have the right box')) ?? '',
     /Scene B.*RTMP 2/)
   assert.equal(fake.count('CreateSourceFilter'), 0)
   assert.ok(!lines.some((l) => /Program pane/.test(l)))
@@ -131,7 +163,7 @@ test('an item without bounds inside a group fails, naming group and item', async
   fake.groups = { 'Group 1': [noBoundsItem()] }
   const { result, lines } = await run(fake)
   assert.equal(result.passed, false)
-  assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
+  assert.match(lines.find((l) => l.startsWith('FAIL  scene items of RTMP All sources have the right box')) ?? '',
     /Group 1.*RTMP 2/)
   assert.equal(fake.count('CreateSourceFilter'), 0)
 })
@@ -144,6 +176,17 @@ test('bounds ruling: on-canvas fails, scale 0 fails, disabled and off-canvas are
     {
       name: 'enabled scale 0 off canvas', overrides: { scaleX: 0, scaleY: 0, positionX: -5000, positionY: -5000 },
       passed: false, fail: /Scene B \/ RTMP 2.*scale 0/,
+    },
+    {
+      name: 'enabled with a proper box', overrides: { boundsType: 'OBS_BOUNDS_STRETCH', boundsWidth: 1920, boundsHeight: 1080 },
+      passed: true,
+    },
+    {
+      name: 'unreadable transform', overrides: null, passed: false, fail: /Scene B \/ RTMP 2.*unreadable transform/,
+    },
+    {
+      name: 'unreadable bounds type', overrides: { boundsType: undefined }, passed: false,
+      fail: /Scene B \/ RTMP 2.*unreadable bounds type/,
     },
     {
       name: 'disabled', overrides: {}, enabled: false, passed: true,
@@ -180,15 +223,44 @@ test('bounds ruling: on-canvas fails, scale 0 fails, disabled and off-canvas are
   ]
   for (const c of cases) {
     const fake = fresh()
-    fake.scenes['Scene B'] = [noBoundsItem(c.overrides)]
+    if (c.overrides === null) {
+      fake.scenes['Scene B'] = [{ ...noBoundsItem(), sceneItemTransform: undefined }]
+    } else {
+      fake.scenes['Scene B'] = [noBoundsItem(c.overrides)]
+    }
     if (c.enabled === false) fake.scenes['Scene B'][0].sceneItemEnabled = false
     const { result, lines } = await run(fake)
     assert.equal(result.passed, c.passed, `${c.name}: ${lines.join('\n')}`)
     if (c.fail) {
-      assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
+      assert.match(lines.find((l) => l.startsWith('FAIL  scene items of RTMP All sources have the right box')) ?? '',
         c.fail, c.name)
     }
     if (c.note) assert.ok(lines.some((l) => c.note.test(l)), `${c.name}: ${lines.join('\n')}`)
+  }
+})
+
+test('bounds ruling: RTMP All items stay at scale 0 and pass; a visible item there fails, naming it', async () => {
+  const good = fresh()
+  assert.equal(good.scenes['RTMP All'][0].sceneItemTransform.boundsType, 'OBS_BOUNDS_NONE')
+  assert.equal(good.scenes['RTMP All'][0].sceneItemTransform.scaleX, 0)
+  const ok = await run(good)
+  assert.equal(ok.result.passed, true, ok.lines.join('\n'))
+
+  const cases = [
+    ['scale above 0', { boundsType: 'OBS_BOUNDS_NONE', scaleX: 1, scaleY: 1 }],
+    ['a bounding box with a size', { boundsType: 'OBS_BOUNDS_STRETCH', boundsWidth: 1920, boundsHeight: 1080, scaleX: 0, scaleY: 0 }],
+    ['missing scale', { boundsType: 'OBS_BOUNDS_NONE', scaleX: undefined, scaleY: undefined }],
+    ['missing bounds type', { boundsType: undefined, scaleX: 0, scaleY: 0 }],
+    ['missing box size', { boundsType: 'OBS_BOUNDS_STRETCH', boundsWidth: undefined, boundsHeight: undefined, scaleX: 0, scaleY: 0 }],
+  ]
+  for (const [name, transform] of cases) {
+    const fake = fresh()
+    fake.scenes['RTMP All'][0].sceneItemTransform = { ...fake.scenes['RTMP All'][0].sceneItemTransform, ...transform }
+    const { result, lines } = await run(fake)
+    assert.equal(result.passed, false, `${name}: ${lines.join('\n')}`)
+    assert.match(lines.find((l) => l.startsWith('FAIL  scene items of RTMP All sources have the right box')) ?? '',
+      /RTMP All \/ RTMP 1/, name)
+    assert.equal(fake.count('CreateSourceFilter'), 0, name)
   }
 })
 
@@ -197,7 +269,7 @@ test('a flipped item crossing the canvas edge is checked, not skipped', async ()
   fake.scenes['Scene B'] = [noBoundsItem({ alignment: 5, positionX: 2020, positionY: 0, scaleX: -1, width: -1920 })]
   const { result, lines } = await run(fake)
   assert.equal(result.passed, false, lines.join('\n'))
-  assert.match(lines.find((l) => l.startsWith('FAIL  every RTMP All scene item has a bounding box')) ?? '',
+  assert.match(lines.find((l) => l.startsWith('FAIL  scene items of RTMP All sources have the right box')) ?? '',
     /Scene B \/ RTMP 2/)
   assert.ok(!lines.some((l) => /not checked.*Scene B \/ RTMP 2/.test(l)), lines.join('\n'))
 })
@@ -390,6 +462,81 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     }
   })
 }
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  test(`${sig} in the middle of the run restores the RTMP All item enabled states`, { timeout: 60000 }, async () => {
+    const server = new FakeObsServer()
+    server.obs.filters = {}
+    const items = server.obs.scenes['RTMP All']
+    items.find((i) => i.sourceName === 'REC 1').sceneItemEnabled = false
+    const before = rtmpStates(server.obs)
+    await server.start()
+    const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-blur.cjs')],
+      { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url } })
+    let out = ''
+    child.stdout.on('data', (d) => { out += d })
+    const call = server.obs.call.bind(server.obs)
+    let killed = false
+    server.obs.call = async (req, data) => {
+      const result = await call(req, data)
+      if (req === 'TriggerStudioModeTransition') {
+        setImmediate(() => server.emitEvent('SceneTransitionEnded', {}))
+        if (!killed) {
+          killed = true
+          for (const item of items) item.sceneItemEnabled = !item.sceneItemEnabled
+          setTimeout(() => child.kill(sig), 50)
+          await new Promise((resolve) => setTimeout(resolve, 300))
+        }
+      }
+      return result
+    }
+    try {
+      const code = await new Promise((resolve) => child.on('close', resolve))
+      assert.equal(code, 1, out)
+      assert.match(out, /RESULT: FAIL/)
+      assert.deepEqual(rtmpStates(server.obs), before)
+    } finally {
+      child.kill('SIGKILL')
+      await server.stop()
+    }
+  })
+}
+
+test('a lost connection after the RTMP All items changed restores them and exits 1', { timeout: 60000 }, async () => {
+  const { code, out, server } = await spawnBlur(async ({ server, call }) => {
+    let dropped = false
+    server.obs.call = async (req, data) => {
+      const result = await call(req, data)
+      if (!dropped && req === 'TriggerStudioModeTransition') {
+        dropped = true
+        setImmediate(() => server.dropClients())
+      }
+      return result
+    }
+  })
+  assert.equal(code, 1, out)
+  assert.match(out, /RESULT: FAIL/)
+  assert.ok(server.obs.scenes['RTMP All'].every((i) => i.sceneItemEnabled), 'RTMP All items restored')
+  assert.ok(noFilters(server.obs), JSON.stringify(server.obs.filters))
+})
+
+test('a connection lost during the RTMP All item restore reconnects once and restores them', { timeout: 60000 }, async () => {
+  const { code, out, server } = await spawnBlur(async ({ server, call }) => {
+    let dropped = false
+    server.obs.call = async (req, data) => {
+      const result = await call(req, data)
+      if (!dropped && req === 'SetSceneItemEnabled') {
+        dropped = true
+        setImmediate(() => server.dropClients())
+      }
+      return result
+    }
+  })
+  assert.equal(code, 0, out)
+  assert.match(out, /RESULT: PASS/)
+  assert.ok(server.obs.scenes['RTMP All'].every((i) => i.sceneItemEnabled), 'RTMP All items restored')
+  assert.ok(server.identifyCount >= 2, `identifyCount ${server.identifyCount}`)
+})
 
 test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 60000 }, async () => {
   const server = new FakeObsServer()

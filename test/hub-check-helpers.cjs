@@ -8,8 +8,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const REQUEST_TYPES = ['GetStreamStatus', 'GetRecordStatus', 'GetCurrentProgramScene', 'GetCurrentPreviewScene',
   'GetSceneItemList', 'GetSourceFilterList', 'GetSceneList', 'GetSourceScreenshot', 'GetVideoSettings', 'GetGroupList',
-  'CreateSourceFilter', 'SetSourceFilterEnabled', 'SetCurrentPreviewScene', 'TriggerStudioModeTransition',
-  'GetInputVolume', 'GetInputMute', 'GetInputSettings', 'GetMediaInputStatus', 'RemoveSourceFilter']
+  'CreateSourceFilter', 'SetSourceFilterEnabled', 'SetSceneItemEnabled', 'SetCurrentPreviewScene',
+  'TriggerStudioModeTransition', 'GetInputVolume', 'GetInputMute', 'GetInputSettings', 'GetMediaInputStatus',
+  'RemoveSourceFilter']
 
 const pool = async (items, limit, fn) => {
   const results = []
@@ -24,7 +25,9 @@ const pool = async (items, limit, fn) => {
 }
 
 const isUntouched = (f) =>
-  Object.values(f.filters).every((v) => Object.keys(v).length === 0) && f.program === 'Scene A' && f.preview === 'Scene B'
+  Object.values(f.filters).every((v) => Object.keys(v).length === 0) &&
+  (f.scenes['RTMP All'] ?? []).every((i) => i.sceneItemEnabled === true) &&
+  f.program === 'Scene A' && f.preview === 'Scene B'
 
 function launch(script, server, env) {
   const child = spawn(process.execPath, [path.join(__dirname, '..', script)], {
@@ -47,7 +50,11 @@ const spawnCheck = async (script, setup, env = {}) => {
   const rawCall = server.obs.call.bind(server.obs)
   server.obs.call = async (req, data) => {
     const result = await rawCall(req, data)
-    if (req === 'TriggerStudioModeTransition') setImmediate(() => server.emitEvent('SceneTransitionEnded', {}))
+    if (req === 'TriggerStudioModeTransition') {
+      // Another client changes the RTMP All items during the run.
+      for (const item of server.obs.scenes['RTMP All'] ?? []) item.sceneItemEnabled = false
+      setImmediate(() => server.emitEvent('SceneTransitionEnded', {}))
+    }
     return result
   }
   const call = server.obs.call.bind(server.obs)
