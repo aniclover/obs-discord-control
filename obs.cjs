@@ -233,7 +233,9 @@ module.exports.ObsManager = class {
 
   #saveBlurState(on, scene, source = this.blurSource) {
     try {
-      fs.writeFileSync(this.#blurStateFile, JSON.stringify({on, scene, source}))
+      let state = {}
+      try { state = JSON.parse(fs.readFileSync(this.#blurStateFile, 'utf8')) } catch (err) {}
+      fs.writeFileSync(this.#blurStateFile, JSON.stringify({...state, on, scene, source}))
     } catch (err) {
       console.log('Could not save blur state: '+err)
     }

@@ -26,6 +26,7 @@ transition_advance_enabled: true
 obs_hub_ws_password: ""
 
 # Blur (optional). Where the on/off state is kept across restarts. Defaults to blur-state.json.
+# The copyright watch also keeps here whether it posted its not-working line and since when.
 # blur_state_file: blur-state.json
 
 # Mute (optional). Where the mute state is kept across restarts. Defaults to mute-state.json next to blur_state_file.
