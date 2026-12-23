@@ -1,4 +1,4 @@
-// #41: mute the program sound, manual and automatic after blur.
+// #41: mute the program sound.
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -89,42 +89,18 @@ test('program volume buttons do not raise a muted program; unmute restores the r
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6.5, 'the presses changed the base level')
 })
 
-test('a transition during mute keeps the incoming source at -inf; mute off raises only the source now in program', async (t) => {
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
-  m.coverConfigured = true
-  m.transitionCrossfadeDurationSecs = 0.02
-  m.transitionVisualDelaySecs = 0
-  wireTransitions(fake)
-  await m.setCoverState(true)
-  assert.equal(m.muteOn, true)
-  const { failure } = await m.transition()
-  await waitFor(() => m.programSceneName === 'Scene B' && m.programSources[0]?.sourceName === 'RTMP 2', { message: 'program updated' })
-  await failure
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
-  assert.equal(fake.inputs['RTMP 2'].volumeDb, -100)
-  const raised = fake.log.filter(([r, d]) => r === 'SetInputVolume' && d.inputName === 'RTMP 2' && d.inputVolumeDb > -100)
-  assert.deepEqual(raised, [], 'the incoming source was never raised')
-
-  await m.setCoverState(false)
-  await waitFor(() => fake.inputs['RTMP 2'].volumeDb === -12, { message: 'program source unmuted after the transition ended' })
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
-  assert.equal(m.muteOn, false)
-})
-
-test('cover: true for 19 s blurs only; at 20 s it mutes too; cover: false turns both off', async (t) => {
+test('cover: true for 60 s blurs only and never mutes; cover: false turns blur off', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover' })
   m.coverConfigured = true
   await m.setCoverState(true)
   assert.equal(m.blurOn, true)
   assert.equal(m.muteOn, false)
-  await advance(t, 19000)
+  await advance(t, 60000)
   assert.equal(m.blurOn, true)
   assert.equal(m.muteOn, false)
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-  await advance(t, 1000)
-  assert.equal(m.muteOn, true)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  assert.equal(fake.count('SetInputVolume'), 0)
 
   await m.setCoverState(false)
   assert.equal(m.blurOn, false)
@@ -132,31 +108,28 @@ test('cover: true for 19 s blurs only; at 20 s it mutes too; cover: false turns 
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
 })
 
-test('restart while muted keeps the sound off until the endpoint says cover:false', async (t) => {
+test('an old saved automatic mute is cleared on restart, also when the watch is unreachable', async (t) => {
   const fake = new FakeObs()
-  const a = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 }, { fake })
-  a.m.coverConfigured = true
-  await a.m.setCoverState(true)
-  assert.equal(a.m.muteOn, true)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  const a = setup(t, { unison_cover_url: 'http://example.invalid/cover' }, { fake })
+  fs.writeFileSync(path.join(a.dir, 'mute-state.json'), JSON.stringify({
+    on: true, scene: 'Scene A', source: 'auto',
+    sources: { 'RTMP 1': { base: -6, at: -100 }, 'RTMP 2': { base: -12, at: -100 } },
+  }))
+  fake.inputs['RTMP 1'].volumeDb = -100
+  fake.inputs['RTMP 2'].volumeDb = -100
 
   const m2 = new ObsManager({ get: k => a.conf[k] }, null, { client: fake, autoConnect: false })
   t.after(() => m2.close())
   m2.isConnected = true
   m2.programSceneName = 'Scene A'
   m2.programSources = [{ sourceName: 'RTMP 1', dB: -100, muted: false }]
-  m2.previewSources = [{ sourceName: 'RTMP 2', dB: -12, muted: false }]
-  m2.coverConfigured = true
+  m2.previewSources = [{ sourceName: 'RTMP 2', dB: -100, muted: false }]
+  m2.coverConfigured = true // no answer from the watch
   await m2.reconcileMute()
-  assert.equal(m2.muteOn, true)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100, 'no answer yet: sound stays off')
-  m2.noteCoverUnavailable?.()
-  await m2.reconcileMute()
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100, 'stale: sound stays off')
-
-  await m2.setCoverState(false)
   assert.equal(m2.muteOn, false)
+  assert.equal(m2.muteSource, 'auto')
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
+  assert.equal(fake.inputs['RTMP 2'].volumeDb, -12)
 })
 
 test('restart with a saved manual mute on holds against cover:false until auto', async (t) => {
@@ -184,108 +157,24 @@ test('restart with a saved manual mute on holds against cover:false until auto',
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
 })
 
-test('a mute step due while OBS is disconnected runs after the reconnect if the endpoint still says cover:true', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
+test('a person holds mute during a cover, when the cover ends and when the scene stays', async (t) => {
+  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover' })
   m.coverConfigured = true
-  m.isConnected = false
   await m.setCoverState(true)
-  assert.equal(m.muteOn, false)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-  await advance(t, 100)
-  assert.equal(m.muteOn, false)
-
-  m.isConnected = true
-  await m.reconcileBlur()
-  await m.reconcileMute()
-  assert.equal(m.blurOn, true)
+  await m.setMute(true)
   assert.equal(m.muteOn, true)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
-})
-
-test('a mute step due while OBS is disconnected is not done after reconnect if cover turned false', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
-  m.coverConfigured = true
-  m.isConnected = false
-  await m.setCoverState(true)
-  await m.setCoverState(false)
-  m.isConnected = true
-  await m.reconcileMute()
-  assert.equal(m.muteOn, false)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-})
-
-test('manual off during a cover warning holds against the watch until auto or the next settled scene', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
-  m.coverConfigured = true
-  await m.setCoverState(true)
-  assert.equal(m.muteOn, true)
-  await m.setMute(false)
-  assert.equal(m.muteOn, false)
   assert.equal(m.muteSource, 'manual')
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  await m.setCoverState(false)
+  assert.equal(m.muteOn, true, 'the cover ending does not release a person\'s mute')
+  assert.equal(m.muteSource, 'manual')
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
   await m.setCoverState(true)
-  await advance(t, 100)
-  assert.equal(m.muteOn, false, 'the manual off is not overridden')
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-
+  assert.equal(m.muteOn, true)
   await m.releaseMuteHold()
   assert.equal(m.muteSource, 'auto')
-  assert.equal(m.muteOn, true)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
-})
-
-test('a manual mute off is released at the next settled scene and the watch mutes the new program', async (t) => {
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
-  m.coverConfigured = true
-  await m.setCoverState(true)
-  await m.setMute(false)
-  assert.equal(m.muteSource, 'manual')
-
-  fake.program = 'Scene B'
-  fake.emit('SceneTransitionStarted', {})
-  fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' })
-  fake.emit('SceneTransitionEnded', {})
-  await waitFor(() => m.muteOn === true, { message: 'mute on the new program' })
-  assert.equal(m.muteSource, 'auto')
-  assert.equal(fake.inputs['RTMP 2'].volumeDb, -100)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6, 'the old program fader stays as it was')
-})
-
-test('a manual press while an automatic mute is in flight joins it and takes the hold', async (t) => {
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
-  m.coverConfigured = true
-  fake.delayMs = 5
-  const auto = m.setCoverState(true)
-  await new Promise((r) => setTimeout(r, 2))
-  const press = m.toggleMute()
-  await Promise.all([auto, press])
-  assert.equal(m.muteOn, true)
-  assert.equal(m.muteSource, 'manual')
-  const silences = fake.log.filter(([r, d]) => r === 'SetInputVolume' && d.inputName === 'RTMP 1' && d.inputVolumeMul === 0)
-  assert.equal(silences.length, 1, 'one silence write')
-
-  await m.setCoverState(false)
-  assert.equal(m.muteOn, true, 'the manual hold is not overridden')
-})
-
-test('a manual press while an automatic unmute is in flight joins it and takes the hold', async (t) => {
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
-  m.coverConfigured = true
-  await m.setCoverState(true)
-  assert.equal(m.muteOn, true)
-  fake.delayMs = 5
-  const auto = m.setCoverState(false)
-  await new Promise((r) => setTimeout(r, 2))
-  const press = m.toggleMute()
-  await Promise.all([auto, press])
   assert.equal(m.muteOn, false)
-  assert.equal(m.muteSource, 'manual')
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-  await m.setCoverState(true)
-  assert.equal(m.muteOn, false, 'the manual hold is not overridden')
 })
 
 test('a manual mute on is released at the next settled scene and unmutes the new program', async (t) => {
@@ -332,23 +221,21 @@ test('mute silences, restores and saves every media source in the program scene'
   assert.equal(fake.inputs['REC 1'].volumeDb, -20)
 })
 
-test('mute follows every media source of a new program scene and restores them', async (t) => {
-  const { m, fake, dir } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
-  m.coverConfigured = true
+test('a manual mute holds the new program sources until the scene settles, then restores them', async (t) => {
+  const { m, fake, dir } = setup(t)
   fake.scenes['Scene B'].push({ ...SRC('REC 1'), sceneItemId: 3 })
-  await m.setCoverState(true)
+  await m.setMute(true)
   assert.equal(m.muteOn, true)
   fake.program = 'Scene B'
   fake.emit('SceneTransitionStarted', {})
   fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' })
-  fake.emit('SceneTransitionEnded', {})
   await waitFor(() => m.programSceneName === 'Scene B' && m.programSources.some((s) => s.sourceName === 'REC 1'), { message: 'program sources updated' })
   await waitFor(() => fake.inputs['RTMP 2'].volumeDb === -100 && fake.inputs['REC 1'].volumeDb === -100, { message: 'all new program sources muted' })
   const saved = JSON.parse(fs.readFileSync(path.join(dir, 'mute-state.json'), 'utf8'))
   assert.match(JSON.stringify(saved), /REC 1/)
-  await m.setCoverState(false)
-  assert.equal(fake.inputs['RTMP 2'].volumeDb, -12)
-  assert.equal(fake.inputs['REC 1'].volumeDb, -20)
+  fake.emit('SceneTransitionEnded', {})
+  await waitFor(() => m.muteOn === false && fake.inputs['RTMP 2'].volumeDb === -12 && fake.inputs['REC 1'].volumeDb === -20,
+    { message: 'new program unmuted at its base levels' })
 })
 
 test('mute mid-fade silences the outgoing source and stops its fade, even after the picture switched', async (t) => {
@@ -400,18 +287,18 @@ test('unmute mid-transition leaves the outgoing source at -inf and brings the in
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
 })
 
-test('automatic mute on does not wait for a transition; automatic mute off waits for its end', async (t) => {
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
+test('a cover poll during a transition never mutes', async (t) => {
+  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover' })
   m.coverConfigured = true
   fake.emit('SceneTransitionStarted', {})
   await m.setCoverState(true)
-  assert.equal(m.muteOn, true)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  assert.equal(m.blurOn, true)
+  assert.equal(m.muteOn, false)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
   await m.setCoverState(false)
-  assert.equal(m.muteOn, true, 'automatic off waits for the transition to end')
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  assert.equal(m.muteOn, false)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
   fake.emit('SceneTransitionEnded', {})
-  await waitFor(() => m.muteOn === false && fake.inputs['RTMP 1'].volumeDb === -6, { message: 'automatic off after transition' })
 })
 
 test('mute saves its intent and levels before the first write, and an unanswered write is restored on off', async (t) => {
@@ -452,36 +339,14 @@ test('a refused mute forgets the level of the mute that did not happen', async (
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -20)
 })
 
-test('a scene cut while muted retries a refused silence write on the next poll', async (t) => {
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
-  m.coverConfigured = true
-  fake.scenes['Scene C'] = [SRC('REC 1')]
-  await m.setCoverState(true)
-  assert.equal(m.muteOn, true)
-  let refuse = true
-  fake.failIf = (req, data) => refuse && req === 'SetInputVolume' && data.inputName === 'REC 1' && data.inputVolumeMul === 0
-  fake.program = 'Scene C'
-  fake.emit('SceneTransitionStarted', {})
-  fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene C' })
-  fake.emit('SceneTransitionEnded', {})
-  await waitFor(() => m.programSceneName === 'Scene C' && m.programSources[0]?.sourceName === 'REC 1', { message: 'program updated' })
-  await waitFor(() => fake.log.some(([r, d]) => r === 'SetInputVolume' && d.inputName === 'REC 1' && d.inputVolumeMul === 0), { message: 'silence attempt' })
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.equal(fake.inputs['REC 1'].volumeDb, -20)
-  assert.equal(m.muteOn, true)
-  refuse = false
-  await m.setCoverState(true)
-  assert.equal(fake.inputs['REC 1'].volumeDb, -100)
-})
-
 test('a program scene follow does not undo a person moving a muted fader', async (t) => {
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
-  m.coverConfigured = true
-  await m.setCoverState(true)
+  const { m, fake } = setup(t)
+  await m.setMute(true)
   await fake.call('SetInputVolume', { inputName: 'RTMP 1', inputVolumeDb: -20 })
   fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene A' })
   await new Promise((resolve) => setTimeout(resolve, 40))
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -20)
+  assert.equal(m.muteOn, true)
 })
 
 test('mute fails and changes nothing when the program sources cannot be read', async (t) => {
@@ -494,8 +359,8 @@ test('mute fails and changes nothing when the program sources cannot be read', a
   assert.equal(fake.count('SetInputVolume'), 0)
 })
 
-test('a mute still in flight when cover turns false is undone after it lands', async (t) => {
-  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 })
+test('a manual mute in flight is not undone when the cover turns false', async (t) => {
+  const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover' })
   m.coverConfigured = true
   const realCall = fake.call.bind(fake)
   let release = null
@@ -505,14 +370,15 @@ test('a mute still in flight when cover turns false is undone after it lands', a
     }
     return realCall(req, data)
   }
-  const on = m.setCoverState(true)
+  const on = m.setMute(true)
   await waitFor(() => release !== null, { message: 'mute write in flight' })
   const off = m.setCoverState(false)
   await new Promise((resolve) => setTimeout(resolve, 10))
   release()
   await Promise.all([on, off])
-  assert.equal(m.muteOn, false)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
+  assert.equal(m.muteOn, true)
+  assert.equal(m.muteSource, 'manual')
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
 })
 
 test('a scene change while an unmute is in flight leaves the new program at its own level', async (t) => {
@@ -538,19 +404,16 @@ test('a scene change while an unmute is in flight leaves the new program at its 
   assert.equal(fake.inputs['RTMP 2'].volumeDb, -12)
 })
 
-for (const [label, value] of [['null', null], ['empty', '']]) {
-  test(`cover_mute_after_secs ${label} means 20 s`, async (t) => {
+for (const [label, value] of [['null', null], ['empty', ''], ['20', 20]]) {
+  test(`an old config with cover_mute_after_secs ${label} starts and ignores it`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     const { m, fake } = setup(t, { unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: value })
     m.coverConfigured = true
     await m.setCoverState(true)
-    assert.equal(m.muteOn, false)
-    await advance(t, 19000)
+    await advance(t, 60000)
+    assert.equal(m.blurOn, true)
     assert.equal(m.muteOn, false)
     assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-    await advance(t, 1000)
-    assert.equal(m.muteOn, true)
-    assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
   })
 }
 

@@ -16,10 +16,10 @@ const level = (fake, n) => fake.inputs[`RTMP ${n}`].volumeDb
 const levels = (fake) => [level(fake, 1), level(fake, 2)]
 const isWrite = (name) => (req, data) => req === 'SetInputVolume' && data.inputName === name
 
-// RTMP 1 at -6 dB in program, RTMP 2 at -inf in preview, a cover watch that mutes at once.
+// RTMP 1 at -6 dB in program, RTMP 2 at -inf in preview.
 function setup(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mute-joins-'))
-  const conf = { blur_state_file: path.join(dir, 'blur.json'), unison_cover_url: 'http://example.invalid/cover', cover_mute_after_secs: 0 }
+  const conf = { blur_state_file: path.join(dir, 'blur.json'), unison_cover_url: 'http://example.invalid/cover' }
   const fake = new FakeObs()
   fake.inputs['RTMP 2'].volumeDb = INF
   // hooks: (req, data) => a promise or nothing; runs before the fake applies the request.
@@ -88,7 +88,7 @@ function fail(hooks, match, error = refusal, times = Infinity) {
 
 test('1a: a cover:true poll during a manual mute off leaves it off', async (t) => {
   const { m, fake, hooks } = setup(t)
-  await m.setCoverState(true)
+  await m.setMute(true)
   const g = gate(hooks, isWrite('RTMP 1'))
   const press = m.toggleMute()
   await waitFor(() => g.held)
@@ -149,19 +149,6 @@ test('2: a mute pressed while the program cannot be read leaves the transition t
   assert.deepEqual(levels(s.fake), [INF, TARGET])
 })
 
-test('2: an automatic mute refused once, then cover:false, leaves the transition to finish', async (t) => {
-  const s = setup(t)
-  const { done } = await midFade(s)
-  const f = fail(s.hooks, (req, data) => req === 'SetInputVolume' && data.inputVolumeMul === 0)
-  await s.m.setCoverState(true).catch(() => {})
-  f.stop()
-  await s.m.setCoverState(false)
-  await done
-  await tick(100)
-  assert.equal(s.m.muteOn, false)
-  assert.deepEqual(levels(s.fake), [INF, TARGET])
-})
-
 // --- 3. A transition that stops before the switch leaves the program at its own level. ---
 
 test('3a: mute mid-fade, trigger refused, unmute: the program is back', async (t) => {
@@ -188,11 +175,11 @@ test('3b: muted, transition, unmute mid-fade, trigger refused: the program is ba
 // --- 4. A crash inside an unmute is finished after the restart. ---
 
 for (const [label, cover] of [['no endpoint answer', null], ['cover:false', false]]) {
-  test(`4: a crash inside the automatic unmute, then a restart with ${label}, restores the fader`, async (t) => {
+  test(`4: a crash inside a manual unmute, then a restart with ${label}, restores the fader`, async (t) => {
     const s = setup(t)
-    await s.m.setCoverState(true)
+    await s.m.setMute(true)
     const g = gate(s.hooks, isWrite('RTMP 1')) // never released: the process dies here
-    s.m.setCoverState(false)
+    s.m.setMute(false)
     await waitFor(() => g.held)
     s.m.close()
     const m2 = s.start()
@@ -217,12 +204,12 @@ for (const [label, error] of [['unanswered', noAnswer], ['on a lost connection',
   })
 }
 
-test('5: an unanswered silence that did not take effect is sent again on the next poll', async (t) => {
+test('5: an unanswered silence that did not take effect is sent again by the next press', async (t) => {
   const s = setup(t)
   fail(s.hooks, isWrite('RTMP 1'), noAnswer, 1)
-  await s.m.setCoverState(true)
+  await s.m.setMute(true).catch(() => {})
   assert.equal(s.m.muteUnconfirmed, true)
-  await s.m.setCoverState(true)
+  await s.m.setMute(true)
   assert.deepEqual([s.m.muteOn, s.m.muteUnconfirmed, level(s.fake, 1)], [true, false, INF])
 })
 
@@ -232,7 +219,7 @@ test('a muted fader that OBS brings back at its old level after a restart is sil
   const s = setup(t)
   await s.m.setMute(true)
   s.fake.inputs['RTMP 1'].volumeDb = -6
-  await s.m.setCoverState(false)
+  await s.m.setMute(true)
   assert.equal(level(s.fake, 1), INF)
 })
 
@@ -240,7 +227,8 @@ test('a fader a person raised is reported, left alone, and silenced by the next 
   const s = setup(t)
   await s.m.setMute(true)
   s.fake.inputs['RTMP 1'].volumeDb = -20
-  await s.m.setCoverState(false)
+  s.fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene A' })
+  await tick(100)
   assert.deepEqual([level(s.fake, 1), s.m.muteUnconfirmed], [-20, true])
   await s.m.setMute(true)
   assert.deepEqual([level(s.fake, 1), s.m.muteUnconfirmed], [INF, false])
@@ -266,25 +254,24 @@ test('a refused write is tried again without a poll, and until then is not calle
 // answered (and not applied). Then, with or without a restart, the endpoint is polled, and finally mute is taken off.
 const rows = []
 for (const op of ['on', 'off']) {
-  for (const owner of ['manual', 'auto']) {
-    for (const phase of ['before', 'during', 'after', 'refused']) {
-      for (const write of ['ok', 'refused', 'unanswered']) {
-        for (const restart of [false, true]) rows.push({ op, owner, phase, write, restart })
-      }
+  for (const phase of ['before', 'during', 'after', 'refused']) {
+    for (const write of ['ok', 'refused', 'unanswered']) {
+      for (const restart of [false, true]) rows.push({ op, phase, write, restart })
     }
   }
 }
 
 test('mute joins', async (t) => {
   for (const row of rows) {
-    const { op, owner, phase, write, restart } = row
-    await t.test(`mute ${op} (${owner}), ${phase} transition, write ${write}${restart ? ', restart' : ''}`, async (t) => {
+    const { op, phase, write, restart } = row
+    await t.test(`mute ${op} (manual), ${phase} transition, write ${write}${restart ? ', restart' : ''}`, async (t) => {
       const s = setup(t)
       const { fake, hooks } = s
       let m = s.m
       const on = op === 'on'
-      const cover = owner === 'auto' ? on : !on
-      await m.setCoverState(owner === 'auto' ? !on : cover) // op off starts muted by the watch, op on starts with sound
+      const cover = !on
+      if (!on) await m.setMute(true) // op off starts muted manually
+      await m.setCoverState(cover)
 
       let fault = null
       const step = async () => {
@@ -292,7 +279,7 @@ test('mute joins', async (t) => {
           const program = fake.program === 'Scene A' ? 'RTMP 1' : 'RTMP 2'
           fault = fail(hooks, isWrite(program), write === 'refused' ? refusal : noAnswer, 1)
         }
-        await (owner === 'auto' ? m.setCoverState(cover) : m.setMute(on)).catch(() => {})
+        await m.setMute(on).catch(() => {})
       }
       const run = async (during) => {
         if (phase === 'refused') fail(hooks, (req) => req === 'TriggerStudioModeTransition')
@@ -315,16 +302,13 @@ test('mute joins', async (t) => {
         m.coverState = cover
         await m.reconcileMute()
       }
-      for (let i = 0; i < 2; i++) {
-        await m.setCoverState(cover)
-        await tick(5)
-      }
+      await m.reconcileMute()
 
       const switched = phase !== 'refused'
-      const released = owner === 'manual' && (phase === 'before' || phase === 'during')
+      const released = phase === 'before' || phase === 'during'
       // A refused manual mute on did not happen. Writes are only sent, so only refused, when there is one to send.
-      const failed = owner === 'manual' && on && write === 'refused' && fault?.count > 0
-      const muted = released ? cover : on && !failed
+      const failed = on && write === 'refused' && fault?.count > 0
+      const muted = on && !failed && !released
       const program = switched ? 2 : 1
       const own = switched ? TARGET : -6
       const other = INF

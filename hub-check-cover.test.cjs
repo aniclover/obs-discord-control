@@ -37,7 +37,7 @@ function hub(ended = 0) {
 async function run(fake, options = {}) {
   const lines = []
   const result = await runCheck(fake, {
-    env: { HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' },
+    env: { HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_NO_MUTE_WAIT_MS: '100' },
     log: (l) => lines.push(l),
     ...options,
   })
@@ -59,7 +59,7 @@ test('a good hub passes every step and nothing is left behind', async () => {
   const fake = hub()
   const { result, lines } = await run(fake)
   assert.equal(result.passed, true, lines.join('\n'))
-  assert.equal(lines.at(-1), 'RESULT: PASS (24/24 steps)')
+  assert.equal(lines.at(-1), 'RESULT: PASS (22/22 steps)')
   assert.match(line(lines, 'RTMP All scene items restored'), /^PASS /)
   untouched(fake)
 })
@@ -275,7 +275,7 @@ test('the manager reconnect timer does not fire while a slow restore runs after 
   server.obs.filters = {}
   await server.start()
   const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3', HUB_CHECK_REQUEST_TIMEOUT_MS: '10000', HUB_CHECK_MUTE_AFTER_SECS: '0.5' } })
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3', HUB_CHECK_REQUEST_TIMEOUT_MS: '10000', HUB_CHECK_NO_MUTE_WAIT_MS: '100' } })
   let out = ''
   child.stdout.on('data', (d) => { out += d })
   const call = server.obs.call.bind(server.obs)
@@ -310,7 +310,7 @@ test('a dropped connection while twoPolls waits longer than the reconnect interv
   server.obs.filters = {}
   await server.start()
   const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3', HUB_CHECK_MUTE_AFTER_SECS: '0.5' } })
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3', HUB_CHECK_NO_MUTE_WAIT_MS: '100' } })
   let out = ''
   child.stdout.on('data', (d) => { out += d })
   const call = server.obs.call.bind(server.obs)
@@ -347,7 +347,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     const before = states()
     await server.start()
     const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-      { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' } })
+      { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_NO_MUTE_WAIT_MS: '100' } })
     let out = ''
     child.stdout.on('data', (d) => { out += d })
     const call = server.obs.call.bind(server.obs)
@@ -392,7 +392,7 @@ test('a lost connection after the RTMP All items changed restores them and exits
       }
       return result
     }
-  }, { HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' })
+  }, { HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_NO_MUTE_WAIT_MS: '100' })
   assert.equal(code, 1, out)
   assert.match(out, /RESULT: FAIL/)
   assert.ok(server.obs.scenes['RTMP All'].every((i) => i.sceneItemEnabled), 'RTMP All items restored')
@@ -409,26 +409,27 @@ test('a connection lost during the RTMP All item restore reconnects once and res
       }
       return result
     }
-  }, { HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' })
+  }, { HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_NO_MUTE_WAIT_MS: '100' })
   assert.equal(code, 0, out)
   assert.match(out, /RESULT: PASS/)
   assert.ok(server.obs.scenes['RTMP All'].every((i) => i.sceneItemEnabled), 'RTMP All items restored')
   assert.ok(server.identifyCount >= 2, `identifyCount ${server.identifyCount}`)
 })
 
-test('a lost connection while muted restores every fader and exits 1', { timeout: 60000 }, async () => {
+test('a lost connection while cover is on restores every fader and exits 1', { timeout: 60000 }, async () => {
   const server = new FakeObsServer()
   server.obs.filters = {}
   await server.start()
   const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.05' } })
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_NO_MUTE_WAIT_MS: '100' } })
   let out = ''
   child.stdout.on('data', (d) => { out += d })
   const call = server.obs.call.bind(server.obs)
-  let dropped = false
+  let blurOn = false, dropped = false
   server.obs.call = async (req, data) => {
     const result = await call(req, data)
-    if (!dropped && req === 'SetInputVolume' && data.inputVolumeMul === 0) {
+    if (req === 'SetSourceFilterEnabled' && data.filterName === 'Blur' && data.filterEnabled === true) blurOn = true
+    if (blurOn && !dropped && req === 'GetInputVolume' && data.inputName === 'REC 1') {
       dropped = true
       setImmediate(() => server.dropClients())
     }
@@ -450,7 +451,7 @@ test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 6
   server.obs.filters = {}
   await server.start()
   const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' } })
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_NO_MUTE_WAIT_MS: '100' } })
   let out = ''
   child.stdout.on('data', (d) => { out += d })
   const call = server.obs.call.bind(server.obs)
@@ -483,7 +484,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     server.obs.filters = {}
     await server.start()
     const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-      { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' } })
+      { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_NO_MUTE_WAIT_MS: '100' } })
     let out = ''
     child.stdout.on('data', (d) => { out += d })
     const call = server.obs.call.bind(server.obs)

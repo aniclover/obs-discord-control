@@ -31,7 +31,7 @@ const isUntouched = (f) =>
 
 function launch(script, server, env) {
   const child = spawn(process.execPath, [path.join(__dirname, '..', script)], {
-    env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5', ...env }
+    env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_NO_MUTE_WAIT_MS: '100', ...env }
   })
   const out = { text: '' }
   child.stdout.on('data', (d) => { out.text += d })

@@ -58,7 +58,7 @@ function fakeClock(t, cfg = {}, { saved = null } = {}) {
   return { ...first, spawn, posts, postCtl, ctl, stateFile, conf }
 }
 
-const NOT_WORKING = suffix => `⚠️ The copyright watch is not working (${suffix}). Blur and Mute stay as they are. Watch YouTube Studio yourself and use the buttons. I will post here when it is back.`
+const NOT_WORKING = suffix => `⚠️ The copyright watch is not working (${suffix}). Blur stays as it is. Watch YouTube Studio yourself and use the buttons. I will post here when it is back.`
 
 async function setup(cfg = {}, { url = true, saved = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-'))
@@ -191,38 +191,35 @@ test('cover true turns blur on via setBlur, cover false turns it off (auto)', as
   assert.equal(m.blurOn, false)
 })
 
-test('cover true blurs at once and mutes after cover_mute_after_secs; cover false restores both', async () => {
-  const { m, fake, w, endpoint, posts } = await setup({ cover_mute_after_secs: 0.2 })
+test('cover true blurs only; cover false turns blur off; no mute post', async () => {
+  const { m, fake, w, endpoint, posts } = await setup()
   endpoint.set({ cover: true })
   await w.poll()
   assert.deepEqual(fake.enabled(), ON_A)
   assert.equal(m.muteOn, false)
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-  await tick(80)
-  assert.equal(m.muteOn, false)
-  await waitFor(() => m.muteOn === true, { timeout: 2000, message: 'mute after cover_mute_after_secs' })
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
-  await w.poll()
-  assert.ok(posts.some(p => /Mute turned on by the copyright watch/.test(p)), posts.join('\n'))
-
+  assert.equal(posts.length, 1)
+  assert.match(posts[0], /Blur turned on by the copyright watch/)
   endpoint.set({ cover: false })
   await w.poll()
+  await flush()
   assert.equal(m.muteOn, false)
   assert.equal(m.blurOn, false)
   assert.deepEqual(fake.enabled(), OFF)
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-  await waitFor(() => posts.some(p => /Mute turned off by the copyright watch/.test(p)), { message: 'mute off post' })
-  assert.ok(posts.some(p => /Mute turned off by the copyright watch/.test(p)), posts.join('\n'))
+  assert.equal(posts.length, 2)
+  assert.match(posts[1], /Blur turned off by the copyright watch/)
 })
 
-test('stale and outage change nothing while muted', async () => {
-  const { m, fake, w, endpoint } = await setup({ cover_mute_after_secs: 0.05 })
+test('stale and outage change nothing while a person holds mute', async () => {
+  const { m, fake, w, endpoint } = await setup()
+  await m.setMute(true)
   endpoint.set({ cover: true })
   await w.poll()
-  await waitFor(() => m.muteOn === true, { timeout: 2000, message: 'mute on' })
   endpoint.down = true
   await w.poll(); await w.poll()
   assert.equal(m.muteOn, true)
+  assert.equal(m.muteSource, 'manual')
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
   endpoint.down = false
   endpoint.set({ cover: false, stale: true })
@@ -231,28 +228,42 @@ test('stale and outage change nothing while muted', async () => {
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
   endpoint.set({ cover: false, stale: false })
   await w.poll()
-  assert.equal(m.muteOn, false)
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-})
-
-test('a stale poll before the mute step holds it until a fresh cover:true', async () => {
-  const { m, fake, w, endpoint } = await setup({ cover_mute_after_secs: 0.1 })
-  endpoint.set({ cover: true })
-  await w.poll()
-  assert.equal(m.muteOn, false)
-  endpoint.set({ cover: true, stale: true })
-  await w.poll() // stale before the due time clears the pending mute
-  await tick(150)
-  assert.equal(m.muteOn, false, 'stale does not mute')
-  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
-  endpoint.set({ cover: true, stale: false })
-  await w.poll()
-  await waitFor(() => m.muteOn === true, { timeout: 500, message: 'fresh cover:true mutes' })
+  assert.equal(m.muteOn, true, 'a person holds mute when the cover ends')
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
 })
 
+test('cover: true for 60 s never mutes or writes a fader, also after an outage or stale answer', async (t) => {
+  const { m, fake, w, ctl } = fakeClock(t, { cover_outage_notice_secs: 5 })
+  const faderWrites = () => fake.log.filter(([r]) => r === 'SetInputVolume').length
+  ctl.state.cover = true
+  await w.poll()
+  t.mock.timers.tick(60000)
+  await flush()
+  assert.equal(m.blurOn, true)
+  assert.equal(m.muteOn, false)
+  assert.equal(faderWrites(), 0)
+  ctl.down = true
+  await w.poll()
+  t.mock.timers.tick(30000)
+  await flush()
+  ctl.down = false
+  ctl.state.stale = true
+  ctl.state.checkedAt = '2026-01-01T22:46:00Z'
+  await w.poll()
+  t.mock.timers.tick(30000)
+  await flush()
+  ctl.state.stale = false
+  ctl.state.cover = true
+  await w.poll()
+  t.mock.timers.tick(60000)
+  await flush()
+  assert.equal(m.blurOn, true)
+  assert.equal(m.muteOn, false)
+  assert.equal(faderWrites(), 0)
+})
+
 test('stop() mid-poll applies neither blur nor mute', async () => {
-  const { m, fake, w, endpoint } = await setup({ cover_mute_after_secs: 0, cover_poll_secs: 0.01, cover_timeout_secs: 1 })
+  const { m, fake, w, endpoint } = await setup({ cover_poll_secs: 0.01, cover_timeout_secs: 1 })
   endpoint.delayMs = 60
   endpoint.set({ cover: true })
   w.start()
@@ -308,7 +319,7 @@ test('outage keeps the state and posts once per outage', async (t) => {
   assert.equal(m.blurOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
   assert.equal(notWorking(posts).length, 1)
-  assert.match(notWorking(posts)[0], /Blur and Mute stay as they are/)
+  assert.match(notWorking(posts)[0], /Blur stays as it is/)
   ctl.down = false
   ctl.state.cover = false
   await w.poll()
@@ -379,12 +390,15 @@ test('stale posts at once; recovery posts once; stale turning into no answer pos
   assert.equal(posts.length, 2)
 })
 
-test('an outage at start-up follows the same rule, and the saved blur and mute stay as they are', async (t) => {
-  const { m, fake, w, posts, ctl } = fakeClock(t, {}, { saved: { on: true, scene: 'Scene A', source: 'auto' } })
+test('an outage at start-up follows the same rule, and the saved blur and manual mute stay as they are', async (t) => {
+  const { m, fake, w, posts, ctl, stateFile } = fakeClock(t, {}, { saved: { on: true, scene: 'Scene A', source: 'auto' } })
+  fs.writeFileSync(path.join(path.dirname(stateFile), 'mute-state.json'), JSON.stringify({
+    on: true, scene: 'Scene A', source: 'manual', sources: { 'RTMP 1': { base: -6, at: -100 } },
+  }))
   fake.filters['RTMP 1'].Blur = true
-  await m.reconcileBlur()
-  m.muteOn = true
   fake.inputs['RTMP 1'].volumeDb = -100
+  await m.reconcileBlur()
+  await m.reconcileMute()
   ctl.down = true
   w.start()
   await flush()
@@ -703,12 +717,14 @@ test('active: false before the notice time cancels the outage', async (t) => {
   assert.deepEqual(posts, [])
 })
 
-test('active: false ends a posted not-working line with one off line; blur and mute stay', async (t) => {
+test('active: false ends a posted not-working line with one off line; blur and manual mute stay', async (t) => {
   const { m, fake, w, posts, ctl } = fakeClock(t)
   ctl.state.cover = true
   await w.poll()
+  await m.setMute(true)
   await flush()
   const blurCalls = fake.count('SetSourceFilterEnabled')
+  const faderWrites = fake.log.filter(([r]) => r === 'SetInputVolume').length
   ctl.down = true
   await w.poll()
   t.mock.timers.tick(30000)
@@ -721,8 +737,10 @@ test('active: false ends a posted not-working line with one off line; blur and m
   await flush()
   assert.equal(posts.at(-1), 'ℹ️ The copyright watch is off now: there is no stream to watch.')
   assert.equal(m.blurOn, true)
+  assert.equal(m.muteOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
   assert.equal(fake.count('SetSourceFilterEnabled'), blurCalls)
+  assert.equal(fake.log.filter(([r]) => r === 'SetInputVolume').length, faderWrites)
   const n = posts.length
   t.mock.timers.tick(60000)
   await flush()

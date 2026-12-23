@@ -33,7 +33,7 @@ const commands = [
         .setDescription('Mute the program sound on or off')
         .addStringOption(option =>
           option.setName('state')
-            .setDescription('on or off holds until auto or the next scene; auto follows the copyright watch')
+            .setDescription('on or off holds until auto or the next scene; auto clears the hold')
             .setRequired(true)
             .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }, { name: 'auto', value: 'auto' })))
     .addSubcommand(subcommand =>
