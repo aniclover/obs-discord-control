@@ -561,6 +561,7 @@ module.exports.ObsManager = class {
       dB = await this.#readFader(name)
     } catch (err) {
       console.log(`Mute: could not read the level of ${name}: ${err}`)
+      if (err?.code === OBS_RESOURCE_NOT_FOUND) throw err
     }
     if (this.#faders.has(name)) return this.#faders.get(name)
     if (!Number.isFinite(dB)) throw new Error(`the level of ${name} could not be read`)
@@ -601,7 +602,7 @@ module.exports.ObsManager = class {
       dB = await this.#readFader(name)
     } catch (err) {
       console.log(`Mute: could not read the level of ${name}: ${err}`)
-      if (err?.code === OBS_RESOURCE_NOT_FOUND) this.#faders.delete(name)
+      if (err?.code === OBS_RESOURCE_NOT_FOUND) throw err
       return
     }
     if (!Number.isFinite(dB)) return
@@ -674,25 +675,75 @@ module.exports.ObsManager = class {
     })
   }
 
-  /** Bring every fader the mute has a say in to what it should be. Returns the first error, or null. */
+  /**
+   * Bring every fader the mute has a say in to what it should be. Returns what failed, as [{name, error}]. A source
+   * OBS no longer knows is not a failure: it is forgotten, its scene read again, and the rest settled once more.
+   */
   async #settleFaders() {
-    if (!this.isConnected || this.#awaitingMuteLoad || this.#closed) return null
+    if (!this.isConnected || this.#awaitingMuteLoad || this.#closed) return []
+    const gone = new Set()
     const sources = new Map()
     const add = (source) => { if (!sources.has(source.sourceName)) sources.set(source.sourceName, source) }
     for (const source of [...this.programSources, ...this.previewSources]) add(source)
     for (const name of this.#transitionNames) add({sourceName: name})
     for (const [name, fader] of this.#faders) add({sourceName: name, dB: fader.at})
     for (const source of sources.values()) this.#hush(source)
+    const names = [...sources.keys()]
     const results = await Promise.allSettled([...sources.values()].map((source) => this.#queue(source.sourceName, async () => {
       let fader = this.#faders.get(source.sourceName)
       if (fader) await this.#look(source.sourceName, fader)
       else if (this.#holds(source.sourceName)) fader = await this.#adopt(source)
-      if (fader && this.#faders.has(source.sourceName)) await this.#bring(source, fader)
+      if (fader) await this.#bring(source, fader)
     })))
+    const failures = []
+    for (const [i, {status, reason}] of results.entries()) {
+      if (status !== 'rejected') continue
+      if (reason?.code === OBS_RESOURCE_NOT_FOUND) gone.add(names[i])
+      else failures.push({name: names[i], error: reason})
+    }
+    if (gone.size > 0) {
+      await this.#forget(gone)
+      return this.#settleFaders()
+    }
     this.#afterSettle()
-    const failed = results.find((r) => r.status === 'rejected')
-    if (failed) console.log('Mute: a fader is not where it should be: '+failed.reason)
-    return failed?.reason ?? null
+    if (failures.length > 0) console.log('Mute: a fader is not where it should be: '+failures[0].error)
+    return failures
+  }
+
+  /** Sources OBS no longer knows leave the held set. Their scenes are read again: a new name joins there. */
+  async #forget(names) {
+    for (const name of names) {
+      for (const map of [this.#faders, this.#strays, this.#lateSilence, this.#transitionNames]) map.delete(name)
+    }
+    const sides = ['program', 'preview'].filter((side) => this[`${side}Sources`].some((s) => names.has(s.sourceName)))
+    for (const side of sides) this[`${side}Sources`] = this[`${side}Sources`].filter((s) => !names.has(s.sourceName))
+    await Promise.all(sides.map((side) => this.#rereadSide(side)))
+    this.#saveMuteState()
+  }
+
+  async #rereadSide(side) {
+    try {
+      await this.#readSources(side, this[`${side}SceneName`])
+    } catch (err) {
+      console.log(`Mute: could not read the ${side} scene again: ${err}`)
+    }
+  }
+
+  /** A source renamed in OBS keeps its fader, and so what the mute knows of it. */
+  #rename(from, to) {
+    for (const map of [this.#faders, this.#strays, this.#lateSilence]) {
+      if (!map.has(from)) continue
+      map.set(to, map.get(from))
+      map.delete(from)
+    }
+    if (this.#transitionNames.delete(from)) this.#transitionNames.add(to)
+    if (this.#transitionKept.delete(from)) this.#transitionKept.add(to)
+    for (const source of [...this.programSources, ...this.previewSources]) {
+      if (source.sourceName !== from) continue
+      source.sourceName = to
+      source.status = this.#makeSourceStatus(source)
+    }
+    this.#saveMuteState()
   }
 
   #afterSettle() {
@@ -741,11 +792,16 @@ module.exports.ObsManager = class {
     }
     this.#saveMuteState() // before the first write
     this.#muteSwitches++
+    // Only what is on the program, or what a running transition brings in, can make a mute fail. Any other held
+    // source that refuses stays not confirmed and is retried.
+    const onAir = new Set(this.programSources.map((s) => s.sourceName))
+    if (this.#transitionRunning) for (const s of this.#press?.previewSources ?? []) onAir.add(s.sourceName)
     try {
-      const failure = await this.#settleFaders()
+      const failure = (await this.#settleFaders())
+        .find(({name, error}) => onAir.has(name) && isRefusal(error))?.error
       // A newer switch has taken over: its outcome counts.
       if (generation !== this.#muteGeneration) return {on: this.muteOn}
-      if (on && failure && isRefusal(failure)) {
+      if (on && failure) {
         const before = this.#muteBefore
         this.muteOn = before.on
         this.muteScene = before.scene
@@ -1277,6 +1333,8 @@ module.exports.ObsManager = class {
    * Returns a note for the presser, or null.
    */
   async #triggerPair(press, run, connection, stopFades) {
+    // Muted: what is about to go on air is silenced first, also a source that was refused before.
+    if (this.muteOn) await this.#settleFaders()
     if (connection.aborted) return null
     // Ask OBS: a scene event may still be on its way.
     const [program, preview] = await Promise.allSettled([
@@ -1793,6 +1851,17 @@ module.exports.ObsManager = class {
       }
       if (!changed) return
       this.#priorityUpdate()
+    })
+    this.obs.on('InputNameChanged', ({oldInputName, inputName}) => { this.#rename(oldInputName, inputName) })
+    // A source added to the program or preview scene is known from now, so the mute holds it.
+    this.obs.on('SceneItemCreated', async ({sceneName}) => {
+      try {
+        if (sceneName === this.programSceneName) await this.#updateProgramScene(sceneName)
+        if (sceneName === this.previewSceneName) await this.#rereadSide('preview')
+        await this.#settleFaders()
+      } catch (err) {
+        console.log('Could not read the edited scene: '+err)
+      }
     })
     this.obs.on('InputMuteStateChanged', (data) => {
       this.#noteDuringRead(data.inputName, {muted: data.inputMuted})

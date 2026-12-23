@@ -8,7 +8,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { EventEmitter } = require('node:events')
 const { ObsManager } = require('./obs.cjs')
-const { FakeObs, SRC } = require('./fake-obs.cjs')
+const { FakeObs, SRC, INPUT } = require('./fake-obs.cjs')
 
 const INF = -100
 const SCENES = ['Scene A', 'Scene B', 'Scene C', 'Scene D'] // RTMP 1, RTMP 2, REC 1, no media
@@ -27,6 +27,7 @@ async function studio(t) {
 
   const s = {
     obsRun: 0, // counts OBS restarts: a restarted OBS has none of the old requests
+    edits: 0,
     fake, m: null, client: null, violations: [], trace: [],
     silenced: new Set(), // silenced by the bot while the flag was on, and since then neither moved nor reset
     late: new Map(), // source -> raises sent and not yet applied
@@ -77,7 +78,8 @@ async function studio(t) {
       }
       const i = s.faults.findIndex((f) => f.match(req, data))
       if (i < 0) return send()
-      const [fault] = s.faults.splice(i, 1)
+      const fault = s.faults[i]
+      if (!fault.keep) s.faults.splice(i, 1)
       // A silence OBS does not take leaves the source as it was: only the box has to own up to it.
       if (silence) s.silenced.delete(data.inputName)
       return fault.run(send, raise ? data.inputName : null)
@@ -140,6 +142,31 @@ async function studio(t) {
         if (raised) setTimeout(() => s.late.set(raised, s.late.get(raised) - 1), 50)
       }, ms))
     } })
+  // Refuses every matching request until the returned function is called.
+  s.refuseAlways = (match) => {
+    const fault = { match, keep: true, run: async () => { throw Object.assign(new Error('500 request failed'), { code: 500 }) } }
+    s.faults.unshift(fault)
+    return () => { s.faults = s.faults.filter((f) => f !== fault) }
+  }
+  // The operator edits a scene in OBS: a source is deleted, renamed or added.
+  s.remove = (name) => {
+    delete fake.inputs[name]
+    for (const scene of Object.keys(fake.scenes)) fake.scenes[scene] = fake.scenes[scene].filter((i) => i.sourceName !== name)
+    s.silenced.delete(name)
+  }
+  s.rename = (from, to) => {
+    fake.inputs[to] = fake.inputs[from]
+    delete fake.inputs[from]
+    for (const item of Object.values(fake.scenes).flat()) if (item.sourceName === from) item.sourceName = to
+    if (s.silenced.delete(from)) s.silenced.add(to)
+    s.client.emit('InputNameChanged', { oldInputName: from, inputName: to })
+  }
+  s.add = (scene, name, dB) => {
+    fake.inputs[name] = INPUT(dB)
+    const sceneItemId = 100 + Object.keys(fake.inputs).length
+    fake.scenes[scene].push({ ...SRC(name), sceneItemId })
+    s.client.emit('SceneItemCreated', { sceneName: scene, sourceName: name, sceneItemId })
+  }
   s.restartObs = async (dB) => {
     s.client.emit('ConnectionClosed')
     s.obsRun++
@@ -357,6 +384,146 @@ test('a silence that lands after mute off does not leave the program silent', as
   assert.deepEqual([s.db('RTMP 1'), s.m.muteUnconfirmed], [-6, false])
 })
 
+// --- Round 4: only the program, or what a transition brings in, can make a mute fail. ---
+
+const silenceOf = (name) => (req, data) => req === 'SetInputVolume' && data.inputName === name && data.inputVolumeMul === 0
+
+// Every level written to RTMP 1 from here on.
+function writesToProgram(s) {
+  const seen = []
+  s.refuseAlways((req, data) => { if (req === 'SetInputVolume' && data.inputName === 'RTMP 1') seen.push(data.inputVolumeMul === 0 ? INF : data.inputVolumeDb); return false })
+  return seen
+}
+
+async function withPreview(t, dB = -12) {
+  const s = await studio(t)
+  s.move('RTMP 2', dB)
+  s.preview('Scene B')
+  await s.adv(100)
+  return s
+}
+
+test('Mute with the preview source deleted: the program is muted', async (t) => {
+  const s = await withPreview(t)
+  s.remove('RTMP 2')
+  await done(s, s.m.setMute(true))
+  assert.deepEqual([s.m.muteOn, s.db('RTMP 1'), s.m.muteUnconfirmed], [true, INF, false])
+  clean(s)
+})
+
+test('cover: true with the preview source deleted: the program sound does not come back', async (t) => {
+  const s = await withPreview(t)
+  s.remove('RTMP 2')
+  const written = writesToProgram(s)
+  for (let i = 0; i < 4; i++) await done(s, s.m.setCoverState(true))
+  assert.deepEqual([written, s.m.muteOn, s.m.muteUnconfirmed], [[INF], true, false])
+  clean(s)
+})
+
+test('a refused silence on the preview source leaves the mute on, not confirmed, and is retried', async (t) => {
+  const s = await withPreview(t)
+  const allow = s.refuseAlways(silenceOf('RTMP 2'))
+  await done(s, s.m.setMute(true))
+  assert.deepEqual([s.m.muteOn, s.db('RTMP 1'), s.db('RTMP 2'), s.m.muteUnconfirmed], [true, INF, -12, true])
+  allow()
+  await s.adv(2500)
+  assert.deepEqual([s.db('RTMP 2'), s.m.muteUnconfirmed], [INF, false])
+  clean(s)
+})
+
+test('a refused source outside the program is silenced with the cut that puts it on air', async (t) => {
+  const s = await withPreview(t)
+  const allow = s.refuseAlways(silenceOf('RTMP 2'))
+  await done(s, s.m.setMute(true))
+  s.preview('Scene D') // held still, though in neither scene now
+  await s.adv(100)
+  assert.equal(s.m.muteUnconfirmed, true)
+  allow()
+  s.cut('Scene B')
+  await s.adv(20)
+  assert.equal(s.db('RTMP 2'), INF)
+  clean(s)
+})
+
+test('a refused source that a cut puts on air, still refused: the box says so at once', async (t) => {
+  const s = await withPreview(t)
+  s.refuseAlways(silenceOf('RTMP 2'))
+  await done(s, s.m.setMute(true))
+  s.cut('Scene B')
+  assert.equal(s.m.muteUnconfirmed, true)
+  await s.adv(1000)
+  assert.deepEqual([s.m.muteOn, s.db('RTMP 2'), s.m.muteUnconfirmed], [true, -12, true])
+  clean(s)
+})
+
+test('a refused source that a transition brings in is silenced before the switch', async (t) => {
+  const s = await withPreview(t, INF)
+  s.add('Scene B', 'REC 2', -15) // a second media source: the fade does not step it
+  await s.adv(100)
+  const allow = s.refuseAlways(silenceOf('REC 2'))
+  await done(s, s.m.setMute(true))
+  allow()
+  let atSwitch
+  s.refuseAlways((req) => { if (req === 'TriggerStudioModeTransition') atSwitch = s.db('REC 2'); return false })
+  s.m.transitionVisualDelaySecs = 0.2
+  await transition(s)
+  await s.adv(1000)
+  assert.equal(atSwitch, INF)
+  clean(s)
+})
+
+test('a mute refused on the source a running transition brings in still fails', async (t) => {
+  const s = await withPreview(t, INF)
+  await transition(s)
+  await s.adv(200)
+  s.refuseAlways(silenceOf('RTMP 2'))
+  let failed = false
+  await done(s, s.m.setMute(true).catch(() => { failed = true }))
+  assert.deepEqual([failed, s.m.muteOn], [true, false])
+})
+
+test('a source renamed under mute is held under its new name and gets its level back', async (t) => {
+  const s = await withPreview(t)
+  await done(s, s.m.setMute(true))
+  s.rename('RTMP 2', 'RTMP 9')
+  await s.adv(2500)
+  assert.deepEqual([s.db('RTMP 9'), s.m.muteUnconfirmed], [INF, false])
+  await done(s, s.m.setMute(false))
+  assert.equal(s.db('RTMP 9'), -12)
+  clean(s)
+})
+
+test('a source deleted and replaced under mute: the new one is silenced', async (t) => {
+  const s = await withPreview(t)
+  await done(s, s.m.setMute(true))
+  s.remove('RTMP 2')
+  s.add('Scene B', 'REC 2', -10)
+  await s.adv(1000)
+  assert.deepEqual([s.db('REC 2'), s.m.muteUnconfirmed], [INF, false])
+  clean(s)
+})
+
+// --- Parts of the model no case above depends on. ---
+
+test('after a lost connection the box does not say on before the held faders are read', async (t) => {
+  const s = await muted(t)
+  await done(s, s.m.setCoverState(true))
+  // Hold the reconnect between the scene reads and the reading of the saved mute state.
+  s.faults.push({ match: (req) => req === 'SetSourceFilterEnabled', run: () => new Promise(() => {}) })
+  await s.restartObs(-8)
+  assert.equal(s.m.muteUnconfirmed, true)
+})
+
+test('a bot that restarts while muted raises nothing while it is still connecting', async (t) => {
+  const s = await muted(t)
+  s.kill()
+  s.faults.push({ match: (req) => req === 'GetCurrentPreviewScene', run: () => new Promise(() => {}) })
+  await s.boot()
+  s.m.nudgeProgramLouder()
+  await s.adv(100)
+  assert.equal(s.db('RTMP 1'), INF)
+})
+
 // --- The property: any order of events keeps the rules. ---
 
 function random(seed) {
@@ -370,7 +537,6 @@ function random(seed) {
   return (list) => list[Math.floor(next() * list.length)]
 }
 
-const SOURCES = ['RTMP 1', 'RTMP 2', 'REC 1']
 const EVENTS = {
   'press on': (s) => { s.m.setMute(true).catch(() => {}) },
   'press off': (s) => { s.m.setMute(false).catch(() => {}) },
@@ -390,7 +556,7 @@ const EVENTS = {
     setTimeout(() => { s.m.transition().catch(() => {}) }, 50)
   },
   cut: (s, pick) => { s.cut(pick(SCENES)) },
-  'person moves a fader': (s, pick) => { s.move(pick(SOURCES), pick([INF, -30, -20, -3])) },
+  'person moves a fader': (s, pick) => { s.move(pick(Object.keys(s.fake.inputs)), pick([INF, -30, -20, -3])) },
   'volume press': (s, pick) => {
     const press = pick(['nudgeProgramSofter', 'nudgeProgramLouder', 'nudgePreviewSofter', 'nudgePreviewLouder', 'unmutePreviewSource', 'mutePreviewSource'])
     s.trace.push(press)
@@ -409,6 +575,17 @@ const EVENTS = {
   },
   'hung write': (s, pick) => { s.hang(pick([200, 3000, 7000, 1e9])) },
   'refused write': (s) => { s.refuse() },
+  'preview source deleted or renamed': (s, pick) => {
+    const scene = s.fake.preview
+    const name = s.fake.scenes[scene].find((i) => i.inputKind === 'ffmpeg_source')?.sourceName
+    if (!name) return
+    const next = `${name.split(' #')[0]} #${++s.edits}`
+    const how = pick(['renamed', 'deleted', 'replaced'])
+    s.trace.push(how)
+    if (how === 'renamed') return s.rename(name, next)
+    s.remove(name)
+    if (how === 'replaced') s.add(scene, next, pick([INF, -10]))
+  },
   'OBS restart': (s, pick) => s.restartObs(pick([undefined, -8])),
   'bot restart': (s) => s.restartBot(),
 }
