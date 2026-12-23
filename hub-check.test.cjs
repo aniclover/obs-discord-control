@@ -1,6 +1,8 @@
 // The restore path of hub-check.cjs, against a stub that keeps the level state in memory.
 const test = require('node:test')
 const assert = require('node:assert')
+const fs = require('node:fs')
+const path = require('node:path')
 const { snapshotLevels, restoreLevels, levelMismatches, restoreSceneItems, meterWindow, envNumber, isLevel, restoreState, main } = require('./hub-check.cjs')
 
 function fakeObs(initial) {
@@ -45,14 +47,17 @@ function stateClient({
   items = [],
   audio = {},
   media = {},
-  ignoreSetSceneItem = null
+  filters = {},
+  ignoreSetSceneItem = null,
+  failAt = null
 } = {}) {
   const { EventEmitter } = require('node:events')
   const state = {
     scenes: { ...scenes },
     items: items.map((item) => ({ ...item })),
     audio: Object.fromEntries(Object.entries(audio).map(([name, level]) => [name, { ...level }])),
-    media: { ...media }
+    media: { ...media },
+    filters: Object.fromEntries(Object.entries(filters).map(([source, list]) => [source, { ...list }]))
   }
   const calls = []
   const client = new EventEmitter()
@@ -61,9 +66,19 @@ function stateClient({
   client.connects = 0
   client.connect = async () => { client.connects++; return {} }
   client.disconnect = async () => {}
+  client.reidentify = async () => {}
   client.call = async (name, args = {}) => {
     calls.push({ name, ...args })
+    if (failAt === name) throw new Error('boom')
     switch (name) {
+      case 'GetStudioModeEnabled':
+        return { studioModeEnabled: true }
+      case 'GetInputList':
+        return {
+          inputs: Object.keys(state.audio).map((inputName) => ({
+            inputName, inputKind: inputName === 'Master' ? 'wasapi_output_capture' : 'ffmpeg_source'
+          }))
+        }
       case 'GetCurrentProgramScene':
         return { currentProgramSceneName: state.scenes.program }
       case 'GetCurrentPreviewScene':
@@ -87,6 +102,17 @@ function stateClient({
         const item = state.items.find((entry) => entry.sceneItemId === args.sceneItemId)
         if (!item) throw new Error(`scene item ${args.sceneItemId} not found`)
         item.sceneItemEnabled = args.sceneItemEnabled
+        return {}
+      }
+      case 'GetSourceFilterList':
+        return {
+          filters: Object.entries(state.filters[args.sourceName] ?? {}).map(([filterName, filterEnabled], filterIndex) =>
+            ({ filterName, filterEnabled, filterIndex, filterKind: 'scale_filter' }))
+        }
+      case 'SetSourceFilterEnabled': {
+        const list = state.filters[args.sourceName]
+        if (!list || !(args.filterName in list)) throw Object.assign(new Error('600 filter not found'), { code: 600 })
+        list[args.filterName] = args.filterEnabled
         return {}
       }
       case 'GetInputVolume': {
@@ -119,11 +145,16 @@ function stateClient({
         if (mediaState === undefined) throw new Error(`input ${args.inputName} is not media`)
         return { mediaState }
       }
-      case 'TriggerMediaInputAction':
-        state.media[args.inputName] = args.mediaAction === 'OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY'
-          ? 'OBS_MEDIA_STATE_PLAYING'
-          : 'OBS_MEDIA_STATE_PAUSED'
+      case 'TriggerMediaInputAction': {
+        const next = {
+          OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY: 'OBS_MEDIA_STATE_PLAYING',
+          OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE: 'OBS_MEDIA_STATE_PAUSED',
+          OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP: 'OBS_MEDIA_STATE_STOPPED',
+          OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART: 'OBS_MEDIA_STATE_PLAYING'
+        }[args.mediaAction]
+        if (next) state.media[args.inputName] = next
         return {}
+      }
       default:
         throw new Error(`unexpected call ${name}`)
     }
@@ -135,9 +166,9 @@ function checkClient(options = {}) {
   return stateClient({
     scenes: { program: 'Scene A', preview: 'Scene B' },
     items: [
-      { sceneItemId: 1, sourceName: 'REC 1', sceneItemEnabled: true },
-      { sceneItemId: 2, sourceName: 'REC 2', sceneItemEnabled: true },
-      { sceneItemId: 3, sourceName: 'REC 3', sceneItemEnabled: false }
+      { sceneItemId: 1, sourceName: 'REC 1', inputKind: 'ffmpeg_source', sceneItemEnabled: true },
+      { sceneItemId: 2, sourceName: 'REC 2', inputKind: 'ffmpeg_source', sceneItemEnabled: true },
+      { sceneItemId: 3, sourceName: 'REC 3', inputKind: 'ffmpeg_source', sceneItemEnabled: false }
     ],
     audio: {
       'REC 1': { volumeDb: -10, volumeMul: 10 ** (-10 / 20), muted: false },
@@ -412,7 +443,7 @@ test('after a throw between the two transitions the scenes are swapped back and 
 
   assert.deepStrictEqual(steps.map((step) => step.ok), [true, true, true], JSON.stringify(steps))
   assert.deepStrictEqual(steps.map((step) => step.name), [
-    'original program and preview scenes restored',
+    'program and preview scenes restored',
     'faders and OBS mute restored',
     'RTMP All scene items restored'
   ])
@@ -428,37 +459,9 @@ test('after a throw between the two transitions the scenes are swapped back and 
 })
 
 test('main() calls restoreState with its snapshots after a step throws, and exits 1', async () => {
-  const obs = fakeObs({
-    'REC 1': { mul: 0, db: -100, muted: false },
-    'REC 2': { mul: 10 ** (-30 / 20), db: -30, muted: false }
-  })
-  const manager = {
-    isConnected: true,
-    programSceneName: 'Scene A',
-    previewSceneName: 'Scene B',
-    programSources: [{ sourceName: 'REC 1', dB: -100 }],
-    previewSources: [{ sourceName: 'REC 2', dB: -30 }],
-    transitionTargetDB: -12.5,
-    transitionCrossfadeDurationSecs: 0.1,
-    transitionVisualDelaySecs: 0,
-    obs: {
-      reidentify: async () => {},
-      async call(name, args) {
-        if (name === 'GetStudioModeEnabled') return { studioModeEnabled: true }
-        if (name === 'GetMediaInputStatus') throw new Error('not a media input')
-        if (name === 'SetInputVolume') throw new Error('boom')
-        return obs.call(name, args)
-      }
-    }
-  }
-  const client = {
-    async connect() {},
-    async call(name) {
-      if (name === 'GetSceneItemList') return { sceneItems: [{ sceneItemId: 10, sceneItemEnabled: true }] }
-      return {}
-    },
-    async disconnect() {}
-  }
+  const client = checkClient({ failAt: 'SetInputVolume' })
+  const initialItems = client.state.items.map((item) => ({ ...item }))
+  const manager = checkManager(client)
   const restores = []
   const lines = []
   const log = console.log
@@ -469,6 +472,8 @@ test('main() calls restoreState with its snapshots after a step throws, and exit
       env: { OBS_HUB_WS_ADDRESS: 'ws://stub:4455' },
       client,
       createManager: () => manager,
+      meterWindowMs: 30,
+      settleWaitMs: 5,
       restore: async (args) => { restores.push(args); return [{ name: 'faders and mutes restored', ok: true, detail: '' }] },
       exit: (code) => { exitCode = code }
     })
@@ -480,7 +485,10 @@ test('main() calls restoreState with its snapshots after a step throws, and exit
   assert.strictEqual(restores[0].manager, manager)
   assert.deepStrictEqual([...restores[0].levels.keys()].sort(), ['REC 1', 'REC 2'])
   assert.strictEqual(restores[0].originals.programSource, 'REC 1')
-  assert.deepStrictEqual(restores[0].sceneItems, [{ sceneItemId: 10, sceneItemEnabled: true }])
+  assert.deepStrictEqual(restores[0].sceneItems,
+    initialItems.map(({ sceneItemId, sourceName, sceneItemEnabled }) => ({ sceneItemId, sourceName, sceneItemEnabled })))
+  assert.deepStrictEqual(restores[0].sources.sort(), ['REC 1', 'REC 2', 'REC 3'])
+  assert.ok(restores[0].filters instanceof Map)
   assert.strictEqual(restores[0].client, client)
   assert.ok(lines.some((line) => /FAIL  check ran without an exception  — boom/.test(line)), lines.join('\n'))
   assert.ok(lines.some((line) => /PASS  faders and mutes restored/.test(line)))
@@ -488,33 +496,8 @@ test('main() calls restoreState with its snapshots after a step throws, and exit
 })
 
 test('#17 main() refuses when program and preview are the same scene, before it writes anything', async () => {
-  const managerCalls = []
-  const manager = {
-    isConnected: true,
-    programSceneName: 'Scene A',
-    previewSceneName: 'Scene A',
-    programSources: [{ sourceName: 'REC 1', dB: -10 }],
-    previewSources: [{ sourceName: 'REC 1', dB: -10 }],
-    transitionTargetDB: -12.5,
-    transitionCrossfadeDurationSecs: 0.1,
-    transitionVisualDelaySecs: 0,
-    obs: {
-      reidentify: async () => {},
-      async call(name, args) {
-        managerCalls.push({ name, ...args })
-        if (name === 'GetStudioModeEnabled') return { studioModeEnabled: true }
-        throw new Error(`unexpected call ${name}`)
-      }
-    }
-  }
-  const client = {
-    async connect() {},
-    async call(name) {
-      if (name === 'GetSceneItemList') return { sceneItems: [] }
-      return {}
-    },
-    async disconnect() {}
-  }
+  const client = checkClient({ scenes: { program: 'Scene A', preview: 'Scene A' } })
+  const manager = checkManager(client)
   const restores = []
   const lines = []
   const log = console.log
@@ -538,7 +521,7 @@ test('#17 main() refuses when program and preview are the same scene, before it 
   assert.match(refusal, /preview scene with a different media source/)
   assert.strictEqual(exitCode, 1)
   // No write to OBS: only reads, and nothing the check would restore was ever recorded.
-  assert.deepStrictEqual(managerCalls.map((c) => c.name), ['GetStudioModeEnabled'])
+  assert.deepStrictEqual(client.calls.filter((c) => !c.name.startsWith('Get')), [])
   assert.strictEqual(restores.length, 1)
   assert.strictEqual(restores[0].originals, null)
   assert.strictEqual(restores[0].levels, null)
@@ -558,7 +541,7 @@ test('check 1 restores RTMP All items, faders and scenes at normal end', async (
     mediaRestoreWaitMs: 5
   })
   assert.strictEqual(exitCode, 0, lines.join('\n'))
-  assert.ok(lines.some((line) => /^PASS  original program and preview scenes restored/.test(line)), lines.join('\n'))
+  assert.ok(lines.some((line) => /^PASS  program and preview scenes restored/.test(line)), lines.join('\n'))
   assert.ok(lines.some((line) => /^PASS  faders and OBS mute restored/.test(line)), lines.join('\n'))
   assert.ok(lines.some((line) => /^PASS  RTMP All scene items restored/.test(line)), lines.join('\n'))
   assert.ok(lines.some((line) => /^RESULT: PASS/.test(line)), lines.join('\n'))
@@ -572,9 +555,9 @@ test('check 1 restores RTMP All items, faders and scenes at normal end', async (
 })
 
 test('check 1 restores after a step fails', async () => {
-  const client = checkClient()
+  const client = checkClient({ failAt: 'GetInputList' })
   const initialItems = client.state.items.map((item) => ({ ...item }))
-  const manager = checkManager(client, { failAt: 'GetInputList' })
+  const manager = checkManager(client)
   const { lines, exitCode } = await runMain({
     client,
     createManager: () => { mutateRtmpAllOnConnect(client); return manager },
@@ -664,4 +647,116 @@ test('check 1 fails and names RTMP All items the restore did not take', async ()
   assert.ok(left, lines.join('\n'))
   assert.match(left, /RTMP All item "REC 3"/)
   assert.strictEqual(client.state.items.find((item) => item.sceneItemId === 3).sceneItemEnabled, true)
+})
+
+test('restore sets the scenes by name and never triggers when only the preview differs', async () => {
+  const client = stateClient({ scenes: { program: 'Scene A', preview: 'DSK 1' } })
+  const steps = await restoreState({ scenes: { program: 'Scene A', preview: 'Scene B' }, client })
+  assert.strictEqual(steps[0].ok, true, JSON.stringify(steps))
+  assert.strictEqual(steps[0].name, 'program and preview scenes restored')
+  assert.deepStrictEqual(client.state.scenes, { program: 'Scene A', preview: 'Scene B' })
+  assert.deepStrictEqual(client.calls.filter((c) => c.name === 'TriggerStudioModeTransition'), [])
+  assert.deepStrictEqual(client.calls.filter((c) => c.name === 'SetCurrentProgramScene'), [])
+  assert.deepStrictEqual(client.calls.filter((c) => c.name === 'SetCurrentPreviewScene'),
+    [{ name: 'SetCurrentPreviewScene', sceneName: 'Scene B' }])
+})
+
+test('restore never triggers a studio transition after a timed-out trigger; it sets the scenes by name', async () => {
+  const client = stateClient({ scenes: { program: 'Scene B', preview: 'Scene A' } })
+  const steps = await restoreState({
+    scenes: { program: 'Scene A', preview: 'Scene B' },
+    client,
+    timedOut: [{ request: 'TriggerStudioModeTransition', data: {} }]
+  })
+  assert.deepStrictEqual(client.state.scenes, { program: 'Scene A', preview: 'Scene B' })
+  assert.deepStrictEqual(client.calls.filter((c) => c.name === 'TriggerStudioModeTransition'), [])
+  assert.strictEqual(steps[0].ok, false)
+  assert.match(steps[0].detail, /a timed-out write may still take effect/)
+})
+
+test('restore waits for a running transition to end before reading or writing scenes', async () => {
+  const client = stateClient({ scenes: { program: 'Scene B', preview: 'Scene B' } })
+  const order = []
+  client.waitForTransition = async () => {
+    order.push('wait')
+    client.state.scenes = { program: 'Scene B', preview: 'Scene A' }
+    return true
+  }
+  const call = client.call
+  client.call = async (name, args) => {
+    order.push(name)
+    return call(name, args)
+  }
+  await restoreState({ scenes: { program: 'Scene A', preview: 'Scene B' }, client })
+  assert.strictEqual(order[0], 'wait', order.join(' '))
+  assert.deepStrictEqual(client.state.scenes, { program: 'Scene A', preview: 'Scene B' })
+})
+
+test('check 1 restores Blur filters and keeps its state files in a temporary directory', async () => {
+  const client = checkClient({
+    filters: {
+      'REC 1': { Blur: true },
+      'REC 2': { Blur: false },
+      'REC 3': { Blur: false }
+    }
+  })
+  let config = null
+  let stateDir = null
+  const manager = checkManager(client)
+  const { lines, exitCode } = await runMain({
+    client,
+    createManager: (nconf) => {
+      config = nconf
+      stateDir = path.dirname(nconf.get('blur_state_file'))
+      client.state.filters['REC 1'].Blur = false
+      return manager
+    },
+    meterWindowMs: 30,
+    settleWaitMs: 5,
+    mediaRestoreWaitMs: 5
+  })
+  assert.strictEqual(exitCode, 0, lines.join('\n'))
+  assert.ok(lines.some((line) => /^PASS  filters created by the check removed, recorded filters restored/.test(line)), lines.join('\n'))
+  assert.strictEqual(client.state.filters['REC 1'].Blur, true)
+  assert.notStrictEqual(stateDir, process.cwd())
+  assert.strictEqual(path.dirname(config.get('mute_state_file')), stateDir)
+  assert.strictEqual(fs.existsSync(stateDir), false)
+})
+
+test('check 1 restores media playback changed during the run', async () => {
+  const client = checkClient()
+  const manager = checkManager(client)
+  const transition = manager.transition
+  manager.transition = async () => {
+    const out = await transition()
+    client.state.media['REC 1'] = 'OBS_MEDIA_STATE_PAUSED'
+    return out
+  }
+  const { lines, exitCode } = await runMain({
+    client,
+    createManager: () => manager,
+    meterWindowMs: 30,
+    settleWaitMs: 5,
+    mediaRestoreWaitMs: 5
+  })
+  assert.strictEqual(exitCode, 0, lines.join('\n'))
+  assert.ok(lines.some((line) => /^PASS  media playback restored/.test(line)), lines.join('\n'))
+  assert.strictEqual(client.state.media['REC 1'], 'OBS_MEDIA_STATE_PLAYING')
+  assert.ok(client.calls.some((c) => c.name === 'TriggerMediaInputAction'
+    && c.inputName === 'REC 1' && c.mediaAction === 'OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY'), JSON.stringify(client.calls))
+})
+
+test('a missing RTMP All scene fails as a recording step, not as a connection failure', async () => {
+  const client = checkClient()
+  const call = client.call
+  client.call = async (name, args) => {
+    if (name === 'GetSceneItemList' && args.sceneName === 'RTMP All') {
+      throw Object.assign(new Error('600 scene RTMP All not found'), { code: 600 })
+    }
+    return call(name, args)
+  }
+  const { lines, exitCode } = await runMain({ client, createManager: () => checkManager(client) })
+  assert.strictEqual(exitCode, 1, lines.join('\n'))
+  assert.ok(lines.some((line) => /^FAIL  recorded scenes, filters and "RTMP All" items/.test(line)), lines.join('\n'))
+  assert.ok(!lines.some((line) => /^FAIL  connected over obs-websocket/.test(line)), lines.join('\n'))
 })

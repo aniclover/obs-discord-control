@@ -6,14 +6,18 @@
 // never starts a stream and never talks to Discord.
 'use strict'
 
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
 const { default: OBSWebSocket, EventSubscription } = require('obs-websocket-js')
 const { ObsManager } = require('./obs.cjs')
 const { CommandManager } = require('./commands.cjs')
 const {
   RTMP_ALL_SCENE, envNumber, Interrupted, sleep, failDetail, requestTimeout, connectWithLimit,
-  connectionClient, retry, currentScenes, snapshotSceneItems: snapshotSceneItemsShared, snapshotAudio,
+  connectionClient, gate, currentScenes, snapshotSceneItems: snapshotSceneItemsShared, snapshotAudio,
   restoreSceneItems: restoreSceneItemsShared, restoreAudio, compareAudio, restoreOnce, restoreAfterRun
 } = require('./hub-check-restore.cjs')
+const { snapshotFilters, listMediaSources } = require('./hub-check-blur.cjs')
 
 // obs-websocket reports a fader at -inf as -100 dB.
 const SILENT_DB = -100
@@ -153,11 +157,11 @@ async function restoreSceneItems(obs, sceneName, items) {
   return problems
 }
 
-async function ensurePlaying(manager, press, sourceName, signal) {
+async function ensurePlaying(manager, press, sourceName, signal, call = manager.obs.call.bind(manager.obs)) {
   if (manager.programSources[0]?.sourceName !== sourceName) return
   let state
   try {
-    state = (await manager.obs.call('GetMediaInputStatus', { inputName: sourceName })).mediaState
+    state = (await call('GetMediaInputStatus', { inputName: sourceName })).mediaState
   } catch {
     return
   }
@@ -166,43 +170,12 @@ async function ensurePlaying(manager, press, sourceName, signal) {
   await sleep(1000, signal)
 }
 
-// One studio transition puts the original pair back (check 1 swaps the pair with a transition, not by setting
-// each scene directly). Read back what OBS reports.
-async function restoreScenesStep(client, recordedScenes, timedOut = []) {
-  try {
-    const force = timedOut.some((w) => w.request === 'TriggerStudioModeTransition')
-    const matches = (now) => now.program === recordedScenes.program &&
-      (!recordedScenes.preview || now.preview === recordedScenes.preview)
-    let now = await retry(() => currentScenes(client))
-    if (force || !matches(now)) {
-      await retry(() => client.call('TriggerStudioModeTransition'))
-    }
-    const deadline = Date.now() + SCENE_TIMEOUT_MS
-    now = await retry(() => currentScenes(client))
-    while (!matches(now) && Date.now() < deadline) {
-      await sleep(100)
-      now = await retry(() => currentScenes(client))
-    }
-    const ok = matches(now) && !force
-    const detail = `program "${now.program}", preview "${now.preview}"` +
-      (matches(now) ? (force ? ', a timed-out write may still take effect: check it' : '')
-        : ` (expected program "${recordedScenes.program}", preview "${recordedScenes.preview}")`)
-    return [{ name: 'original program and preview scenes restored', ok, detail }]
-  } catch (err) {
-    return [{ name: 'original program and preview scenes restored', ok: false, detail: err?.message ?? String(err) }]
-  }
-}
-
-// Check 1's restore parts: the scene pair via one studio transition, faders through the shared restore code,
-// media playback, then the "RTMP All" scene-item snapshot taken before ObsManager exists.
-function checkRestoreParts({ scenes, levels, media, sceneItems, mediaWaitMs = 1000 }) {
+// Check 1's restore parts, all through the shared restore code: scenes by name, the Blur filters the manager
+// may switch off, faders, media playback, then the "RTMP All" snapshot taken before ObsManager exists.
+function checkRestoreParts({ scenes, filters, sources = [], levels, media, sceneItems, mediaWaitMs = 1000 }) {
   const parts = []
-  if (scenes) {
-    parts.push({
-      name: 'original program and preview scenes restored',
-      restore: (client, timedOut) => restoreScenesStep(client, scenes, timedOut)
-    })
-  }
+  if (scenes) parts.push({ recorded: { scenes } })
+  if (filters) parts.push({ recorded: { filters }, sources })
   if (levels) {
     const audio = [...levels].map(([inputName, level]) => ({ inputName, ...level }))
     parts.push({ recorded: { audio } })
@@ -223,15 +196,15 @@ function checkRestoreParts({ scenes, levels, media, sceneItems, mediaWaitMs = 10
   return parts
 }
 
-async function restoreState({ scenes, levels, media, sceneItems, client, timedOut = [], mediaWaitMs = 1000 }) {
-  return restoreOnce(client, checkRestoreParts({ scenes, levels, media, sceneItems, mediaWaitMs }), timedOut)
+async function restoreState({ scenes, filters, sources, levels, media, sceneItems, client, timedOut = [], mediaWaitMs = 1000 }) {
+  return restoreOnce(client, checkRestoreParts({ scenes, filters, sources, levels, media, sceneItems, mediaWaitMs }), timedOut)
 }
 
 // The arguments are for tests: a stub client and manager, a spy for the restore, and an exit that returns.
 async function main({
   env = process.env,
   client = new OBSWebSocket(),
-  createManager = (nconf) => new ObsManager(nconf, null),
+  createManager = (nconf, options) => new ObsManager(nconf, null, options),
   restore = null,
   exit = (code) => { process.exitCode = code; process.exit(code) },
   signal: externalSignal,
@@ -280,14 +253,14 @@ async function main({
     timeoutMs,
   })
 
-  // The "RTMP All" snapshot has to come before ObsManager: its first connect disables every item there.
+  // The "RTMP All" snapshot and the filters have to come before ObsManager: its first connect disables every
+  // item there and switches the Blur filters off.
   let scenes = null
   let sceneItems = null
+  let filters = null
+  let sources = []
   try {
     await connectWithLimit(connect, timeoutMs, signal)
-    scenes = await currentScenes(conn)
-    const snapshot = await snapshotSceneItemsShared(conn, RTMP_ALL_SCENE)
-    sceneItems = snapshot.items
   } catch (err) {
     console.log(`FAIL  connected over obs-websocket  — ${failDetail(err, signal)}`)
     console.log('RESULT: FAIL (0/1 steps)')
@@ -295,14 +268,31 @@ async function main({
     exit(1)
     return
   }
+  try {
+    scenes = await currentScenes(conn)
+    const snapshot = await snapshotSceneItemsShared(conn, RTMP_ALL_SCENE)
+    sceneItems = snapshot.items
+    sources = await listMediaSources(conn, RTMP_ALL_SCENE)
+    filters = await snapshotFilters(conn, sources)
+  } catch (err) {
+    console.log(`FAIL  recorded scenes, filters and "${RTMP_ALL_SCENE}" items  — ${failDetail(err, signal)}`)
+    console.log('RESULT: FAIL (0/1 steps)')
+    cleanupSignals()
+    exit(1)
+    return
+  }
 
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-check-'))
   const config = {
     obs_hub_ws_address: address,
     obs_hub_ws_password: password,
     tt_transition_direction: 'none',
-    transition_advance_enabled: false
+    transition_advance_enabled: false,
+    blur_state_file: path.join(stateDir, 'blur-state.json'),
+    mute_state_file: path.join(stateDir, 'mute-state.json')
   }
   const nconf = { get: (key) => config[key] }
+  const bot = gate(conn, signal)
 
   let manager = null
   let commands = null
@@ -315,7 +305,9 @@ async function main({
   process.on('unhandledRejection', onUnhandled)
 
   try {
-    manager = createManager(nconf)
+    manager = createManager(nconf, { client: bot.botClient, autoConnect: false, requestTimeoutMs: timeoutMs })
+    if (manager.obs !== bot.botClient && typeof manager.useClient === 'function') manager.useClient(bot.botClient)
+    if (manager.obs === bot.botClient && typeof manager.connectNow === 'function') await manager.connectNow()
     commands = new CommandManager(nconf, manager, { streamListMsg: '' })
 
     // The buttons do not need Discord: the status box writes to this stub.
@@ -346,11 +338,11 @@ async function main({
       `${address}, program "${manager.programSceneName}", preview "${manager.previewSceneName}"`)
     if (!connected) return
 
-    await manager.obs.reidentify({
+    await conn.reidentify({
       eventSubscriptions: EventSubscription.All | EventSubscription.InputVolumeMeters
-    })
+    }, signal)
 
-    const studio = await manager.obs.call('GetStudioModeEnabled')
+    const studio = await bot.send('GetStudioModeEnabled')
     if (!check('OBS is in Studio Mode', studio.studioModeEnabled === true)) return
 
     // With one scene on both sides the transition has nothing to swap, and the "new program source is
@@ -370,10 +362,10 @@ async function main({
 
     // The pass value asks for a program source that is audible, which needs its media playing and a fader
     // above the floor. Both are restored below.
-    await ensurePlaying(manager, press, originals.programSource, signal)
-    const programVolume = await manager.obs.call('GetInputVolume', { inputName: originals.programSource })
+    await ensurePlaying(manager, press, originals.programSource, signal, bot.send)
+    const programVolume = await bot.send('GetInputVolume', { inputName: originals.programSource })
     if (programVolume.inputVolumeMul === 0) {
-      await manager.obs.call('SetInputVolume', { inputName: originals.programSource, inputVolumeDb: CHECK_PROGRAM_DB })
+      await bot.send('SetInputVolume', { inputName: originals.programSource, inputVolumeDb: CHECK_PROGRAM_DB })
       await sleep(settleWaitMs, signal)
     }
 
@@ -400,16 +392,16 @@ async function main({
     check('full transition swapped program and preview', swapped,
       `program "${manager.programSceneName}", preview "${manager.previewSceneName}"`)
 
-    const outgoingVolume = await manager.obs.call('GetInputVolume', { inputName: originals.programSource })
+    const outgoingVolume = await bot.send('GetInputVolume', { inputName: originals.programSource })
     check('outgoing source fader is -inf', outgoingVolume.inputVolumeDb <= SILENT_DB,
       `${originals.programSource}: ${outgoingVolume.inputVolumeDb} dB, mul ${outgoingVolume.inputVolumeMul}`)
 
-    const outgoingMute = await manager.obs.call('GetInputMute', { inputName: originals.programSource })
+    const outgoingMute = await bot.send('GetInputMute', { inputName: originals.programSource })
     check('outgoing OBS mute is off', outgoingMute.inputMuted === false,
       `${originals.programSource}: inputMuted ${outgoingMute.inputMuted}`)
 
-    await ensurePlaying(manager, press, originals.previewSource, signal)
-    const mediaInputs = (await manager.obs.call('GetInputList')).inputs
+    await ensurePlaying(manager, press, originals.previewSource, signal, bot.send)
+    const mediaInputs = (await bot.send('GetInputList')).inputs
       .filter((input) => input.inputKind === 'ffmpeg_source')
       .map((input) => input.inputName)
       .filter((name) => name !== originals.previewSource && name !== MASTER_INPUT)
@@ -423,7 +415,7 @@ async function main({
         ? `also metered: ${talking.map((name) => `${name} ${dbLabel(peaks.get(name))}`).join(', ')}`
         : `${mediaInputs.length} other media sources silent`)
 
-    await manager.obs.call('SetInputVolume', { inputName: originals.previewSource, inputVolumeMul: 0 })
+    await bot.send('SetInputVolume', { inputName: originals.previewSource, inputVolumeMul: 0 })
     await sleep(settleWaitMs, signal)
     peaks = await meterWindow(manager.obs, meterWindowMs, signal)
     check(`silenced ${originals.previewSource} ⇒ ${MASTER_INPUT} is -inf`,
@@ -434,6 +426,7 @@ async function main({
   } finally {
     try { commands?.close?.() } catch {}
     try { manager?.close?.() } catch {}
+    try { await bot.close() } catch {}
     try {
       if (restore) {
         for (const step of await restore({
@@ -442,18 +435,22 @@ async function main({
           levels,
           media,
           sceneItems,
-          client
+          client,
+          scenes,
+          filters,
+          sources
         })) {
           check(step.name, step.ok, step.detail)
         }
       } else {
-        const parts = checkRestoreParts({ scenes, levels, media, sceneItems, mediaWaitMs: mediaRestoreWaitMs })
+        const parts = checkRestoreParts({ scenes, filters, sources, levels, media, sceneItems, mediaWaitMs: mediaRestoreWaitMs })
         await restoreAfterRun(conn, { parts, check })
       }
     } catch (err) {
       check('restore ran without an exception', false, failDetail(err, signal))
     }
 
+    try { fs.rmSync(stateDir, { recursive: true, force: true }) } catch {}
     try { await client.disconnect() } catch {}
     cleanupSignals()
     process.off('unhandledRejection', onUnhandled)

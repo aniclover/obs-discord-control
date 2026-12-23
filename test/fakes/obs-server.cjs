@@ -21,6 +21,9 @@ class FakeObsServer {
   port = null
   /** When true, accept connections but never answer the handshake or any request. */
   frozen = false
+  /** Test hook: leave a Reidentify (op 3) unanswered and call onReid instead. */
+  noReidentify = false
+  onReid = null
   #wss = null
   #clients = new Set()
   #failures = new Map()
@@ -103,6 +106,9 @@ class FakeObsServer {
         this.#clients.add(ws)
         this.identifyCount++
         send(ws, { op: OP.Identified, d: { negotiatedRpcVersion: 1 } })
+      } else if (msg.op === 3) {
+        if (this.noReidentify) this.onReid?.()
+        else send(ws, { op: OP.Identified, d: { negotiatedRpcVersion: 1 } })
       } else if (msg.op === OP.Request) {
         this.#onRequest(ws, msg.d)
       }

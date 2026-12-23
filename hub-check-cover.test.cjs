@@ -266,7 +266,8 @@ test('an interruption in the middle of a scene step: detached first, then scenes
   const restoreWrites = writes.slice(restoreAt)
   assert.equal(restoreWrites[0], 'SetCurrentProgramScene', writes.join())
   assert.ok(restoreWrites.slice(1).every((r) =>
-    r === 'RemoveSourceFilter' || r === 'SetSceneItemEnabled' || r === 'SetInputVolume' || r === 'SetInputMute'), writes.join())
+    r === 'SetCurrentPreviewScene' || r === 'RemoveSourceFilter' || r === 'SetSceneItemEnabled' ||
+    r === 'SetInputVolume' || r === 'SetInputMute'), writes.join())
 })
 
 test('the manager reconnect timer does not fire while a slow restore runs after a drop', { timeout: 60000 }, async () => {

@@ -8,6 +8,7 @@ const RTMP_ALL_SCENE = 'RTMP All'
 const REQUEST_TIMEOUT_MS = 5000
 const RETRIES = 3
 const RETRY_MS = 200
+const TRANSITION_END_WAIT_MS = 8000
 
 const envNumber = (value, fallback) => {
   if (value === undefined || value === null || String(value).trim() === '') return fallback
@@ -91,22 +92,38 @@ function gate(client, signal) {
     call.then(done, done)
     return call
   }
+  const wrappers = new Map()
   const on = (event, listener) => {
     const safe = (data) => Promise.resolve(listener(data)).catch((err) => console.log(`${event} handler: ${err?.message ?? err}`))
+    let perListener = wrappers.get(listener)
+    if (!perListener) { perListener = new Map(); wrappers.set(listener, perListener) }
+    perListener.set(event, safe)
     listeners.push([event, safe])
     client.on(event, safe)
+  }
+  const off = (event, listener) => {
+    const perListener = wrappers.get(listener)
+    const safe = perListener?.get(event)
+    if (!safe) return
+    perListener.delete(event)
+    if (perListener.size === 0) wrappers.delete(listener)
+    const at = listeners.findIndex(([e, l]) => e === event && l === safe)
+    if (at >= 0) listeners.splice(at, 1)
+    client.off(event, safe)
   }
   const close = async () => {
     closed = true
     for (const [event, listener] of listeners) client.off(event, listener)
+    listeners.length = 0
+    wrappers.clear()
     await Promise.allSettled([...inFlight])
   }
   // The bot manager must never reconnect through this shared client: its timer gets a rejecting connect().
   const botClient = {
-    call: send, on, disconnect() {},
+    call: send, on, off, disconnect() {},
     connect: () => Promise.reject(new Error('hub check client is not reconnectable')),
   }
-  return { send, on, close, botClient }
+  return { send, on, off, close, botClient }
 }
 
 // A client whose pending calls reject when the connection closes or a request goes unanswered, with one
@@ -116,11 +133,16 @@ function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEO
   const limit = requestTimeout(timeoutMs)
   let closed = null
   let reconnectTried = false
+  let transitionActive = false
+  let transitionEvents = 0
   const waiters = new Set()
   const timedOut = []
+  client.on?.('SceneTransitionStarted', () => { transitionActive = true; transitionEvents++ })
+  client.on?.('SceneTransitionEnded', () => { transitionActive = false; transitionEvents++ })
   const lose = (message, timedOutLoss = false) => {
     if (closed) return
     closed = Object.assign(new Error(message), { connectionLost: true })
+    transitionActive = false
     for (const waiter of waiters) {
       if (timedOutLoss && waiter.write) timedOut.push(waiter.write)
       waiter.reject(closed)
@@ -129,26 +151,60 @@ function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEO
     onLost?.()
   }
   client.on?.('ConnectionClosed', () => lose('connection closed'))
-  const call = (request, data) => {
+  const runRequest = (run, write, signal, onSuccess, onError) => {
     if (closed) return Promise.reject(closed)
     return new Promise((resolve, reject) => {
       let settled = false
       let timer = null
-      const waiter = { write: request.startsWith('Get') ? null : { request, data }, reject: null }
+      const waiter = { write, reject: null }
       const finish = (fn, value) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        signal?.removeEventListener?.('abort', onAbort)
         waiters.delete(waiter)
         fn(value)
       }
+      const onAbort = () => finish(reject, new Interrupted())
       waiter.reject = (err) => finish(reject, err)
+      if (signal?.aborted) { onAbort(); return }
+      signal?.addEventListener?.('abort', onAbort, { once: true })
       waiters.add(waiter)
       timer = setTimeout(() => lose(`connection lost (request timed out after ${limit} ms)`, true), limit)
-      Promise.resolve().then(() => client.call(request, data)).then(
-        (value) => finish(resolve, value),
-        (err) => finish(reject, err)
+      Promise.resolve().then(run).then(
+        (value) => { onSuccess?.(value); finish(resolve, value) },
+        (err) => { onError?.(err); finish(reject, err) }
       )
+    })
+  }
+  const call = (request, data) => {
+    const isTrigger = request === 'TriggerStudioModeTransition'
+    const wasActive = transitionActive
+    const before = transitionEvents
+    if (isTrigger) transitionActive = true
+    return runRequest(() => client.call(request, data),
+      request.startsWith('Get') ? null : { request, data }, null,
+      () => { if (isTrigger && transitionEvents === before) transitionActive = true },
+      () => { if (isTrigger && transitionEvents === before && !wasActive) transitionActive = false })
+  }
+  const reidentify = (data, signal) => runRequest(() => client.reidentify(data), null, signal)
+  const waitForTransition = (timeoutMs = TRANSITION_END_WAIT_MS) => {
+    if (!transitionActive) return Promise.resolve(true)
+    return new Promise((resolve) => {
+      let done = false
+      const finish = (ended) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        client.off?.('SceneTransitionEnded', onEnd)
+        client.off?.('ConnectionClosed', onClosed)
+        resolve(ended)
+      }
+      const onEnd = () => finish(true)
+      const onClosed = () => finish(false)
+      const timer = setTimeout(() => { transitionActive = false; finish(false) }, timeoutMs)
+      client.on?.('SceneTransitionEnded', onEnd)
+      client.on?.('ConnectionClosed', onClosed)
     })
   }
   const reconnectOnce = async () => {
@@ -166,7 +222,8 @@ function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEO
   const on = (event, listener) => client.on?.(event, listener)
   const off = (event, listener) => client.off?.(event, listener)
   return {
-    call, on, off, reconnectOnce, canReconnect, timedOutWrites: () => timedOut.slice(), disconnect() {}
+    call, reidentify, waitForTransition, on, off, reconnectOnce, canReconnect,
+    timedOutWrites: () => timedOut.slice(), disconnect() {}
   }
 }
 
@@ -449,6 +506,10 @@ async function restoreState(client, { recorded, sources, created = [], timedOut 
   const steps = []
   const step = (name, ok, detail = '') => steps.push({ name, ok, detail })
   const left = []
+  // A transition still running in OBS can swap the preview after any scene write sent now. Wait for it first.
+  if (typeof client.waitForTransition === 'function') {
+    try { await client.waitForTransition(TRANSITION_END_WAIT_MS) } catch {}
+  }
   const anyTimedOut = timedOut.length > 0
   const filterTimedOut = timedOut.filter((w) => FILTER_WRITES.has(w.request))
   const sceneTimedOut = timedOut.filter((w) => SCENE_WRITES.has(w.request))
