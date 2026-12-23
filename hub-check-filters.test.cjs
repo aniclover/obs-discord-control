@@ -8,7 +8,7 @@ const { FakeObs } = require('./fake-obs.cjs')
 const SOURCES = ['RTMP 1', 'RTMP 2', 'REC 1']
 const writes = (fake) => fake.log.filter(([r]) => !r.startsWith('Get'))
 
-test('running it twice creates Blur disabled 96x54 bilinear and the helper enabled after it, once', async () => {
+test('running it twice creates Blur disabled 16x9 bilinear and the helper enabled after it, once', async () => {
   const fake = new FakeObs()
   fake.filters = {}
   const created = []
@@ -23,7 +23,7 @@ test('running it twice creates Blur disabled 96x54 bilinear and the helper enabl
   assert.deepEqual(creates, SOURCES.flatMap((sourceName) => [
     {
       sourceName, filterName: 'Blur', filterKind: 'scale_filter',
-      filterSettings: { resolution: '96x54', sampling: 'bilinear' }
+      filterSettings: { resolution: '16x9', sampling: 'bilinear' }
     },
     { sourceName, filterName: HELPER_FILTER_NAME, filterKind: 'color_filter_v2' },
   ]))

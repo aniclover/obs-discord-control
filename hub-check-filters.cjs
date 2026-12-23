@@ -5,7 +5,7 @@
 
 const BLUR_FILTER_NAME = 'Blur'
 const BLUR_FILTER_KIND = 'scale_filter'
-const BLUR_FILTER_SETTINGS = { resolution: '96x54', sampling: 'bilinear' }
+const BLUR_FILTER_SETTINGS = { resolution: '16x9', sampling: 'bilinear' }
 const HELPER_FILTER_NAME = 'Blur helper (keep on)'
 const HELPER_FILTER_KIND = 'color_filter_v2'
 
