@@ -29,6 +29,15 @@ const commands = [
             .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }, { name: 'auto', value: 'auto' })))
     .addSubcommand(subcommand =>
       subcommand
+        .setName('mute')
+        .setDescription('Mute the program sound on or off')
+        .addStringOption(option =>
+          option.setName('state')
+            .setDescription('on or off holds until auto or the next scene; auto follows the copyright watch')
+            .setRequired(true)
+            .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }, { name: 'auto', value: 'auto' })))
+    .addSubcommand(subcommand =>
+      subcommand
         .setName('target_volume')
         .setDescription('Set transition target volume')
         .addNumberOption(option =>
@@ -126,11 +135,7 @@ const sceneButtonActionRow = new ActionRowBuilder()
       new ButtonBuilder()
       .setCustomId('ttAdvance')
       .setEmoji('➡️')
-      .setStyle('Danger'),
-    new ButtonBuilder()
-      .setCustomId('blur')
-      .setLabel('Blur')
-      .setStyle('Secondary')
+      .setStyle('Danger')
   )
 
 
@@ -158,16 +163,23 @@ const previewDBSelectRow = new ActionRowBuilder()
       .addOptions(dbOptions)
   )
 
-const programDBSelectRow = new ActionRowBuilder()
+// Blur and Mute take the row of the old placeholder program volume menu.
+const blurMuteButtonActionRow = new ActionRowBuilder()
   .addComponents(
-    new StringSelectMenuBuilder()
-      .setCustomId('selectProgramDB')
-      .setPlaceholder('Program dB')
-      .addOptions([ { label: "N/A", value: "N/A"} ])
+    new ButtonBuilder()
+      .setCustomId('blur')
+      .setLabel('Blur')
+      .setStyle('Secondary'),
+    new ButtonBuilder()
+      .setCustomId('mute')
+      .setLabel('Mute')
+      .setStyle('Secondary')
   )
 
 
 // The buttons that report why a press did nothing, as the operator knows them.
+const { MUTED_PRESS } = require('./obs.cjs')
+
 const BUTTON_NAMES = {
   prevPlayPause: 'Preview play/pause (⏯️)',
   prevReload: 'Preview reload (🔃)',
@@ -217,7 +229,7 @@ module.exports.CommandManager = class {
   
   async #newStatusBox() {
     this.message = await this.channel.send({embeds: [statusEmbed],
-      components: [sceneButtonActionRow, previewDBSelectRow, previewButtonActionRow, programDBSelectRow, programButtonActionRow]});
+      components: [sceneButtonActionRow, previewDBSelectRow, previewButtonActionRow, blurMuteButtonActionRow, programButtonActionRow]});
     this.#updateEmbed();
     this.message.edit({embeds: [statusEmbed]})
   }
@@ -242,12 +254,19 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'} (${this.obs.blurSource})\`${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'} (${this.obs.blurSource})\`\nMute: \`${this.#muteStatus()}\`${timetableLine}` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
   }
   
+  /** `on` only once the silence is confirmed. */
+  #muteStatus() {
+    const {muteOn, muteSource, muteUnconfirmed} = this.obs
+    if (!muteUnconfirmed) return `${muteOn ? 'on' : 'off'} (${muteSource})`
+    return muteOn ? `NOT CONFIRMED, sound may be on (${muteSource})` : `off (${muteSource}), fader not restored yet`
+  }
+
   #timestamp() {
     return new Date().toLocaleString( 'sv', { timeZoneName: 'short' } );
   }
@@ -270,8 +289,13 @@ module.exports.CommandManager = class {
     } catch (err) {
       // Expect an error because content is null, so do nothing
     }
+    if (interaction.customId === 'selectPreviewDB' && this.obs.muteOn) await this.#notify(interaction, MUTED_PRESS)
   }
 
+  /** What a volume reply adds while the mute is on. */
+  #mutedNote() {
+    return this.obs.muteOn ? `. ${MUTED_PRESS}` : ''
+  }
 
   #who(interaction) {
     return interaction.member?.displayName ?? interaction.user?.globalName ?? interaction.user?.username ?? 'someone'
@@ -305,6 +329,25 @@ module.exports.CommandManager = class {
   }
 
   /**
+   * Shared by the Mute button (on === null: toggle) and /obs mute (on: true | false | 'auto').
+   * Posts who did it in the control channel.
+   */
+  async #mute(interaction, on) {
+    try {
+      let result
+      if (on === 'auto') result = await this.obs.releaseMuteHold()
+      else result = on === null ? await this.obs.toggleMute() : await this.obs.setMute(on)
+      const text = on === 'auto'
+        ? `${this.#who(interaction)} set mute to auto (now ${this.obs.muteOn ? 'on' : 'off'}).`
+        : `${this.#who(interaction)} turned mute ${(result?.on ?? this.obs.muteOn) ? 'on' : 'off'}.`
+      await this.#post(this.obs.muteUnconfirmed ? `${text} The faders are not confirmed yet: check the levels.` : text)
+    } catch (err) {
+      console.log('Mute failed: '+err)
+      await this.#post(`${this.#who(interaction)} tried to turn mute ${on === null ? 'on/off' : on === 'auto' ? 'auto' : on ? 'on' : 'off'}, but the switch failed (mute is ${this.obs.muteOn ? 'on' : 'off'}): ${err.message}`).catch(() => {})
+    }
+  }
+
+  /**
    * @param {ButtonInteraction} interaction
    */
   async #button(interaction) {
@@ -334,9 +377,11 @@ module.exports.CommandManager = class {
         break;
       case "prevLouder":
         this.obs.nudgePreviewLouder();
+        if (this.obs.muteOn) notice = MUTED_PRESS;
         break;
       case "prevSofter":
         this.obs.nudgePreviewSofter();
+        if (this.obs.muteOn) notice = MUTED_PRESS;
         break;
       case "prevPlayPause":
         failure = this.#named(interaction, this.obs.playPausePreviewSource());
@@ -361,6 +406,9 @@ module.exports.CommandManager = class {
         break;
       case "blur":
         this.#blur(interaction, null);
+        break;
+      case "mute":
+        this.#mute(interaction, null);
         break;
       default:
         console.log("Button click id: "+interaction.customId)
@@ -417,6 +465,13 @@ module.exports.CommandManager = class {
             this.#blur(interaction, state === 'auto' ? 'auto' : state === 'on');
           }
           break;
+        case "mute":
+          await interaction.reply({ content: "Mute: "+interaction.options.getString('state'), ephemeral: true });
+          {
+            const state = interaction.options.getString('state')
+            this.#mute(interaction, state === 'auto' ? 'auto' : state === 'on');
+          }
+          break;
         case "target_volume":
           let db_target = interaction.options.getNumber('db')
           if (db_target > 0) {
@@ -432,23 +487,23 @@ module.exports.CommandManager = class {
               interaction.reply("Requested target greater than 0 dB. Ignoring...");
             } else {
               this.obs.setPreviewSourceVolume(db_prev)?.catch(logFailure)
-              interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)`)
+              interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)${this.#mutedNote()}`)
             }
             break;
           case "mute_preview": {
             const muted = interaction.options.getBoolean('muted')
             if (muted) {
               const result = await this.obs.mutePreviewSource()
-              interaction.reply(result ? `Preview source ${result.sourceName} set to -inf` : 'No preview source')
+              interaction.reply(result ? `Preview source ${result.sourceName} set to -inf${this.#mutedNote()}` : 'No preview source')
             } else {
               const result = await this.obs.unmutePreviewSource()
               if (!result) {
                 interaction.reply('No preview source')
               } else {
                 const mute = result.muteCleared ? ' (OBS mute cleared)' : ''
-                interaction.reply(result.movedTo === null
+                interaction.reply((result.movedTo === null
                   ? `Preview source ${result.sourceName} already at ${result.currentDB.toFixed(1)} dB${mute}`
-                  : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`)
+                  : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`) + this.#mutedNote())
               }
             }
             break

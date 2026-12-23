@@ -676,7 +676,8 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       }
       fake.emitEvent('CurrentProgramSceneChanged', { sceneName: 'Scene B' })
       fake.emitEvent('CurrentPreviewSceneChanged', { sceneName: 'Scene A' })
-      await waitFor(() => held >= 15, { message: 'requests in flight' })
+      // Fader writes to one source go one at a time, so not every volume press is in flight at once.
+      await waitFor(() => held >= 13, { message: 'requests in flight' })
       fake.dropClients()
       // Dropped again while the on-connect fetch is waiting.
       const before = held

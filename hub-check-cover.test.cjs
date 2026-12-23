@@ -36,12 +36,21 @@ function hub(ended = 0) {
 
 async function run(fake, options = {}) {
   const lines = []
-  const result = await runCheck(fake, { env: { HUB_CHECK_POLL_SECS: '0.05' }, log: (l) => lines.push(l), ...options })
+  const result = await runCheck(fake, {
+    env: { HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' },
+    log: (l) => lines.push(l),
+    ...options,
+  })
   return { result, lines }
 }
+const INITIAL_FADERS = { 'RTMP 1': [-6, false], 'RTMP 2': [-12, false], 'REC 1': [-20, false] }
 const untouched = (f) => {
   assert.ok(Object.values(f.filters).every((v) => Object.keys(v).length === 0), JSON.stringify(f.filters))
   assert.ok(f.scenes['RTMP All'].every((i) => i.sceneItemEnabled), 'RTMP All items restored')
+  for (const [name, [volumeDb, muted]] of Object.entries(INITIAL_FADERS)) {
+    assert.equal(f.inputs[name].volumeDb, volumeDb, `${name} fader restored`)
+    assert.equal(f.inputs[name].muted, muted, `${name} OBS mute restored`)
+  }
   assert.equal(f.program, 'Scene A')
   assert.equal(f.preview, 'Scene B')
 }
@@ -50,7 +59,7 @@ test('a good hub passes every step and nothing is left behind', async () => {
   const fake = hub()
   const { result, lines } = await run(fake)
   assert.equal(result.passed, true, lines.join('\n'))
-  assert.equal(lines.at(-1), 'RESULT: PASS (20/20 steps)')
+  assert.equal(lines.at(-1), 'RESULT: PASS (24/24 steps)')
   assert.match(line(lines, 'RTMP All scene items restored'), /^PASS /)
   untouched(fake)
 })
@@ -252,8 +261,12 @@ test('an interruption in the middle of a scene step: detached first, then scenes
   untouched(fake)
   assert.equal(listenersAtRestore, 0)
   const writes = fake.log.slice(at).map(([r]) => r).filter((r) => !r.startsWith('Get'))
-  assert.equal(writes[0], 'SetCurrentProgramScene', writes.join())
-  assert.ok(writes.slice(1).every((r) => r === 'RemoveSourceFilter' || r === 'SetSceneItemEnabled'), writes.join())
+  const restoreAt = writes.indexOf('SetCurrentProgramScene')
+  assert.ok(restoreAt >= 0, writes.join())
+  const restoreWrites = writes.slice(restoreAt)
+  assert.equal(restoreWrites[0], 'SetCurrentProgramScene', writes.join())
+  assert.ok(restoreWrites.slice(1).every((r) =>
+    r === 'RemoveSourceFilter' || r === 'SetSceneItemEnabled' || r === 'SetInputVolume' || r === 'SetInputMute'), writes.join())
 })
 
 test('the manager reconnect timer does not fire while a slow restore runs after a drop', { timeout: 60000 }, async () => {
@@ -261,7 +274,7 @@ test('the manager reconnect timer does not fire while a slow restore runs after 
   server.obs.filters = {}
   await server.start()
   const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3', HUB_CHECK_REQUEST_TIMEOUT_MS: '10000' } })
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3', HUB_CHECK_REQUEST_TIMEOUT_MS: '10000', HUB_CHECK_MUTE_AFTER_SECS: '0.5' } })
   let out = ''
   child.stdout.on('data', (d) => { out += d })
   const call = server.obs.call.bind(server.obs)
@@ -296,7 +309,7 @@ test('a dropped connection while twoPolls waits longer than the reconnect interv
   server.obs.filters = {}
   await server.start()
   const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3' } })
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '3', HUB_CHECK_MUTE_AFTER_SECS: '0.5' } })
   let out = ''
   child.stdout.on('data', (d) => { out += d })
   const call = server.obs.call.bind(server.obs)
@@ -333,7 +346,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     const before = states()
     await server.start()
     const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-      { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05' } })
+      { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' } })
     let out = ''
     child.stdout.on('data', (d) => { out += d })
     const call = server.obs.call.bind(server.obs)
@@ -378,7 +391,7 @@ test('a lost connection after the RTMP All items changed restores them and exits
       }
       return result
     }
-  }, { HUB_CHECK_POLL_SECS: '0.05' })
+  }, { HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' })
   assert.equal(code, 1, out)
   assert.match(out, /RESULT: FAIL/)
   assert.ok(server.obs.scenes['RTMP All'].every((i) => i.sceneItemEnabled), 'RTMP All items restored')
@@ -395,11 +408,40 @@ test('a connection lost during the RTMP All item restore reconnects once and res
       }
       return result
     }
-  }, { HUB_CHECK_POLL_SECS: '0.05' })
+  }, { HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' })
   assert.equal(code, 0, out)
   assert.match(out, /RESULT: PASS/)
   assert.ok(server.obs.scenes['RTMP All'].every((i) => i.sceneItemEnabled), 'RTMP All items restored')
   assert.ok(server.identifyCount >= 2, `identifyCount ${server.identifyCount}`)
+})
+
+test('a lost connection while muted restores every fader and exits 1', { timeout: 60000 }, async () => {
+  const server = new FakeObsServer()
+  server.obs.filters = {}
+  await server.start()
+  const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.05' } })
+  let out = ''
+  child.stdout.on('data', (d) => { out += d })
+  const call = server.obs.call.bind(server.obs)
+  let dropped = false
+  server.obs.call = async (req, data) => {
+    const result = await call(req, data)
+    if (!dropped && req === 'SetInputVolume' && data.inputVolumeMul === 0) {
+      dropped = true
+      setImmediate(() => server.dropClients())
+    }
+    return result
+  }
+  try {
+    const code = await new Promise((resolve) => child.on('close', resolve))
+    assert.equal(code, 1, out)
+    assert.match(out, /RESULT: FAIL/)
+    untouched(server.obs)
+  } finally {
+    child.kill('SIGKILL')
+    await server.stop()
+  }
 })
 
 test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 60000 }, async () => {
@@ -407,7 +449,7 @@ test('a lost connection reconnects once, restores OBS and exits 1', { timeout: 6
   server.obs.filters = {}
   await server.start()
   const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05' } })
+    { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' } })
   let out = ''
   child.stdout.on('data', (d) => { out += d })
   const call = server.obs.call.bind(server.obs)
@@ -440,7 +482,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     server.obs.filters = {}
     await server.start()
     const child = spawn(process.execPath, [path.join(__dirname, 'hub-check-cover.cjs')],
-      { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05' } })
+      { env: { PATH: process.env.PATH, OBS_HUB_WS_ADDRESS: server.url, HUB_CHECK_POLL_SECS: '0.05', HUB_CHECK_MUTE_AFTER_SECS: '0.5' } })
     let out = ''
     child.stdout.on('data', (d) => { out += d })
     const call = server.obs.call.bind(server.obs)
