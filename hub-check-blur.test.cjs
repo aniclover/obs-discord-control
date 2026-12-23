@@ -443,6 +443,9 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     let killed = false
     server.obs.call = async (req, data) => {
       const result = await call(req, data)
+      if (req === 'TriggerStudioModeTransition') {
+        setTimeout(() => server.emitEvent('SceneTransitionEnded', {}), 300)
+      }
       if (!killed && req === 'SetSourceFilterEnabled' && data.filterName === 'Blur' && data.filterEnabled === true) {
         killed = true
         setTimeout(() => child.kill(sig), 50)

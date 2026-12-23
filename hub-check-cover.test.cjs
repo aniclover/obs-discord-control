@@ -266,7 +266,8 @@ test('an interruption in the middle of a scene step: detached first, then scenes
   const restoreWrites = writes.slice(restoreAt)
   assert.equal(restoreWrites[0], 'SetCurrentProgramScene', writes.join())
   assert.ok(restoreWrites.slice(1).every((r) =>
-    r === 'RemoveSourceFilter' || r === 'SetSceneItemEnabled' || r === 'SetInputVolume' || r === 'SetInputMute'), writes.join())
+    r === 'SetCurrentPreviewScene' || r === 'RemoveSourceFilter' || r === 'SetSceneItemEnabled' ||
+    r === 'SetInputVolume' || r === 'SetInputMute'), writes.join())
 })
 
 test('the manager reconnect timer does not fire while a slow restore runs after a drop', { timeout: 60000 }, async () => {
@@ -387,7 +388,7 @@ test('a lost connection after the RTMP All items changed restores them and exits
       const result = await call(req, data)
       if (!dropped && req === 'TriggerStudioModeTransition') {
         dropped = true
-        setImmediate(() => server.dropClients())
+        setTimeout(() => server.dropClients(), 100)
       }
       return result
     }
@@ -488,7 +489,11 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     const call = server.obs.call.bind(server.obs)
     server.obs.call = async (req, data) => {
       const result = await call(req, data)
-      if (req === 'TriggerStudioModeTransition') setTimeout(() => child.kill(sig), 100) // no ended event: it is waiting
+      if (req === 'TriggerStudioModeTransition') {
+        // The signal lands while the check waits for the end event; OBS ends the transition after it.
+        setTimeout(() => child.kill(sig), 100)
+        setTimeout(() => server.emitEvent('SceneTransitionEnded', {}), 300)
+      }
       return result
     }
     try {

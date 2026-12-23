@@ -1816,7 +1816,11 @@ module.exports.ObsManager = class {
       this.#unloaded = true
       this.#reconnectInterval = setInterval(() => { this.#connectOBS() }, this.#reconnectIntervalMs)
     }
-    
+    this.#priorityUpdateCallback = priorityUpdateFunc
+    this.#attachClient()
+  }
+
+  #attachClient() {
     // this.obs.on('ConnectionOpened', () => { this.#onOBSConnected() })
     this.obs.on('ConnectionClosed', () => { this.#onOBSDisconnected() })
     this.obs.on('CurrentProgramSceneChanged', async (data) => {
@@ -1885,8 +1889,6 @@ module.exports.ObsManager = class {
     // this.obs.on('error', err => {
     //   this.#onOBSError(err)
     // })
-
-    this.#priorityUpdateCallback = priorityUpdateFunc
   }
 
   #priorityUpdate() {
@@ -2187,6 +2189,14 @@ module.exports.ObsManager = class {
     }
     this.#priorityUpdate();
     this.refreshTimetable();
+  }
+
+  /**
+   * Run setup over a client that is already connected. Used by hub checks, whose shared client is opened
+   * and guarded before the manager exists; production connects through the reconnect timer.
+   */
+  async connectNow() {
+    await this.#onOBSConnected()
   }
 
   /** Stops reconnecting and disconnects. Used by tests; the bot itself never calls it. */

@@ -36,13 +36,13 @@ Environment:
 OBS_HUB_WS_ADDRESS=ws://<obs-host>:4455 OBS_HUB_WS_PASSWORD=... node hub-check.cjs
 ```
 
-OBS must be in Studio Mode with a media source in both program and preview, and program and preview must be different scenes: with the same scene on both sides the check refuses (`FAIL  precondition: ...`, exit `1`) before changing anything. The check plays media, moves faders and clears OBS mute. It records every fader, mute, media state and "RTMP All" scene item before touching it and restores them all at the end, one source at a time, keeping going when one restore fails. It never starts a stream and needs no Discord token.
+OBS must be in Studio Mode with a media source in both program and preview, and program and preview must be different scenes: with the same scene on both sides the check refuses (`FAIL  precondition: ...`, exit `1`) before changing anything. The check plays media, moves faders and clears OBS mute. It records every fader, mute, media state, `Blur` filter state and "RTMP All" scene item before touching it and restores them all on every exit — normal end, a failed step, Ctrl-C (`SIGINT`), `SIGTERM`, or a lost obs-websocket connection (it reconnects once) — one source at a time, keeping going when one restore fails. It uses temporary blur and mute state files, so the bot's own `blur-state.json` and `mute-state.json` are never overwritten. It never starts a stream and needs no Discord token.
 
 Meters: it reads the `InputVolumeMeters` event and takes index 1 of each channel's `[magnitude, peak, inputPeak]` — the peak after the fader, which is what monitoring follows. Index 2 is measured before the fader. A meter counts as a level above -70 dBFS; below that is silence. A -80 dB fader measured about -62 dBFS in the mix (#4), so that leak fails the silence steps.
 
 It prints one `PASS`/`FAIL` line per step and exits `1` if any step fails:
 
-1. connect over obs-websocket and take the "RTMP All" scene-item snapshot (before `ObsManager` exists, because it writes those items on connect);
+1. connect over obs-websocket, take the "RTMP All" scene-item snapshot and record the `Blur` filter states (before `ObsManager` exists, because it writes those items and switches those filters on connect);
 2. `ObsManager` loads program and preview;
 3. OBS is in Studio Mode;
 4. the program source is audible and `Master` reads a level;
@@ -50,12 +50,13 @@ It prints one `PASS`/`FAIL` line per step and exits `1` if any step fails:
 6. the outgoing source's fader is -inf (obs-websocket reports -100 dB) and its OBS mute is off;
 7. the new program source is heard and `Master` carries no other media source;
 8. silencing the new program source takes `Master` to -inf;
-9. the original program and preview scenes are restored with one studio transition, no crossfade;
-10. every fader and mute the check touched is restored;
-11. media playback is restored;
-12. the "RTMP All" scene items are restored to the step 1 snapshot.
+9. the original program and preview scenes are restored by name after OBS's transition-ended event and transition cursor reaches 1.0 (the restore never triggers a studio transition); if the wait runs out, the step fails and names the scenes to set by hand;
+10. the `Blur` filters the manager switched off are restored to the step 1 state;
+11. every fader and mute the check touched is restored;
+12. media playback is restored;
+13. the "RTMP All" scene items are restored to the step 1 snapshot.
 
-A restore that fails is printed as `FAIL` and the run exits `1`.
+A restore that fails is printed as `FAIL` and the run exits `1`. The restore reads OBS back after writing: every `Blur` filter, "RTMP All" item and fader still changed is named in the `FAIL` detail and again under `still changed in OBS`. The scene restore waits for any running transition (its transition-ended event, then the cursor; a scene override does not follow the selected transition's cursor), sets the program only when it differs, waits for that transition, then sets the preview and reads both back; if a wait runs out it prints the program and preview to set by hand. If the connection dropped while a transition was running and its end event was missed, the restore gives the cursor 20 s and then decides from the cursor instead of failing the scenes as still running. Ctrl-C and `SIGTERM` print `stopping and restoring OBS, please wait`, then restore before exiting. The restore code is shared with the blur and cover checks (`hub-check-restore.cjs`).
 
 ## Blur
 
@@ -90,7 +91,7 @@ The status box shows `Mute: on (auto)` only once every held source and every med
 
 Drives `ObsManager`'s blur switch against a real OBS over obs-websocket and reads the result back, including a scene screenshot (issue #10). It needs the hub, so it is not part of `npm test`. No Discord token, no `config.yaml`, no stream, no recording.
 
-Environment: `OBS_HUB_WS_ADDRESS` (required, for example `ws://<obs-host>:4455`), `OBS_HUB_WS_PASSWORD` (optional). Optional tuning: `HUB_CHECK_DSK_SCENES` (comma list of downstream-keyer scenes; default every scene named `DSK ...`), `HUB_CHECK_BLUR_RATIO` (default `0.5`), `HUB_CHECK_RESTORE_TOLERANCE` (default `0.25`), `HUB_CHECK_REQUEST_TIMEOUT_MS` (default `5000`; a non-positive value uses the default). Every obs-websocket request the check sends, and the connect and reconnect handshake, has this time limit; a timeout is treated as a lost connection (reconnect once, restore, else list what is still changed). A change whose request timed out may still land in OBS, so the restore tries its undo blindly and prints it as FAIL with `may still take effect: check it`. Ctrl-C can take three time limits (about 15 s by default) before the restore is done.
+Environment: `OBS_HUB_WS_ADDRESS` (required, for example `ws://<obs-host>:4455`), `OBS_HUB_WS_PASSWORD` (optional). Optional tuning: `HUB_CHECK_DSK_SCENES` (comma list of downstream-keyer scenes; default every scene named `DSK ...`), `HUB_CHECK_BLUR_RATIO` (default `0.5`), `HUB_CHECK_RESTORE_TOLERANCE` (default `0.25`), `HUB_CHECK_REQUEST_TIMEOUT_MS` (default `5000`; a non-positive value uses the default). Every obs-websocket request the check sends, and the connect and reconnect handshake, has this time limit; a timeout is treated as a lost connection (reconnect once, restore, else list what is still changed). A change whose request timed out may still land in OBS, so the restore tries its undo blindly (the scenes are only rewritten when they differ) and prints it as FAIL with `may still take effect: check it`. Ctrl-C waits for any running OBS transition before restoring, so it can take longer than the request time limit.
 
 ```
 OBS_HUB_WS_ADDRESS=ws://<obs-host>:4455 OBS_HUB_WS_PASSWORD=... node hub-check-blur.cjs

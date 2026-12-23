@@ -118,12 +118,19 @@ class FakeObs extends EventEmitter {
         return { sceneItems: structuredClone(items) }
       }
       case 'GetSceneList': return { scenes: Object.keys(this.scenes).map(sceneName => ({ sceneName })) }
+      case 'GetStudioModeEnabled': return { studioModeEnabled: this.studioMode }
+      case 'GetInputList': return {
+        inputs: Object.keys(this.inputs).map((inputName) => ({
+          inputName, inputKind: inputName === 'Master' ? 'wasapi_output_capture' : 'ffmpeg_source'
+        }))
+      }
       case 'GetGroupList': return { groups: Object.keys(this.groups) }
       case 'GetVideoSettings': return {
         baseWidth: this.video.baseWidth, baseHeight: this.video.baseHeight,
         outputWidth: this.video.baseWidth, outputHeight: this.video.baseHeight,
         fpsNumerator: 60, fpsDenominator: 1
       }
+      case 'GetCurrentSceneTransitionCursor': return { transitionCursor: 1 }
       case 'GetCurrentProgramScene': return { currentProgramSceneName: this.program }
       case 'GetCurrentPreviewScene':
         if (!this.studioMode) throw Object.assign(new Error('506 studio mode is not active'), { code: 506 })
@@ -177,6 +184,7 @@ class FakeObs extends EventEmitter {
         const next = {
           OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY: 'OBS_MEDIA_STATE_PLAYING',
           OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE: 'OBS_MEDIA_STATE_PAUSED',
+          OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP: 'OBS_MEDIA_STATE_STOPPED',
           OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART: 'OBS_MEDIA_STATE_PLAYING',
         }[data.mediaAction]
         if (!next) return {}

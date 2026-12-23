@@ -16,27 +16,17 @@ const { CoverWatcher } = require('./cover.cjs')
 const { FakeCover } = require('./fake-cover.cjs')
 const { addBlurFilters } = require('./hub-check-filters.cjs')
 const {
-  snapshotFilters, snapshotSceneItems, listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil,
-  boundsProblems, blurChainProblems, detailKept, gate, waitFor, restoreAfterRun, failDetail, main, envNumber,
-  BLUR_RATIO, RESTORE_TOLERANCE, DETAIL_KEEP
+  snapshotFilters, listMediaSources, enabledBlurSources, currentScenes, measureScene, measureUntil,
+  boundsProblems, blurChainProblems, detailKept, main, BLUR_RATIO, RESTORE_TOLERANCE, DETAIL_KEEP
 } = require('./hub-check-blur.cjs')
-
-const RTMP_ALL_SCENE = 'RTMP All'
+const {
+  RTMP_ALL_SCENE, snapshotSceneItems, snapshotAudio, gate, waitFor, restoreAfterRun, failDetail, envNumber
+} = require('./hub-check-restore.cjs')
 const SWITCH_DEADLINE_MS = 15000 // #9: the cover switches within 15 s
 const MIN_SHARPNESS = 1
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
-
-async function snapshotAudio(client, sources) {
-  const out = []
-  for (const inputName of sources) {
-    const volume = await client.call('GetInputVolume', { inputName })
-    const { inputMuted } = await client.call('GetInputMute', { inputName })
-    out.push({ inputName, volumeDb: volume.inputVolumeDb, volumeMul: volume.inputVolumeMul, muted: inputMuted })
-  }
-  return out
-}
 
 // client: a connected obs-websocket client (or a fake). Returns { checks: [{name, ok, detail}], passed }.
 // signal: aborting it stops the check, which then restores like after any other end.
