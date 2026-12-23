@@ -139,14 +139,18 @@ function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEO
   let closed = null
   let reconnectTried = false
   let transitionActive = false
+  // A transition was running when the connection dropped: its end event can be missed while disconnected,
+  // so after 20 s of silence the cursor check decides instead of failing the scenes as still running.
+  let carried = false
   let transitionEvents = 0
   const waiters = new Set()
   const timedOut = []
-  client.on?.('SceneTransitionStarted', () => { transitionActive = true; transitionEvents++ })
-  client.on?.('SceneTransitionEnded', () => { transitionActive = false; transitionEvents++ })
+  client.on?.('SceneTransitionStarted', () => { carried = false; transitionActive = true; transitionEvents++ })
+  client.on?.('SceneTransitionEnded', () => { carried = false; transitionActive = false; transitionEvents++ })
   const lose = (message, timedOutLoss = false) => {
     if (closed) return
     closed = Object.assign(new Error(message), { connectionLost: true })
+    carried = transitionActive
     for (const waiter of waiters) {
       if (timedOutLoss && waiter.write) timedOut.push(waiter.write)
       waiter.reject(closed)
@@ -206,7 +210,12 @@ function connectionClient(client, { reconnect, onLost, timeoutMs = REQUEST_TIMEO
       }
       const onEnd = () => finish(true)
       const onClosed = () => finish(false)
-      const timer = setTimeout(() => { transitionActive = false; finish(false) }, timeoutMs)
+      const missed = carried
+      const timer = setTimeout(() => {
+        transitionActive = false
+        carried = false
+        finish(missed)
+      }, missed ? Math.min(20000, timeoutMs) : timeoutMs)
       client.on?.('SceneTransitionEnded', onEnd)
       client.on?.('ConnectionClosed', onClosed)
     })

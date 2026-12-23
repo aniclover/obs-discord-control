@@ -311,6 +311,60 @@ test('a real manager waits out a long override transition after SIGINT', { timeo
   })
 })
 
+test('a real manager restores after a drop during a transition that ends before the reconnect', { timeout: 60000 }, async () => {
+  await withRun({ transitionMs: 600 }, async ({ server, snapshot, cwd, waitForIdle }) => {
+    const before = snapshot()
+    const { code, out } = await runChild(server, {
+      cwd,
+      env: { CHECK_XF: '0.05', CHECK_VD: '0' },
+      setup(child, srv) {
+        let dropped = false
+        const call = srv.obs.call.bind(srv.obs)
+        srv.obs.call = async (req, data) => {
+          const result = await call(req, data)
+          if (!dropped && req === 'TriggerStudioModeTransition') {
+            dropped = true
+            setTimeout(() => { srv.helloDelayMs = 800; srv.dropClients() }, 100)
+          }
+          return result
+        }
+      }
+    })
+    await waitForIdle()
+    assert.equal(code, 1, out)
+    assert.match(out, /RESULT: FAIL/)
+    assert.match(out, /PASS  program and preview scenes restored/)
+    assert.deepEqual(snapshot(), before)
+  })
+})
+
+test('a real manager restores after a drop during its own scene transition without a false FAIL', { timeout: 60000 }, async () => {
+  await withRun({ transitionMs: 600 }, async ({ server, snapshot, cwd, waitForIdle }) => {
+    const before = snapshot()
+    const { code, out } = await runChild(server, {
+      cwd,
+      env: { CHECK_XF: '0.05', CHECK_VD: '0' },
+      setup(child, srv) {
+        let dropped = false
+        const call = srv.obs.call.bind(srv.obs)
+        srv.obs.call = async (req, data) => {
+          const result = await call(req, data)
+          if (!dropped && req === 'SetCurrentProgramScene') {
+            dropped = true
+            setTimeout(() => { srv.helloDelayMs = 800; srv.dropClients() }, 100)
+          }
+          return result
+        }
+      }
+    })
+    await waitForIdle()
+    assert.equal(code, 0, out)
+    assert.match(out, /RESULT: PASS/)
+    assert.match(out, /PASS  program and preview scenes restored/)
+    assert.deepEqual(snapshot(), before)
+  })
+})
+
 test('a real manager waits for an in-flight transition trigger before restoring', { timeout: 30000 }, async () => {
   await withRun({}, async ({ server, snapshot, cwd }) => {
     const before = snapshot()
