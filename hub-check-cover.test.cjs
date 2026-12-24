@@ -570,3 +570,24 @@ test('SIGINT ends a frozen initial connect', { timeout: 60000 }, () => assertFro
 test('a create that takes effect after the limit is named may still take effect', { timeout: 60000 }, () => assertLateCreate('hub-check-cover.cjs'))
 
 test('a transition that takes effect after the limit is named may still take effect', { timeout: 60000 }, () => assertLateTransition('hub-check-cover.cjs'))
+
+// #57: a Stinger ends seconds after the program has changed. The times here are scaled down.
+test('a transition that ends well after the blur has been read still passes', async () => {
+  const fake = hub(1500)
+  const { result, lines } = await run(fake, { deadlineMs: 5000 })
+  assert.equal(result.passed, true, lines.join('\n'))
+  untouched(fake)
+})
+
+test('a bot that switches the blur on at the end of the transition fails that scene step', async () => {
+  const fake = hub(50)
+  let ends = 0
+  // The second transition is the one the blur must stay off across.
+  fake.on('SceneTransitionEnded', () => {
+    if (++ends === 2) setTimeout(() => { fake.filters['RTMP 1'].Blur = true }, 300)
+  })
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false, lines.join('\n'))
+  assert.match(line(lines, '/obs blur state:off holds across a scene change'), /^FAIL .*blur \[\] -> \[RTMP 1\]/)
+  untouched(fake)
+})

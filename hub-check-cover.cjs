@@ -24,6 +24,7 @@ const {
 } = require('./hub-check-restore.cjs')
 const SWITCH_DEADLINE_MS = 15000 // #9: the cover switches within 15 s
 const NO_MUTE_WAIT_MS = 21000 // longer than the old 20 s mute wait
+const AFTER_TRANSITION_MS = 1000 // the bot switches when the transition ends: give it this long, then look
 const MIN_SHARPNESS = 1
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -225,11 +226,16 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
       await bot.send('SetCurrentPreviewScene', { sceneName: scene })
       await bot.send('TriggerStudioModeTransition')
       const changed = from !== scene && await waitFor(() => programIs(scene), deadlineMs, signal)
-      const followed = changed && same(was, before) && await reaches(after)
+      // The bot decides when the transition ends, seconds after the program has changed for a Stinger. A blur that
+      // is as expected before then proves nothing.
+      const over = changed && await waitFor(() => ended > endedBefore, Math.max(0, start + deadlineMs - Date.now()), signal)
+      let followed = changed && same(was, before) && await reaches(after)
       const ms = Date.now() - start
-      // The event can trail the filters by a moment; it is reported, and the blur is what passes or fails.
-      await waitFor(() => ended > endedBefore, followed ? 1000 : 0, signal)
-      check(name, followed && ended > endedBefore,
+      if (over && followed) {
+        await sleep(AFTER_TRANSITION_MS)
+        followed = same(await blurred(), after)
+      }
+      check(name, followed && over,
         `${ms} ms, program "${from}" -> "${(await currentScenes(client)).program}", blur [${was.join(', ')}] -> ` +
         `[${(await blurred()).join(', ')}], expected [${before.join(', ')}] -> [${after.join(', ')}]` +
         (ended > endedBefore ? '' : ', no SceneTransitionEnded from OBS'))

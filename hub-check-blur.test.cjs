@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { FakeObsServer } = require('./test/fakes/obs-server.cjs')
-const { runCheck, sharpness, decodePng } = require('./hub-check-blur.cjs')
+const { runCheck, sharpness, decodePng, studioTransition } = require('./hub-check-blur.cjs')
 const { FakeObs, SRC, encodePng, encodeRgbaPng, SHARP_PNG, SOFT_PNG } = require('./fake-obs.cjs')
 const {
   spawnCheck, assertSweep, assertSigintWhileUnanswered, assertFrozenConnect, assertFrozenConnectSigint,
@@ -784,4 +784,18 @@ test('an unrelated filter that appears during the check is not removed', async (
   assert.equal(fake.filters['RTMP 1'].Blur, undefined)
   assert.equal(fake.filters['RTMP 1']['Blur helper (keep on)'], undefined)
   assert.equal(result.passed, true, lines.join('\n'))
+})
+
+test('#57: the Studio Mode transition is given a long Stinger to end', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const fake = new FakeObs()
+  let done = false, failed = null
+  const run = studioTransition(fake, 'Scene A').then(() => { done = true }, (err) => { failed = err })
+  for (let i = 0; i < 10; i++) await new Promise(setImmediate)
+  t.mock.timers.tick(9000)
+  for (let i = 0; i < 10; i++) await new Promise(setImmediate)
+  assert.equal(failed, null)
+  fake.emit('SceneTransitionEnded', {})
+  await run
+  assert.equal(done, true)
 })

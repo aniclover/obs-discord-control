@@ -21,7 +21,7 @@ const {
 } = require('./hub-check-restore.cjs')
 
 const BLUR_DEADLINE_MS = 2000
-const TRANSITION_DEADLINE_MS = 5000
+const TRANSITION_DEADLINE_MS = 15000 // a Stinger can take 5 s (#57)
 const SHOT_WIDTH = 480
 const SHOT_HEIGHT = 270
 const SHOT_FRAMES = 3
