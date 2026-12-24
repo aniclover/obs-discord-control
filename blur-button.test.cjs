@@ -278,7 +278,7 @@ test('a failed press leaves the holder as it was', async (t) => {
   assert.equal(m.blurSource, 'auto')
 })
 
-test('the status box and the command reply name the holder', async (t) => {
+test('the status box and the command reply name the holder, and the button posts nothing', async (t) => {
   const { m } = await setup(t)
   const channel = new FakeChannel()
   const commands = new CommandManager({ get: () => undefined }, m, { streamListMsg: 'none' }, { statusIntervalMs: 3600_000 })
@@ -310,10 +310,10 @@ test('the status box and the command reply name the holder', async (t) => {
   assert.equal(posts().at(-1), `someone turned blur on. ${MANUAL}.`)
   assert.match(await status(), /\nBlur: `on` \*\*MANUAL: warnings are ignored, \/obs blur state:auto to end\*\*\n/)
   await button()
-  assert.equal(posts().at(-1), `someone turned blur off. ${MANUAL}.`)
+  assert.match(await status(), /\nBlur: `off` \*\*MANUAL[^\n]*\n[^]*Last press: Blur off by someone, /)
   await command('auto')
   await button()
-  assert.equal(posts().at(-1), 'someone turned blur on.')
+  assert.match(await status(), /Last press: Blur on by someone, /)
   assert.equal(m.blurSource, 'button')
   assert.match(await status(), /\nBlur: `on \(button\)`/)
   await m.setCoverState(true)

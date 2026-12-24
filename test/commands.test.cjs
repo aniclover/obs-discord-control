@@ -237,39 +237,82 @@ describe('CommandManager with discord.js stubbed', () => {
       })
     }
 
-    it('the Blur button toggles blur and posts who pressed it', async () => {
+    /** The status box's last edit, once it matches. */
+    const box = async (pattern) => {
+      const value = () => channel.messages[0].of('edit').at(-1).args[0].embeds[0].data.fields[1].value
+      await waitFor(() => pattern.test(value()), { message: `status box ${pattern}` })
+      return value()
+    }
+    const followUps = (click) => click.of('followUp').map((c) => c.args[0])
+
+    for (const [customId, name] of [['blur', 'Blur'], ['mute', 'Mute']]) {
+      it(`the ${name} button posts nothing and shows the press in the status box`, async () => {
+        await readyManager()
+        const sends = channel.of('send').length
+        const click = buttonInteraction(customId)
+        manager.interact(click)
+        await box(new RegExp(`\nLast press: ${name} on by Synthetic User, \\d\\d:\\d\\d(\n|$)`))
+        await settle()
+        assert.equal(channel.of('send').length, sends)
+        assert.deepEqual(followUps(click), [])
+      })
+
+      it(`a failing ${name} press is told to the presser only`, async () => {
+        await readyManager()
+        obs[`toggle${name}`] = async () => { throw new Error('synthetic OBS failure') }
+        const sends = channel.of('send').length
+        const click = buttonInteraction(customId)
+        manager.interact(click)
+        await waitFor(() => followUps(click).length === 1, { message: 'private failure' })
+        assert.deepEqual(followUps(click), [{ content: `${name}: the switch failed (${customId} is off): synthetic OBS failure`, ephemeral: true }])
+        assert.equal(channel.of('send').length, sends)
+      })
+    }
+
+    it('two quick presses leave the last one in the box, also when the first finishes last', async () => {
       await readyManager()
+      const release = []
+      obs.toggleBlur = () => new Promise((resolve) => release.push(resolve))
       const sends = channel.of('send').length
-      manager.interact(buttonInteraction('blur'))
-      await waitFor(() => channel.of('send').length === sends + 1, { message: 'blur post' })
-      assert.equal(channel.of('send').at(-1).args[0].content, 'Synthetic User turned blur on.')
+      const first = buttonInteraction('blur')
+      const second = buttonInteraction('blur')
+      second.member = { displayName: 'Second *User*' }
+      manager.interact(first)
+      manager.interact(second)
+      release[1]({ on: false, missing: [] })
+      await box(/Last press: Blur off by Second \\\*User\\\*, /)
+      release[0]({ on: true, missing: [] })
+      await settle()
+      await box(/Last press: Blur off by Second/)
+      assert.equal(channel.of('send').length, sends)
     })
 
-    it('a failing blur switch is reported in the channel', async () => {
+    it('a press while OBS is not connected is told to the presser and not shown as done', async () => {
       await readyManager()
-      obs.toggleBlur = async () => { throw new Error('synthetic OBS failure') }
-      const sends = channel.of('send').length
-      manager.interact(buttonInteraction('blur'))
-      await waitFor(() => channel.of('send').length === sends + 1, { message: 'failure post' })
-      assert.match(channel.of('send').at(-1).args[0].content, /tried to turn blur on\/off, but the switch failed \(blur is off\): synthetic OBS failure/)
+      obs.isConnected = false
+      const blur = buttonInteraction('blur')
+      const mute = buttonInteraction('mute')
+      manager.interact(blur)
+      manager.interact(mute)
+      await waitFor(() => followUps(blur).length === 1 && followUps(mute).length === 1, { message: 'private notes' })
+      assert.equal(followUps(blur)[0].content, 'Blur: OBS is not connected.')
+      assert.equal(followUps(mute)[0].content, 'Mute: OBS is not connected.')
+      assert.deepEqual(obs.calls, [])
     })
 
-    it('the Mute button toggles mute and posts who pressed it', async () => {
+    it('what a press could not do is told to the presser only', async () => {
       await readyManager()
+      obs.blurResult = { on: true, missing: ['RTMP 2', 'REC 1'] }
+      obs.muteUnconfirmed = true
       const sends = channel.of('send').length
-      manager.interact(buttonInteraction('mute'))
-      await waitFor(() => channel.of('send').length === sends + 1, { message: 'mute post' })
-      assert.deepEqual(obs.calls, [['toggleMute']])
-      assert.equal(channel.of('send').at(-1).args[0].content, 'Synthetic User turned mute on.')
-    })
-
-    it('a failing mute switch is reported in the channel', async () => {
-      await readyManager()
-      obs.toggleMute = async () => { throw new Error('synthetic OBS failure') }
-      const sends = channel.of('send').length
-      manager.interact(buttonInteraction('mute'))
-      await waitFor(() => channel.of('send').length === sends + 1, { message: 'failure post' })
-      assert.match(channel.of('send').at(-1).args[0].content, /tried to turn mute on\/off, but the switch failed \(mute is off\): synthetic OBS failure/)
+      const blur = buttonInteraction('blur')
+      const mute = buttonInteraction('mute')
+      manager.interact(blur)
+      manager.interact(mute)
+      await waitFor(() => followUps(blur).length === 1 && followUps(mute).length === 1, { message: 'private notes' })
+      assert.equal(followUps(blur)[0].content, 'The scene collection lacks the Blur filter on: RTMP 2, REC 1.')
+      assert.equal(followUps(mute)[0].content, 'The faders are not confirmed yet: check the levels.')
+      assert.equal(channel.of('send').length, sends)
     })
 
     it('a button that did nothing tells the presser why, privately', async () => {

@@ -1,6 +1,6 @@
 
 const { ObsManager } = require('./obs.cjs');
-const { REST, Routes, Interaction, Channel, Message, EmbedBuilder, ActionRowBuilder, ButtonBuilder, StringSelectMenuBuilder, StringSelectMenuInteraction, SlashCommandBuilder } = require('discord.js');
+const { REST, Routes, Interaction, Channel, Message, EmbedBuilder, ActionRowBuilder, ButtonBuilder, StringSelectMenuBuilder, StringSelectMenuInteraction, SlashCommandBuilder, escapeMarkdown } = require('discord.js');
 
 const commands = [
   new SlashCommandBuilder()
@@ -208,6 +208,8 @@ module.exports.CommandManager = class {
 
   #ready = false;
   #statusInterval = null;
+  #presses = 0;
+  #lastPress = null; // {n, line}: the newest Blur or Mute button press that did something
   
   async #updateStatusTick() {
     if (this.#ready && this.message && this.message.editable) {
@@ -255,7 +257,7 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.#lastPress ? `\nLast press: ${this.#lastPress.line}` : ''}${timetableLine}` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
@@ -314,46 +316,79 @@ module.exports.CommandManager = class {
     return this.channel.send({ content: text, allowedMentions: { parse: [] } })
   }
 
+  /** A button press, numbered so that an older one finishing late does not replace a newer one in the box. */
+  #startPress(interaction) {
+    const time = new Date().toLocaleTimeString('sv', {hour: '2-digit', minute: '2-digit'})
+    return {n: ++this.#presses, by: `by ${escapeMarkdown(this.#who(interaction))}, ${time}`}
+  }
+
+  /** A press posts nothing: a new message would move the buttons away from the next press. */
+  #showPress(press, what) {
+    if (this.#lastPress?.n > press.n) return
+    this.#lastPress = {n: press.n, line: `${what} ${press.by}`}
+    this.#updateStatusTick()
+  }
+
   /**
    * The Blur button (on === null: toggle) and /obs blur (on: true | false | 'auto'). Only the command makes the
-   * blur manual. Posts who did it in the control channel.
+   * blur manual. The command posts who did it in the control channel; the button shows it in the status box and
+   * resolves to what only the presser is to be told, if anything.
    */
   async #blur(interaction, on) {
+    const press = on === null ? this.#startPress(interaction) : null
+    if (press && !this.obs.isConnected) return 'Blur: OBS is not connected.'
     try {
       let result
       if (on === 'auto') result = await this.obs.releaseBlurHold()
-      else result = on === null ? await this.obs.toggleBlur() : await this.obs.setBlur(on, 'command')
+      else result = press ? await this.obs.toggleBlur() : await this.obs.setBlur(on, 'command')
+      const missing = result?.missing?.length > 0
+        ? `The scene collection lacks the Blur filter on: ${result.missing.join(', ')}.` : null
+      if (press) {
+        this.#showPress(press, `Blur ${result.on ? 'on' : 'off'}`)
+        return missing
+      }
       let text = on === 'auto'
         ? `${this.#who(interaction)} set blur to auto (now ${this.obs.blurOn ? 'on' : 'off'}).`
         : `${this.#who(interaction)} turned blur ${result.on ? 'on' : 'off'}.`
       if (on !== 'auto' && isManualBlur(this.obs.blurSource)) text += ` ${MANUAL_BLUR}.`
-      if (result?.missing?.length > 0) {
-        text += ` The scene collection lacks the Blur filter on: ${result.missing.join(', ')}.`
-      }
+      if (missing) text += ` ${missing}`
       await this.#post(text)
     } catch (err) {
       console.log('Blur failed: '+err)
-      await this.#post(`${this.#who(interaction)} tried to turn blur ${on === null ? 'on/off' : on === 'auto' ? 'auto' : on ? 'on' : 'off'}, but the switch failed (blur is ${this.obs.blurOn ? 'on' : 'off'}): ${err.message}`).catch(() => {})
+      const failed = `the switch failed (blur is ${this.obs.blurOn ? 'on' : 'off'}): ${err.message}`
+      if (press) return `Blur: ${failed}`
+      await this.#post(`${this.#who(interaction)} tried to turn blur ${on === 'auto' ? 'auto' : on ? 'on' : 'off'}, but ${failed}`).catch(() => {})
     }
+    return null
   }
 
   /**
-   * Shared by the Mute button (on === null: toggle) and /obs mute (on: true | false | 'auto').
-   * Posts who did it in the control channel.
+   * The Mute button (on === null: toggle) and /obs mute (on: true | false | 'auto'). As #blur.
    */
   async #mute(interaction, on) {
+    const press = on === null ? this.#startPress(interaction) : null
+    if (press && !this.obs.isConnected) return 'Mute: OBS is not connected.'
     try {
       let result
       if (on === 'auto') result = await this.obs.releaseMuteHold()
-      else result = on === null ? await this.obs.toggleMute() : await this.obs.setMute(on)
+      else result = press ? await this.obs.toggleMute() : await this.obs.setMute(on)
+      const unconfirmed = this.obs.muteUnconfirmed ? 'The faders are not confirmed yet: check the levels.' : null
+      const state = (result?.on ?? this.obs.muteOn) ? 'on' : 'off'
+      if (press) {
+        this.#showPress(press, `Mute ${state}`)
+        return unconfirmed
+      }
       const text = on === 'auto'
         ? `${this.#who(interaction)} set mute to auto (now ${this.obs.muteOn ? 'on' : 'off'}).`
-        : `${this.#who(interaction)} turned mute ${(result?.on ?? this.obs.muteOn) ? 'on' : 'off'}.`
-      await this.#post(this.obs.muteUnconfirmed ? `${text} The faders are not confirmed yet: check the levels.` : text)
+        : `${this.#who(interaction)} turned mute ${state}.`
+      await this.#post(unconfirmed ? `${text} ${unconfirmed}` : text)
     } catch (err) {
       console.log('Mute failed: '+err)
-      await this.#post(`${this.#who(interaction)} tried to turn mute ${on === null ? 'on/off' : on === 'auto' ? 'auto' : on ? 'on' : 'off'}, but the switch failed (mute is ${this.obs.muteOn ? 'on' : 'off'}): ${err.message}`).catch(() => {})
+      const failed = `the switch failed (mute is ${this.obs.muteOn ? 'on' : 'off'}): ${err.message}`
+      if (press) return `Mute: ${failed}`
+      await this.#post(`${this.#who(interaction)} tried to turn mute ${on === 'auto' ? 'auto' : on ? 'on' : 'off'}, but ${failed}`).catch(() => {})
     }
+    return null
   }
 
   /**
@@ -414,10 +449,10 @@ module.exports.CommandManager = class {
         failure = this.#named(interaction, this.obs.ttRetract());
         break;
       case "blur":
-        this.#blur(interaction, null);
+        failure = this.#blur(interaction, null);
         break;
       case "mute":
-        this.#mute(interaction, null);
+        failure = this.#mute(interaction, null);
         break;
       default:
         console.log("Button click id: "+interaction.customId)
