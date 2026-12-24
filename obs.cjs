@@ -508,6 +508,11 @@ module.exports.ObsManager = class {
     this.coverState = cover
     this.#coverSince = since
     if (cover && since && this.#offSince && since !== this.#offSince) this.#endOffForWarning()
+    // Pressed before this warning's since was known: the first one read is the one it was pressed under.
+    if (cover && since && !this.#offSince && this.blurSource === 'off') {
+      this.#offSince = since
+      saveStateFile(this.#blurStateFile, {offSince: since}, 'blur')
+    }
     if (cover) {
       if (this.#coverTrueSince === null) this.#coverTrueSince = Date.now()
     } else {

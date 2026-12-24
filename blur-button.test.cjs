@@ -420,6 +420,17 @@ for (const [name, pressed, next] of [['the reading', FIRST, undefined], ['the pr
   })
 }
 
+test('a press off before the first reading since a restart belongs to the warning read next', async (t) => {
+  const s = await setup(t)
+  await s.read(true, { since: FIRST })
+  const { m, read } = await s.restart()
+  await m.toggleBlur()
+  await read(true, { since: FIRST })
+  assert.equal(m.blurSource, 'off')
+  await read(true, { since: SECOND })
+  assert.deepEqual(s.fake.enabled(), ON_A)
+})
+
 for (const state of ['on', 'off']) {
   test(`/obs blur state:${state} while OBS is not connected says so and changes nothing`, async (t) => {
     const { m } = await setup(t)
