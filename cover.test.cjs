@@ -12,6 +12,7 @@ const { waitFor } = require('./test/helpers.cjs')
 const OFF = { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false }
 const ON_A = { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false }
 const { mock } = require('node:test')
+const { isDeepStrictEqual } = require('node:util')
 const tick = (ms = 20) => new Promise(r => setTimeout(r, ms))
 const flush = () => new Promise(setImmediate)
 
@@ -912,7 +913,7 @@ test('the source is saved: auto and off survive in the state file', async () => 
   await w.poll()
   assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { on: true, scene: 'Scene A', source: 'auto' })
   await m.setBlur(false)
-  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { on: false, scene: 'Scene A', source: 'off' })
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { on: false, scene: 'Scene A', source: 'off', offSince: '2026-01-01T00:00:00Z' })
 })
 
 test('startup: endpoint unreachable and saved auto-on state: nothing is switched off', async () => {
@@ -1411,7 +1412,8 @@ for (const [name, state, after] of [
     started(fake)
     await botTransition(m, fake)
     assert.deepEqual(fake.enabled(), ON_A)
-    await tick(600)
+    // The fade's timers can run late on a busy host: wait for the blur to move, not for a time.
+    await waitFor(() => isDeepStrictEqual(fake.enabled(), after), { message: 'the guard ends' })
     assert.equal(m.blurSource, state.manual ? 'button' : 'auto')
     assert.deepEqual(fake.enabled(), after)
   })

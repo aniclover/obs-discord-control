@@ -369,3 +369,75 @@ test('the status box and the command reply name the holder, and the button posts
   await m.setCoverState(false)
   assert.match(await status(), /\nBlur: `off \(auto\)`/)
 })
+
+test('off for this warning also ends on a fresh active: false, and nothing blurs by itself', async (t) => {
+  const { m, fake, read, scene, saveOf } = await setup(t)
+  await read(true)
+  await m.toggleBlur()
+  await read(true, { active: false })
+  assert.equal(m.blurSource, 'auto')
+  assert.equal(saveOf().source, 'auto')
+  await scene('Scene B')
+  assert.deepEqual(fake.enabled(), OFF)
+  await read(true, { active: true })
+  assert.deepEqual(fake.enabled(), ON_B)
+})
+
+test('a press off while nothing is watched does not hold', async (t) => {
+  const { m, read } = await setup(t)
+  await read(true)
+  await read(true, { active: false })
+  await m.toggleBlur()
+  await read(true, { active: false })
+  assert.equal(m.blurSource, 'auto')
+})
+
+const FIRST = '2026-01-01T00:00:00Z'
+const SECOND = '2026-01-01T00:10:00Z'
+for (const restart of [false, true]) {
+  test(`a warning with another since is a new one and blurs${restart ? ', also after a restart' : ''}`, async (t) => {
+    const s = await setup(t)
+    await s.read(true, { since: FIRST })
+    await s.m.toggleBlur()
+    const bot = restart ? await s.restart() : s
+    await bot.read(true, { since: FIRST })
+    assert.equal(bot.m.blurSource, 'off')
+    assert.deepEqual(s.fake.enabled(), OFF)
+    await bot.read(true, { since: SECOND })
+    assert.equal(bot.m.blurSource, 'auto')
+    assert.deepEqual(s.fake.enabled(), ON_A)
+  })
+}
+
+for (const [name, pressed, next] of [['the reading', FIRST, undefined], ['the press', undefined, SECOND]]) {
+  test(`a since missing from ${name} changes nothing`, async (t) => {
+    const { m, fake, read } = await setup(t)
+    await read(true, { since: pressed })
+    await m.toggleBlur()
+    await read(true, { since: next })
+    assert.equal(m.blurSource, 'off')
+    assert.deepEqual(fake.enabled(), OFF)
+  })
+}
+
+for (const state of ['on', 'off']) {
+  test(`/obs blur state:${state} while OBS is not connected says so and changes nothing`, async (t) => {
+    const { m } = await setup(t)
+    const channel = new FakeChannel()
+    const commands = new CommandManager({ get: () => undefined }, m, { streamListMsg: 'none' }, { statusIntervalMs: 3600_000 })
+    t.after(() => commands.close())
+    commands.ready(channel)
+    await tick()
+    m.isConnected = false
+    const replies = []
+    await commands.interact({
+      commandName: 'obs', user: { username: 'someone' }, isButton: () => false, isStringSelectMenu: () => false,
+      isCommand: () => true, isChatInputCommand: () => true, reply: async (r) => { replies.push(r) },
+      options: { getSubcommand: () => 'blur', getString: () => state },
+    })
+    await tick()
+    assert.deepEqual(replies, [{ content: 'OBS is not connected. Nothing changed.', ephemeral: true }])
+    assert.deepEqual(channel.of('send').map(c => c.args[0].content).filter(Boolean), [])
+    assert.equal(m.blurSource, 'auto')
+  })
+}

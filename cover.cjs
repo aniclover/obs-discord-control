@@ -296,6 +296,7 @@ module.exports.CoverWatcher = class {
     this.#failures = 0
 
     if (body.active === false) {
+      this.#obs.setCoverIdle?.()
       this.#clearOutageTimer()
       this.#logical = 'off'
       this.#outageCause = null
@@ -332,7 +333,7 @@ module.exports.CoverWatcher = class {
 
     let blurLine = null
     try {
-      await this.#obs.setCoverState(body.cover)
+      await this.#obs.setCoverState(body.cover, body.since)
       if (this.#obs.blurOn !== this.#lastBlur && this.#obs.blurByWatch) {
         blurLine = `Blur turned ${this.#obs.blurOn ? 'on' : 'off'} by the copyright watch.`
       }

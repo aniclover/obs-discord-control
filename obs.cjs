@@ -185,6 +185,9 @@ module.exports.ObsManager = class {
   #blurTaken = {holder: 'auto', press: 0} // the last holder whose switch succeeded: what a failed press gives back
   coverConfigured = false
   coverState = null // last fresh endpoint answer: true | false | null (none yet)
+  #coverSince = null // that answer's since: tells one warning from the next
+  #offSince = null // the since of the warning "off for this warning" was pressed under
+  #offEnded = 0 // times "off for this warning" has ended
   #awaitingReconcile = false // set from connect until reconcileBlur finishes: auto must not act on a stale state
   #unreconciled = false // the filters may differ from blurOn (no answer at connect, or a failed switch): re-check all
   #blurStateFile = 'blur-state.json'
@@ -349,6 +352,11 @@ module.exports.ObsManager = class {
     if (source === 'auto') return this.#switchBlur(on, source, press, null)
 
     const holder = this.#holderAfterPress(on, source)
+    const offEnded = this.#offEnded
+    if (holder === 'off') {
+      this.#offSince = this.#coverSince
+      saveStateFile(this.#blurStateFile, {offSince: this.#offSince}, 'blur')
+    }
     this.#setBlurHolder(holder)
     const ticket = ++this.#blurPresses
     let result
@@ -362,7 +370,7 @@ module.exports.ObsManager = class {
     }
     if (ticket === this.#blurPresses) this.#blurTaken = {holder: this.blurSource, press: ticket}
     else if (!result.skipped && ticket > this.#blurTaken.press) {
-      this.#blurTaken = {holder: holder === 'off' && this.coverState === false ? 'auto' : holder, press: ticket}
+      this.#blurTaken = {holder: holder === 'off' && offEnded !== this.#offEnded ? 'auto' : holder, press: ticket}
     }
     // A reading or a scene change during the switch may not have been applied.
     const wanted = this.#blurWanted()
@@ -478,15 +486,32 @@ module.exports.ObsManager = class {
     await this.setBlur(target, 'auto')
   }
 
+  /** "Off for this warning" is over: the warning has cleared, or nothing is watched, or this is another one. */
+  #endOffForWarning() {
+    this.#offEnded++
+    if (this.#blurTaken.holder === 'off') this.#blurTaken.holder = 'auto'
+    if (this.blurSource === 'off') this.#setBlurHolder('auto')
+  }
+
+  /** A fresh answer that nothing is watched: no warning is open. The picture stays as it is. */
+  setCoverIdle() {
+    if (this.blurSource !== 'off') return
+    // Forgotten, so that the old warning does not blur again by itself.
+    this.coverState = null
+    this.#coverTrueSince = null
+    this.#endOffForWarning()
+  }
+
   /** The cover endpoint's latest fresh answer. A held blur keeps it for later. */
-  async setCoverState(cover) {
+  async setCoverState(cover, since = null) {
     this.coverState = cover
+    this.#coverSince = since
+    if (cover && since && this.#offSince && since !== this.#offSince) this.#endOffForWarning()
     if (cover) {
       if (this.#coverTrueSince === null) this.#coverTrueSince = Date.now()
     } else {
       this.#coverTrueSince = null
-      if (this.#blurTaken.holder === 'off') this.#blurTaken.holder = 'auto'
-      if (this.blurSource === 'off') this.#setBlurHolder('auto')
+      this.#endOffForWarning()
     }
     await this.#applyAuto()
   }
@@ -1047,6 +1072,7 @@ module.exports.ObsManager = class {
   async #reconcileBlur() {
     const saved = this.#loadBlurState()
     this.blurSource = saved.source
+    this.#offSince = saved.offSince ?? null
     // The warning it was for has cleared, or there is no watch to have warned.
     if (this.blurSource === 'off' && (this.coverState === false || !this.coverConfigured)) this.blurSource = 'auto'
     this.#blurTaken = {holder: this.blurSource, press: this.#blurPresses}
@@ -1792,7 +1818,9 @@ module.exports.ObsManager = class {
     this.#muteStateFile = nconf.get('mute_state_file') ||
       path.join(path.dirname(this.#blurStateFile), 'mute-state.json')
     // From the start, so that a clear reading before the first connect already ends "off for this warning".
-    this.blurSource = this.#loadBlurState().source
+    const savedBlur = this.#loadBlurState()
+    this.blurSource = savedBlur.source
+    this.#offSince = savedBlur.offSince ?? null
     this.obsAddress = nconf.get('obs_hub_ws_address')
     this.obsPassword = nconf.get('obs_hub_ws_password')
 

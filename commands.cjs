@@ -517,6 +517,10 @@ module.exports.CommandManager = class {
           interaction.reply(content);
           break;
         case "blur":
+          if (!this.obs.isConnected && interaction.options.getString('state') !== 'auto') {
+            await interaction.reply({ content: 'OBS is not connected. Nothing changed.', ephemeral: true });
+            break;
+          }
           await interaction.reply({ content: "Blur: "+interaction.options.getString('state'), ephemeral: true });
           {
             const state = interaction.options.getString('state')
