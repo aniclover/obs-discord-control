@@ -570,3 +570,57 @@ test('SIGINT ends a frozen initial connect', { timeout: 60000 }, () => assertFro
 test('a create that takes effect after the limit is named may still take effect', { timeout: 60000 }, () => assertLateCreate('hub-check-cover.cjs'))
 
 test('a transition that takes effect after the limit is named may still take effect', { timeout: 60000 }, () => assertLateTransition('hub-check-cover.cjs'))
+
+// #57: a Stinger ends seconds after the program has changed. The times here are scaled down.
+test('a transition that ends well after the blur has been read still passes', async () => {
+  const fake = hub(1500)
+  const { result, lines } = await run(fake, { deadlineMs: 5000 })
+  assert.equal(result.passed, true, lines.join('\n'))
+  untouched(fake)
+})
+
+test('a bot that switches the blur on at the end of the transition fails that scene step', async () => {
+  const fake = hub(50)
+  let ends = 0
+  // The second transition is the one the blur must stay off across.
+  fake.on('SceneTransitionEnded', () => {
+    if (++ends === 2) setTimeout(() => { fake.filters['RTMP 1'].Blur = true }, 300)
+  })
+  const { result, lines } = await run(fake)
+  assert.equal(result.passed, false, lines.join('\n'))
+  assert.match(line(lines, '/obs blur state:off holds across a scene change'), /^FAIL .*blur \[\] -> \[RTMP 1\]/)
+  untouched(fake)
+})
+
+test('a blur that comes on for a moment around the end of the transition fails that scene step', async () => {
+  for (const [on, off] of [[200, 600], [0, 1500]]) {
+    const fake = hub(50)
+    let ends = 0
+    fake.on('SceneTransitionEnded', () => {
+      if (++ends !== 2) return
+      setTimeout(() => { fake.filters['RTMP 1'].Blur = true }, on)
+      setTimeout(() => { if ('Blur' in fake.filters['RTMP 1']) fake.filters['RTMP 1'].Blur = false }, off)
+    })
+    const { result, lines } = await run(fake)
+    assert.equal(result.passed, false, lines.join('\n'))
+    assert.match(line(lines, '/obs blur state:off holds across a scene change'), /^FAIL /)
+    untouched(fake)
+  }
+})
+
+test('an interruption in the second after the transition ends it at once and restores', async () => {
+  const fake = hub(50)
+  const stop = new AbortController()
+  let ends = 0, stoppedAt = 0, firstWriteMs = null
+  fake.on('SceneTransitionEnded', () => { if (++ends === 2) setTimeout(() => { stoppedAt = Date.now(); stop.abort() }, 300) })
+  const call = fake.call
+  fake.call = (request, data) => {
+    if (stoppedAt && firstWriteMs === null && !request.startsWith('Get')) firstWriteMs = Date.now() - stoppedAt
+    return call(request, data)
+  }
+  const { result, lines } = await run(fake, { signal: stop.signal })
+  assert.equal(result.passed, false, lines.join('\n'))
+  assert.match(line(lines, 'check ran without an exception'), /interrupted/)
+  assert.ok(firstWriteMs !== null && firstWriteMs < 400, `the restore began ${firstWriteMs} ms after the interruption`)
+  untouched(fake)
+})
