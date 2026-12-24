@@ -266,7 +266,11 @@ module.exports.CoverWatcher = class {
     let failure = null
     try {
       const res = await fetch(this.#url, {
-        headers: { Authorization: `Bearer ${this.#token}` },
+        headers: {
+          Authorization: `Bearer ${this.#token}`,
+          // A bot that asks on time but has lost OBS can blur nothing.
+          'X-OBS-Connected': this.#obs.isConnected ? 'yes' : 'no',
+        },
         signal: AbortSignal.timeout(this.#timeoutMs)
       })
       if (!res.ok) {

@@ -1485,3 +1485,29 @@ for (const [name, on, source] of [['button on', true, 'button'], ['button off', 
     assert.deepEqual(fake.enabled(), on ? ON_B : OFF)
   })
 }
+
+test('#54: each request says whether the bot reaches OBS', async (t) => {
+  const endpoint = new FakeCover()
+  await endpoint.listen()
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-')), 'state.json')
+  const conf = { blur_state_file: stateFile, unison_cover_url: endpoint.url, unison_cover_token: 'test-token' }
+  const fake = new FakeObs()
+  let reachable = false
+  fake.connect = async () => { if (!reachable) throw new Error('synthetic: no OBS') }
+  fake.disconnect = () => {}
+  const m = new ObsManager({ get: k => conf[k] }, null, { client: fake, reconnectIntervalMs: 20 })
+  t.after(() => { m.close(); return endpoint.close() })
+  const w = new CoverWatcher({ get: k => conf[k] }, m, async () => {})
+  const said = async () => { await w.poll(); return endpoint.requests.at(-1).obs }
+
+  assert.equal(await said(), 'no', 'not connected yet')
+  reachable = true
+  await waitFor(() => m.isConnected, { message: 'connect' })
+  assert.equal(await said(), 'yes')
+  reachable = false
+  fake.emit('ConnectionClosed')
+  assert.equal(await said(), 'no', 'the connection closed')
+  reachable = true
+  await waitFor(() => m.isConnected, { message: 'reconnect' })
+  assert.equal(await said(), 'yes')
+})
