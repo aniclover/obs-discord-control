@@ -310,8 +310,9 @@ module.exports.ObsManager = class {
       const saved = JSON.parse(fs.readFileSync(this.#blurStateFile, 'utf8'))
       if (BLUR_HOLDERS.includes(saved.source)) return saved
       // An older version's press ('manual', or no source) was the button. Its off does not say whether there was a
-      // warning, so the next one blurs. A file holding only other keys is new.
-      return {...saved, source: saved.source !== 'auto' && saved.on ? 'button' : 'auto'}
+      // warning, so the next one blurs. Anything else is automatic.
+      const pressed = saved.source === 'manual' || saved.source === undefined
+      return {...saved, source: pressed && saved.on ? 'button' : 'auto'}
     } catch (err) {
       return {on: false, scene: null, source: 'auto'}
     }

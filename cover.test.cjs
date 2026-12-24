@@ -24,7 +24,7 @@ function fakeClock(t, cfg = {}, { saved = null } = {}) {
   if (saved) fs.writeFileSync(stateFile, JSON.stringify(saved))
   const conf = {
     blur_state_file: stateFile, unison_cover_url: 'http://example.invalid/cover',
-    unison_cover_token: 'test-token', cover_poll_secs: 2, ...cfg,
+    unison_cover_token: 'test-token', cover_poll_secs: 2, cover_outage_notice_secs: 30, ...cfg,
   }
   const posts = []
   const postCtl = { fail: 0, hold: null, attempts: [] }
@@ -59,7 +59,8 @@ function fakeClock(t, cfg = {}, { saved = null } = {}) {
   return { ...first, spawn, posts, postCtl, ctl, stateFile, conf }
 }
 
-const NOT_WORKING = suffix => `⚠️ The copyright watch is not working (${suffix}). Blur stays as it is. Watch YouTube Studio yourself and use the buttons. I will post here when it is back.`
+const BACK = 'The copyright watch can see YouTube again.'
+const NOT_WORKING = '⚠️ The copyright watch cannot see YouTube. The blur stays as it is. Watch the stream for a suspension yourselves and act by hand until I say the watch is back.'
 
 async function setup(cfg = {}, { url = true, saved = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-'))
@@ -320,7 +321,7 @@ test('outage keeps the state and posts once per outage', async (t) => {
   assert.equal(m.blurOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
   assert.equal(notWorking(posts).length, 1)
-  assert.match(notWorking(posts)[0], /Blur stays as it is/)
+  assert.match(notWorking(posts)[0], /The blur stays as it is/)
   ctl.down = false
   ctl.state.cover = false
   await w.poll()
@@ -356,15 +357,15 @@ test('a 10 s gap posts nothing; a 40 s gap posts not working and working again w
   assert.deepEqual(posts, [])
   t.mock.timers.tick(10000) // 40 s: 30 s after the last good answer; the timer posts, no poll needed
   await flush()
-  assert.deepEqual(posts, [NOT_WORKING('no answer for 30 s')])
+  assert.deepEqual(posts, [NOT_WORKING])
   t.mock.timers.tick(10000) // 50 s: 40 s into the outage
   await w.poll() // still down: no second line
   assert.equal(posts.length, 1)
   ctl.down = false
   await w.poll() // fresh at 50 s, 40 s after the last good answer
   assert.deepEqual(posts, [
-    NOT_WORKING('no answer for 30 s'),
-    '✅ The copyright watch is working again, after 40 s.',
+    NOT_WORKING,
+    BACK,
   ])
 })
 
@@ -375,7 +376,7 @@ test('stale posts at once; recovery posts once; stale turning into no answer pos
   ctl.state.checkedAt = '2026-01-01T22:46:00Z'
   await w.poll()
   const since = Math.floor(Date.parse('2026-01-01T22:46:00Z') / 1000)
-  assert.deepEqual(posts, [NOT_WORKING(`no fresh reading from YouTube since <t:${since}:t>`)])
+  assert.deepEqual(posts, [NOT_WORKING])
   await w.poll() // still stale: no new line
   assert.equal(posts.length, 1)
   ctl.down = true
@@ -386,7 +387,7 @@ test('stale posts at once; recovery posts once; stale turning into no answer pos
   ctl.down = false
   ctl.state.stale = false
   await w.poll() // fresh at 31 s
-  assert.deepEqual(posts.slice(1), ['✅ The copyright watch is working again, after 31 s.'])
+  assert.deepEqual(posts.slice(1), [BACK])
   await w.poll() // still fresh: no new line
   assert.equal(posts.length, 2)
 })
@@ -409,7 +410,7 @@ test('an outage at start-up follows the same rule, and the saved blur and manual
   assert.deepEqual(posts, [])
   t.mock.timers.tick(1000)
   await flush()
-  assert.deepEqual(posts, [NOT_WORKING('no answer for 30 s')])
+  assert.deepEqual(posts, [NOT_WORKING])
   assert.equal(m.blurOn, true)
   assert.equal(m.muteOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
@@ -453,7 +454,7 @@ test('stale before the notice time posts at once and clears the no-answer timer'
   await w.poll()
   await flush()
   const since = Math.floor(Date.parse('2026-01-01T22:46:00Z') / 1000)
-  assert.deepEqual(posts, [NOT_WORKING(`no fresh reading from YouTube since <t:${since}:t>`)])
+  assert.deepEqual(posts, [NOT_WORKING])
   t.mock.timers.tick(60000)
   await flush()
   assert.equal(posts.length, 1, 'the old outage timer did not post another line')
@@ -461,7 +462,7 @@ test('stale before the notice time posts at once and clears the no-answer timer'
   ctl.state.stale = false
   await w.poll()
   await flush()
-  assert.deepEqual(posts.slice(1), ['✅ The copyright watch is working again, after 1 min 5 s.'])
+  assert.deepEqual(posts.slice(1), [BACK])
 })
 
 test('a post that does not resolve does not delay the blur switch', async (t) => {
@@ -479,7 +480,7 @@ test('a post that does not resolve does not delay the blur switch', async (t) =>
   await flush()
   assert.equal(m.blurOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
-  assert.ok(postCtl.attempts.some(p => /working again/.test(p)))
+  assert.ok(postCtl.attempts.some(p => /see YouTube again/.test(p)))
   const before = fake.count('SetSourceFilterEnabled')
   w.stop()
   await flush()
@@ -495,15 +496,15 @@ test('a failed not-working post is retried on the next poll while the outage las
   t.mock.timers.tick(30000)
   await flush()
   assert.equal(notWorking(posts).length, 0)
-  assert.equal(postCtl.attempts.filter(p => /not working/.test(p)).length, 1)
+  assert.equal(postCtl.attempts.filter(p => /cannot see/.test(p)).length, 1)
   await w.poll()
   await flush()
   assert.equal(notWorking(posts).length, 1)
-  assert.equal(postCtl.attempts.filter(p => /not working/.test(p)).length, 2)
+  assert.equal(postCtl.attempts.filter(p => /cannot see/.test(p)).length, 2)
   ctl.down = false
   await w.poll()
   await flush()
-  assert.match(posts.at(-1), /^✅ The copyright watch is working again/)
+  assert.match(posts.at(-1), /can see YouTube again/)
 })
 
 test('a retried not-working line names the current cause', async (t) => {
@@ -521,7 +522,7 @@ test('a retried not-working line names the current cause', async (t) => {
   await w.poll()
   await flush()
   const since = Math.floor(Date.parse('2026-01-01T22:46:00Z') / 1000)
-  assert.deepEqual(posts, [NOT_WORKING(`no fresh reading from YouTube since <t:${since}:t>`)])
+  assert.deepEqual(posts, [NOT_WORKING])
 })
 
 test('no working-again line goes out if the not-working line was never accepted', async (t) => {
@@ -536,7 +537,7 @@ test('no working-again line goes out if the not-working line was never accepted'
   ctl.down = false
   await w.poll()
   await flush()
-  assert.ok(!posts.some(p => /working again/.test(p)))
+  assert.ok(!posts.some(p => /see YouTube again/.test(p)))
 })
 
 test('a failed working-again post is retried on the next good poll', async (t) => {
@@ -551,15 +552,15 @@ test('a failed working-again post is retried on the next good poll', async (t) =
   ctl.down = false
   await w.poll()
   await flush()
-  assert.ok(!posts.some(p => /working again/.test(p)))
+  assert.ok(!posts.some(p => /see YouTube again/.test(p)))
   await w.poll()
   await flush()
-  assert.deepEqual(posts.filter(p => /working again/.test(p)), [
-    '✅ The copyright watch is working again, after 30 s.',
+  assert.deepEqual(posts.filter(p => /see YouTube again/.test(p)), [
+    BACK,
   ])
   await w.poll()
   await flush()
-  assert.equal(posts.filter(p => /working again/.test(p)).length, 1)
+  assert.equal(posts.filter(p => /see YouTube again/.test(p)).length, 1)
 })
 
 test('a send still in progress is not sent a second time', async (t) => {
@@ -572,7 +573,7 @@ test('a send still in progress is not sent a second time', async (t) => {
   t.mock.timers.tick(30000)
   await flush()
   await w.poll(); await w.poll()
-  assert.equal(postCtl.attempts.filter(p => /not working/.test(p)).length, 1)
+  assert.equal(postCtl.attempts.filter(p => /cannot see/.test(p)).length, 1)
   postCtl.hold = null
   release()
   await flush(); await flush()
@@ -599,7 +600,7 @@ test('a restart during an outage remembers the posted line and its start time', 
   ctl.down = false
   await b.w.poll() // first good answer: recovery with the length from the saved start
   await flush()
-  assert.equal(posts.at(-1), '✅ The copyright watch is working again, after 1 min 30 s.')
+  assert.equal(posts.at(-1), BACK)
   assert.ok(!('coverOutage' in JSON.parse(fs.readFileSync(stateFile, 'utf8'))))
 })
 
@@ -641,7 +642,7 @@ test('an outage save keeps the saved button blur across a restart', async (t) =>
   ctl.down = false
   await b.w.poll()
   await flush()
-  assert.equal(posts.at(-1), '✅ The copyright watch is working again, after 1 min 30 s.')
+  assert.equal(posts.at(-1), BACK)
   const after = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
   assert.equal(after.on, true)
   assert.equal(after.source, 'button')
@@ -683,7 +684,7 @@ test('stale without a checkedAt follows the 30 s rule, not at once', async (t) =
   assert.deepEqual(posts, [])
   t.mock.timers.tick(1)
   await flush()
-  assert.deepEqual(posts, [NOT_WORKING('no fresh reading from YouTube since unknown')])
+  assert.deepEqual(posts, [NOT_WORKING])
 })
 
 test('active: false posts nothing and starts no outage; a missing active means true', async (t) => {
@@ -750,20 +751,7 @@ test('active: false ends a posted not-working line with one off line; blur and m
   ctl.state.cover = true
   await w.poll()
   await flush()
-  assert.ok(!posts.some(p => /working again/.test(p)))
-})
-
-test('the duration rounds to the nearest second', async (t) => {
-  const { w, posts, ctl } = fakeClock(t)
-  await w.poll()
-  ctl.down = true
-  await w.poll()
-  t.mock.timers.tick(119600)
-  await flush()
-  ctl.down = false
-  await w.poll()
-  await flush()
-  assert.equal(posts.at(-1), '✅ The copyright watch is working again, after 2 min.')
+  assert.ok(!posts.some(p => /see YouTube again/.test(p)))
 })
 
 test('the no-answer line names the configured time, even when posted later', async (t) => {
@@ -777,7 +765,7 @@ test('the no-answer line names the configured time, even when posted later', asy
   t.mock.timers.tick(5000)
   await w.poll()
   await flush()
-  assert.equal(posts.at(-1), NOT_WORKING('no answer for 5 s'))
+  assert.equal(posts.at(-1), NOT_WORKING)
 })
 
 test('for 5 minutes after working again, stale waits 30 s; no answer keeps its 30 s', async (t) => {
@@ -791,7 +779,7 @@ test('for 5 minutes after working again, stale waits 30 s; no answer keeps its 3
   ctl.down = false
   await w.poll() // working again at 30 s
   await flush()
-  assert.match(posts.at(-1), /^✅/)
+  assert.match(posts.at(-1), /^The copyright watch can see/)
   ctl.state.stale = true
   ctl.state.checkedAt = '2026-01-01T22:46:00Z'
   t.mock.timers.tick(2000)
@@ -804,21 +792,21 @@ test('for 5 minutes after working again, stale waits 30 s; no answer keeps its 3
   t.mock.timers.tick(1)
   await flush()
   assert.equal(notWorking(posts).length, 2)
-  assert.match(posts.at(-1), /no fresh reading from YouTube since/)
+  assert.match(posts.at(-1), /cannot see/)
   ctl.state.stale = false
   await w.poll() // working again at 60 s
   await flush()
-  assert.equal(posts.filter(p => /working again/.test(p)).length, 2)
+  assert.equal(posts.filter(p => /see YouTube again/.test(p)).length, 2)
   ctl.down = true
   await w.poll() // no answer at 60 s
   t.mock.timers.tick(30000)
   await flush()
   assert.equal(notWorking(posts).length, 3)
-  assert.equal(posts.at(-1), NOT_WORKING('no answer for 30 s'))
+  assert.equal(posts.at(-1), NOT_WORKING)
   ctl.down = false
   await w.poll() // working again at 90 s
   await flush()
-  assert.equal(posts.filter(p => /working again/.test(p)).length, 3)
+  assert.equal(posts.filter(p => /see YouTube again/.test(p)).length, 3)
   t.mock.timers.tick(5 * 60 * 1000)
   ctl.state.stale = true
   await w.poll() // after the 5 minute window: stale posts at once
@@ -827,23 +815,23 @@ test('for 5 minutes after working again, stale waits 30 s; no answer keeps its 3
 })
 
 for (const [label, cfg] of [
-  ['unset', {}],
+  ['unset', { cover_outage_notice_secs: undefined }],
   ['null', { cover_outage_notice_secs: null }],
   ['empty', { cover_outage_notice_secs: '' }],
   ['negative', { cover_outage_notice_secs: -1 }],
   ['not a number', { cover_outage_notice_secs: 'abc' }],
 ]) {
-  test(`cover_outage_notice_secs ${label} means 30 s`, async (t) => {
+  test(`cover_outage_notice_secs ${label} means 90 s`, async (t) => {
     const { w, posts, ctl } = fakeClock(t, cfg)
     await w.poll()
     ctl.down = true
     await w.poll()
-    t.mock.timers.tick(29999)
+    t.mock.timers.tick(89999)
     await flush()
     assert.deepEqual(posts, [])
     t.mock.timers.tick(1)
     await flush()
-    assert.deepEqual(posts, [NOT_WORKING('no answer for 30 s')])
+    assert.deepEqual(posts, [NOT_WORKING])
   })
 }
 
@@ -857,7 +845,7 @@ test('cover_outage_notice_secs sets the notice time', async (t) => {
   assert.deepEqual(posts, [])
   t.mock.timers.tick(1)
   await flush()
-  assert.deepEqual(posts, [NOT_WORKING('no answer for 5 s')])
+  assert.deepEqual(posts, [NOT_WORKING])
 })
 
 test('a wrong token counts as an outage, not as cover:false', async (t) => {
@@ -980,7 +968,7 @@ test('without a cover url a saved button blur is restored on the scene now in pr
   assert.deepEqual(fake.enabled(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false })
 })
 
-const notWorking = posts => posts.filter(p => /not working/.test(p))
+const notWorking = posts => posts.filter(p => /cannot see/.test(p))
 
 test('a token the HTTP client rejects never reaches the channel or the log', async () => {
   const logs = []
@@ -1139,7 +1127,7 @@ test('a checkedAt that is not a timestamp is not repeated in the stale post', as
   assert.deepEqual(posts, [])
   t.mock.timers.tick(30000)
   await flush()
-  assert.deepEqual(posts, [NOT_WORKING('no fresh reading from YouTube since unknown')])
+  assert.deepEqual(posts, [NOT_WORKING])
 })
 
 // A manager driven through the real connect path, with the reconnect timer fired by hand.

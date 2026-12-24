@@ -441,3 +441,11 @@ for (const state of ['on', 'off']) {
     assert.equal(m.blurSource, 'auto')
   })
 }
+
+for (const source of ['off-blind', 'something-new']) {
+  test(`an unknown holder (${source}) loads as automatic`, async (t) => {
+    const s = await setup(t, { saved: { on: true, scene: 'Scene A', source } })
+    await s.m.reconcileBlur()
+    assert.equal(s.m.blurSource, 'auto')
+  })
+}

@@ -41,4 +41,4 @@ unison_cover_token: replace-with-cover-token
 # Seconds before a poll is given up as an outage. Defaults to 1.5.
 # cover_timeout_secs: 1.5
 # Seconds without a usable answer before the channel says the watch is not working. Defaults to 30; empty means 30.
-# cover_outage_notice_secs: 30
+# cover_outage_notice_secs: 90

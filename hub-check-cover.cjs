@@ -175,8 +175,8 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     ok = await twoPolls()
     let faderHeld = !manager.muteOn && same(await snapshotAudio(client, sources), audio)
     check('endpoint unreachable: blur holds, no fader moves, one not-working post',
-      ok && same(await blurred(), expectedA) && faderHeld && count(/not working/) === 1,
-      `${count(/not working/)} post(s), blur [${(await blurred()).join(', ')}], fader ${(await programFader()).inputVolumeDb} dB`)
+      ok && same(await blurred(), expectedA) && faderHeld && count(/cannot see/) === 1,
+      `${count(/cannot see/)} post(s), blur [${(await blurred()).join(', ')}], fader ${(await programFader()).inputVolumeDb} dB`)
     endpoint.down = false
     endpoint.set({ cover: true, stale: false })
     await twoPolls() // a fresh answer says it is working again
@@ -184,8 +184,8 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     ok = await twoPolls()
     faderHeld = !manager.muteOn && same(await snapshotAudio(client, sources), audio)
     check('stale answer: blur holds, no fader moves, one more not-working post',
-      ok && same(await blurred(), expectedA) && faderHeld && count(/not working/) === 2,
-      `${count(/not working/)} post(s), blur [${(await blurred()).join(', ')}], fader ${(await programFader()).inputVolumeDb} dB`)
+      ok && same(await blurred(), expectedA) && faderHeld && count(/cannot see/) === 2,
+      `${count(/cannot see/)} post(s), blur [${(await blurred()).join(', ')}], fader ${(await programFader()).inputVolumeDb} dB`)
     endpoint.set({ cover: true, stale: false })
     await twoPolls()
 
