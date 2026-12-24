@@ -183,6 +183,29 @@ describe('CommandManager with discord.js stubbed', () => {
       await waitFor(() => channel.of('send').length === 2, { message: 'replacement status box' })
     })
 
+    it('posts one fresh status box when several edits of the old one fail together', async () => {
+      await readyManager()
+      channel.lastMessage.failEdits = true
+      manager.priorityUpdate()
+      manager.priorityUpdate()
+      await settle()
+      assert.equal(channel.of('send').length, 2)
+    })
+
+    it('a fresh status box that cannot be sent is tried again, and the press is kept', async () => {
+      await readyManager()
+      channel.lastMessage.failEdits = true
+      const send = channel.send
+      channel.send = async () => { throw new Error('synthetic: rate limited') }
+      manager.interact(buttonInteraction('blur'))
+      await settle()
+      channel.send = send
+      manager.priorityUpdate()
+      await waitFor(() => channel.messages.length === 2, { message: 'replacement status box' })
+      await settle()
+      assert.match(channel.lastMessage.of('edit').at(-1).args[0].embeds[0].data.fields[1].value, /Last press: Blur on by Synthetic User/)
+    })
+
     it('posts a fresh status box once the old one is older than 24 hours', async () => {
       await readyManager()
       channel.lastMessage.createdAt = new Date(Date.now() - 25 * 60 * 60 * 1000)

@@ -182,10 +182,11 @@ module.exports.ObsManager = class {
   blurSource = 'auto'
   blurByWatch = false // whether the watch made the latest change of blurOn
   #blurPresses = 0 // presses and releases so far: a queued switch of an older one is dropped
+  #blurTaken = {holder: 'auto', press: 0} // the last holder whose switch succeeded: what a failed press gives back
   coverConfigured = false
   coverState = null // last fresh endpoint answer: true | false | null (none yet)
   #awaitingReconcile = false // set from connect until reconcileBlur finishes: auto must not act on a stale state
-  #unreconciled = false // connected without an endpoint answer: the first answer re-checks every filter
+  #unreconciled = false // the filters may differ from blurOn (no answer at connect, or a failed switch): re-check all
   #blurStateFile = 'blur-state.json'
   #blurInFlight = null
   #blurInFlightTarget = null
@@ -259,7 +260,8 @@ module.exports.ObsManager = class {
     saveStateFile(this.#blurStateFile, {on, scene, source: this.blurSource}, 'blur')
   }
 
-  #setBlurHolder(holder) {
+  #setBlurHolder(holder, press = null) {
+    if (press !== null) this.#blurTaken = {holder, press}
     if (holder === this.blurSource) return
     this.blurSource = holder
     saveStateFile(this.#blurStateFile, {source: holder}, 'blur')
@@ -304,9 +306,9 @@ module.exports.ObsManager = class {
     try {
       const saved = JSON.parse(fs.readFileSync(this.#blurStateFile, 'utf8'))
       if (BLUR_HOLDERS.includes(saved.source)) return saved
-      // An older version's press ('manual', or no source) was the button. A file holding only other keys is new.
-      const pressed = saved.source !== 'auto' && saved.on !== undefined
-      return {...saved, source: !pressed ? 'auto' : saved.on ? 'button' : 'off'}
+      // An older version's press ('manual', or no source) was the button. Its off does not say whether there was a
+      // warning, so the next one blurs. A file holding only other keys is new.
+      return {...saved, source: saved.source !== 'auto' && saved.on ? 'button' : 'auto'}
     } catch (err) {
       return {on: false, scene: null, source: 'auto'}
     }
@@ -346,18 +348,21 @@ module.exports.ObsManager = class {
     const press = {scene: this.programSceneName, move: this.#programMoves}
     if (source === 'auto') return this.#switchBlur(on, source, press, null)
 
-    const before = this.blurSource
-    this.#setBlurHolder(this.#holderAfterPress(on, source))
+    const holder = this.#holderAfterPress(on, source)
+    this.#setBlurHolder(holder)
     const ticket = ++this.#blurPresses
     let result
     try {
       result = await this.#switchBlur(on, source, press, ticket)
     } catch (err) {
-      // A failed press takes no hold.
-      if (ticket === this.#blurPresses) {
-        this.#setBlurHolder(before === 'off' && this.coverState === false ? 'auto' : before)
-      }
+      // A failed press takes no hold. Part of the picture may have switched: put back what the holder wants.
+      if (ticket === this.#blurPresses) this.#setBlurHolder(this.#blurTaken.holder)
+      this.#followProgram()
       throw err
+    }
+    if (ticket === this.#blurPresses) this.#blurTaken = {holder: this.blurSource, press: ticket}
+    else if (!result.skipped && ticket > this.#blurTaken.press) {
+      this.#blurTaken = {holder: holder === 'off' && this.coverState === false ? 'auto' : holder, press: ticket}
     }
     // A reading or a scene change during the switch may not have been applied.
     const wanted = this.#blurWanted()
@@ -435,6 +440,7 @@ module.exports.ObsManager = class {
     })
 
     if (failure) {
+      this.#unreconciled = true
       if (on) {
         // Part-way ON: put everything back off, best effort, and do not report on.
         await Promise.allSettled(listed.map(name =>
@@ -449,6 +455,7 @@ module.exports.ObsManager = class {
       throw failure
     }
 
+    this.#unreconciled = false
     const changed = this.blurOn !== on
     this.blurOn = on
     this.blurScene = scene
@@ -467,11 +474,8 @@ module.exports.ObsManager = class {
     if (this.#awaitingReconcile) return
     const target = this.#blurWanted()
     if (target === null || this.#autoMustWait(target)) return
-    const force = this.#unreconciled
-    if (!force && target === this.blurOn && (!target || this.blurScene === this.programSceneName)) return
-    const {skipped} = await this.setBlur(target, 'auto')
-    // Only now: a switch that failed is re-checked by the next answer.
-    if (force && !skipped && this.isConnected) this.#unreconciled = false
+    if (!this.#unreconciled && target === this.blurOn && (!target || this.blurScene === this.programSceneName)) return
+    await this.setBlur(target, 'auto')
   }
 
   /** The cover endpoint's latest fresh answer. A held blur keeps it for later. */
@@ -481,6 +485,7 @@ module.exports.ObsManager = class {
       if (this.#coverTrueSince === null) this.#coverTrueSince = Date.now()
     } else {
       this.#coverTrueSince = null
+      if (this.#blurTaken.holder === 'off') this.#blurTaken.holder = 'auto'
       if (this.blurSource === 'off') this.#setBlurHolder('auto')
     }
     await this.#applyAuto()
@@ -488,8 +493,7 @@ module.exports.ObsManager = class {
 
   /** /obs blur state:auto: drop any hold; the endpoint's state applies. */
   async releaseBlurHold() {
-    this.#blurPresses++
-    this.#setBlurHolder('auto')
+    this.#setBlurHolder('auto', ++this.#blurPresses)
     await this.#applyAuto()
     this.#priorityUpdate()
   }
@@ -1045,6 +1049,7 @@ module.exports.ObsManager = class {
     this.blurSource = saved.source
     // The warning it was for has cleared, or there is no watch to have warned.
     if (this.blurSource === 'off' && (this.coverState === false || !this.coverConfigured)) this.blurSource = 'auto'
+    this.#blurTaken = {holder: this.blurSource, press: this.#blurPresses}
     const target = this.#blurWanted()
     if (target === null) {
       // Nothing known about the endpoint: leave the filters as they are.

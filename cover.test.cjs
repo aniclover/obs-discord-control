@@ -962,7 +962,7 @@ test('startup: cover:false does not override a saved button blur', async () => {
 })
 
 test('startup: a saved off for this warning holds against cover:true for the current scene', async () => {
-  const { m, fake, w, endpoint } = await setup({}, { saved: { on: false, scene: 'Scene A', source: 'manual' } })
+  const { m, fake, w, endpoint } = await setup({}, { saved: { on: false, scene: 'Scene A', source: 'off' } })
   endpoint.set({ cover: true })
   m.isConnected = false // the poll lands before OBS connects
   await w.poll()
@@ -1085,7 +1085,7 @@ test('auto does not act while OBS is still reconciling after a connect', async (
   try {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-'))
     const stateFile = path.join(dir, 'state.json')
-    fs.writeFileSync(stateFile, JSON.stringify({ on: false, scene: 'Scene A', source: 'manual' }))
+    fs.writeFileSync(stateFile, JSON.stringify({ on: false, scene: 'Scene A', source: 'off' }))
     const endpoint = new FakeCover()
     await endpoint.listen()
     test.after(() => endpoint.close())
@@ -1455,6 +1455,23 @@ test('review: a transition made in OBS holds the blur where it is until it has e
     assert.deepEqual(fake.enabled(), ON_B)
   }
 })
+
+for (const [name, state, release] of [
+  ['a clear reading', { cover: true }, ({ w, endpoint }) => { endpoint.set({ cover: false }); return w.poll() }],
+  ['/obs blur state:auto', { cover: false, manual: true }, ({ m }) => m.releaseBlurHold()],
+]) {
+  test(`review: ${name} during a transition takes the blur off only once it has ended`, async () => {
+    const s = await onA(state)
+    started(s.fake)
+    programChanged(s.fake, 'Scene B')
+    await release(s)
+    await tick()
+    assert.deepEqual(s.fake.enabled(), ON_A)
+    ended(s.fake)
+    await tick(50)
+    assert.deepEqual(s.fake.enabled(), OFF)
+  })
+}
 
 test('review: cover turning on during a transition still blurs at once', async () => {
   const { m, fake, w, endpoint } = await setup()

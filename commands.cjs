@@ -208,6 +208,7 @@ module.exports.CommandManager = class {
 
   #ready = false;
   #statusInterval = null;
+  #replacing = false;
   #presses = 0;
   #lastPress = null; // {n, line}: the newest Blur or Mute button press that did something
   
@@ -215,7 +216,7 @@ module.exports.CommandManager = class {
     if (this.#ready && this.message && this.message.editable) {
       let age = Date.now() - this.message.createdAt;
       if (age > STATUSBOX_TTL_MS) {
-        this.#newStatusBox();
+        this.#replaceStatusBox();
         return;
       }
   
@@ -225,16 +226,29 @@ module.exports.CommandManager = class {
         await this.message.edit({embeds: [statusEmbed]})
       } catch(err) {
         console.log("Error when updating status: "+err)
-        this.#newStatusBox();
+        this.#replaceStatusBox();
       }
     }
   }
   
+  /** One new box however many edits of the old one failed. A box that could not be sent is tried at the next update. */
+  async #replaceStatusBox() {
+    if (this.#replacing) return
+    this.#replacing = true
+    try {
+      await this.#newStatusBox()
+    } catch (err) {
+      console.log('Error when sending a new status box: '+err)
+    } finally {
+      this.#replacing = false
+    }
+  }
+
   async #newStatusBox() {
     this.message = await this.channel.send({embeds: [statusEmbed],
       components: [sceneButtonActionRow, previewDBSelectRow, previewButtonActionRow, blurMuteButtonActionRow, programButtonActionRow]});
     this.#updateEmbed();
-    this.message.edit({embeds: [statusEmbed]})
+    await this.message.edit({embeds: [statusEmbed]})
   }
 
   #updateEmbed() {

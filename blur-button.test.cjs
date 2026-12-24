@@ -180,12 +180,15 @@ test('restart: automatic stays automatic', async (t) => {
   assert.deepEqual(s.fake.enabled(), OFF)
 })
 
-for (const [on, holder] of [[true, 'button'], [false, 'off']]) {
+// Its off does not say whether there was a warning: the next one must blur.
+for (const [on, holder] of [[true, 'button'], [false, 'auto']]) {
   test(`an old state file with source "manual" (on: ${on}) loads as ${holder}, not as manual`, async (t) => {
     const s = await setup(t, { saved: { on, scene: 'Scene B', source: 'manual' } })
     await s.m.reconcileBlur()
     assert.equal(s.m.blurSource, holder)
     assert.equal(s.m.blurOn, on)
+    await s.read(true)
+    assert.deepEqual(s.fake.enabled(), ON_A)
   })
 }
 
@@ -277,6 +280,50 @@ test('a failed press leaves the holder as it was', async (t) => {
   await assert.rejects(m.setBlur(false, 'command'))
   assert.equal(m.blurSource, 'auto')
 })
+
+const REFUSED = (req, d) => req === 'SetSourceFilterEnabled' && d.sourceName === 'RTMP 2'
+
+for (const source of ['button', 'command']) {
+  test(`two failed off presses at once (${source}) take no hold: the warning stays blurred`, async (t) => {
+    const { m, fake, read, saveOf } = await setup(t)
+    await read(true)
+    fake.failIf = REFUSED
+    const presses = await Promise.allSettled([m.setBlur(false, source), m.setBlur(false, source)])
+    assert.deepEqual(presses.map(p => p.status), ['rejected', 'rejected'])
+    fake.failIf = null
+    assert.equal(m.blurSource, 'auto')
+    assert.equal(saveOf().source, 'auto')
+    await read(true)
+    assert.deepEqual(fake.enabled(), ON_A)
+  })
+}
+
+test('a failed press gives back the hold of the press before it, not an older one', async (t) => {
+  const { m, fake, read } = await setup(t)
+  await read(false)
+  fake.delayMs = 5
+  fake.failIf = (req, d) => m.blurOn && REFUSED(req, d) // the on press succeeds, the off press does not
+  const on = m.setBlur(true)
+  await assert.rejects(m.setBlur(false))
+  await on
+  assert.equal(m.blurSource, 'button')
+})
+
+for (const [name, off] of [
+  ['a failed off press', ({ m }) => assert.rejects(m.setBlur(false))],
+  ['a failed automatic off', ({ read }) => read(false)],
+]) {
+  test(`${name} that already cleared the program source: the warning blurs it again`, async (t) => {
+    const s = await setup(t)
+    await s.read(true)
+    s.fake.failIf = REFUSED
+    await off(s)
+    assert.equal(s.fake.enabled()['RTMP 1'], false)
+    s.fake.failIf = null
+    await s.read(true)
+    assert.deepEqual(s.fake.enabled(), ON_A)
+  })
+}
 
 test('the status box and the command reply name the holder, and the button posts nothing', async (t) => {
   const { m } = await setup(t)
