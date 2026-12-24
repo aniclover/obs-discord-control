@@ -67,7 +67,7 @@ test('a source without the filter is named, not skipped silently', async () => {
   assert.equal(fake.filters['RTMP 1'].Blur, true)
 })
 
-test('transition to another scene ends manual blur only after the transition-ended event', async () => {
+test('transition to another scene moves a button blur only after the transition-ended event', async () => {
   const { m, fake } = setup()
   await m.setBlur(true)
   // transition in progress: the program scene event fires, but no blur change yet
@@ -79,8 +79,8 @@ test('transition to another scene ends manual blur only after the transition-end
   assert.equal(fake.enabled()['RTMP 1'], true)
   fake.emit('SceneTransitionEnded', { transitionName: 'Fade' })
   await new Promise(r => setTimeout(r, 20))
-  assert.equal(m.blurOn, false)
-  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+  assert.equal(m.blurSource, 'button')
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': true, 'REC 1': false })
 })
 
 test('transition ending on the same scene keeps blur', async () => {
@@ -91,27 +91,27 @@ test('transition ending on the same scene keeps blur', async () => {
   assert.equal(m.blurOn, true)
 })
 
-test('state file: saved on for the current scene is restored; otherwise everything is turned off', async () => {
+test('state file: a saved button blur is restored, also one an older version saved', async () => {
   const a = setup()
   await a.m.setBlur(true)
   const saved = JSON.parse(fs.readFileSync(a.stateFile, 'utf8'))
-  assert.deepEqual(saved, { on: true, scene: 'Scene A', source: 'manual' })
+  assert.deepEqual(saved, { on: true, scene: 'Scene A', source: 'button' })
 
   // restart with saved on, same scene -> on
   const b = setup()
   fs.writeFileSync(b.stateFile, JSON.stringify(saved))
   b.fake.filters['RTMP 2'].Blur = true // stray filter from a crash
-  await b.m.setBlur(false) // sanity: manual path works
+  await b.m.setBlur(false) // sanity: press path works
   fs.writeFileSync(b.stateFile, JSON.stringify(saved))
   await b.m.reconcileBlur()
   assert.deepEqual(b.fake.enabled(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false })
 
-  // saved on for another scene -> off
+  // saved by an older version, for another scene -> the button's, on the scene now in program
   const c = setup()
   fs.writeFileSync(c.stateFile, JSON.stringify({ on: true, scene: 'Scene B' }))
   c.fake.filters['RTMP 2'].Blur = true
   await c.m.reconcileBlur()
-  assert.deepEqual(c.fake.enabled(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false })
+  assert.deepEqual(c.fake.enabled(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false })
 })
 
 test('two presses while an OFF switch is in flight give one switch (stay off)', async () => {
@@ -474,32 +474,30 @@ test('#25 a transition with every write accepted reports no error', async (t) =>
   assert.equal(await failure, null)
 })
 
-test('#25 a refused write does not release the blur; SceneTransitionEnded still does', async (t) => {
+test('#25 a refused write does not move the blur; SceneTransitionEnded still does', async (t) => {
   const { m, fake } = await studio(t)
   await m.setBlur(true)
   fake.failIf = refuse('RTMP 1')
   await m.transition()
   await advance(t, 7000)
-  assert.equal(m.blurSource, 'manual', 'no end event yet and the fade still runs')
+  assert.equal(m.blurScene, 'Scene A', 'no end event yet and the fade still runs')
   await m.setBlur(false, 'auto')
   assert.equal(m.blurOn, true)
   fake.emit('SceneTransitionEnded', {})
   await advance(t, 100)
-  assert.equal(m.blurSource, 'auto')
-  assert.equal(m.blurOn, false)
+  assert.equal(m.blurScene, 'Scene B')
   await advance(t, 8000)
 })
 
-test('#25 a refused write and no end event: the blur is released only after both fades have stopped', async (t) => {
+test('#25 a refused write and no end event: the blur moves only after both fades have stopped', async (t) => {
   const { m, fake } = await studio(t)
   await m.setBlur(true)
   fake.failIf = refuse('RTMP 1')
   await m.transition()
   await advance(t, 7000)
-  assert.equal(m.blurOn, true)
+  assert.equal(m.blurScene, 'Scene A')
   await advance(t, 8000)
-  assert.equal(m.blurSource, 'auto')
-  assert.equal(m.blurOn, false)
+  assert.equal(m.blurScene, 'Scene B')
 })
 
 test('#25 the presser of the transition button gets the error once', async (t) => {
@@ -593,30 +591,28 @@ for (const [how, arrange] of [
   ['unanswered', (fake) => unanswered(fake, (req) => req === 'GetCurrentSceneTransition')],
   ['refused', (fake) => { fake.failIf = (req) => req === 'GetCurrentSceneTransition' }],
 ]) {
-  test(`#25 an ${how} duration request holds the blur for the longest transition`, async (t) => {
+  test(`#25 an ${how} duration request holds the blur where it is for the longest transition`, async (t) => {
     const { m, fake } = await studio(t)
     await m.setBlur(true)
     arrange(fake)
     await m.transition()
     await advance(t, 29000) // the fades end at 10 s, so a 20 s wait runs past this
-    assert.equal(m.blurSource, 'manual')
-    assert.equal(m.blurOn, true)
+    assert.equal(m.blurScene, 'Scene A')
     await advance(t, 10000)
-    assert.equal(m.blurSource, 'auto')
-    assert.equal(m.blurOn, false)
+    assert.equal(m.blurScene, 'Scene B')
   })
 }
 
-test('#25 SceneTransitionEnded releases the blur before the wait for an unknown duration is over', async (t) => {
+test('#25 SceneTransitionEnded moves the blur before the wait for an unknown duration is over', async (t) => {
   const { m, fake } = await studio(t)
   await m.setBlur(true)
   unanswered(fake, (req) => req === 'GetCurrentSceneTransition')
   await m.transition()
   await advance(t, 17000)
-  assert.equal(m.blurOn, true)
+  assert.equal(m.blurScene, 'Scene A')
   fake.emit('SceneTransitionEnded', {})
   await advance(t, 100)
-  assert.equal(m.blurOn, false)
+  assert.equal(m.blurScene, 'Scene B')
   await advance(t, 20000)
 })
 
@@ -730,18 +726,17 @@ test('#25 a preview scene with no media source does not block the press', async 
 })
 
 for (const transitionDuration of [null, undefined, 0]) {
-  test(`#25 a duration of ${transitionDuration} is unknown: the blur stays past 6 s and the end event releases it`, async (t) => {
+  test(`#25 a duration of ${transitionDuration} is unknown: the blur stays past 6 s and the end event moves it`, async (t) => {
     const { m, fake } = await studio(t)
     await m.setBlur(true)
     const call = fake.call.bind(fake)
     fake.call = async (req, data) => req === 'GetCurrentSceneTransition' ? { transitionFixed: true, transitionDuration } : call(req, data)
     await m.transition()
     await advance(t, 19000) // the fades end after about 11 s
-    assert.equal(m.blurSource, 'manual')
-    assert.equal(m.blurOn, true)
+    assert.equal(m.blurScene, 'Scene A')
     fake.emit('SceneTransitionEnded', {})
     await advance(t, 100)
-    assert.equal(m.blurOn, false)
+    assert.equal(m.blurScene, 'Scene B')
     await advance(t, 20000)
   })
 }

@@ -24,7 +24,7 @@ const commands = [
         .setDescription('Blur the program picture on or off')
         .addStringOption(option =>
           option.setName('state')
-            .setDescription('on or off holds until auto or the next scene; auto follows the copyright watch')
+            .setDescription('on/off: MANUAL, warnings are ignored until auto. auto: follow the copyright watch')
             .setRequired(true)
             .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }, { name: 'auto', value: 'auto' })))
     .addSubcommand(subcommand =>
@@ -178,7 +178,8 @@ const blurMuteButtonActionRow = new ActionRowBuilder()
 
 
 // The buttons that report why a press did nothing, as the operator knows them.
-const { MUTED_PRESS } = require('./obs.cjs')
+const { MUTED_PRESS, isManualBlur } = require('./obs.cjs')
+const MANUAL_BLUR = 'MANUAL: warnings are ignored, /obs blur state:auto to end'
 
 const BUTTON_NAMES = {
   prevPlayPause: 'Preview play/pause (⏯️)',
@@ -254,12 +255,19 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: \`${this.obs.blurOn ? 'on' : 'off'} (${this.obs.blurSource})\`\nMute: \`${this.#muteStatus()}\`${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${timetableLine}` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
   }
   
+  #blurStatus() {
+    const {blurOn, blurSource} = this.obs
+    const state = blurOn ? 'on' : 'off'
+    if (isManualBlur(blurSource)) return `\`${state}\` **${MANUAL_BLUR}**`
+    return `\`${state} (${blurSource === 'off' ? 'this warning' : blurSource})\``
+  }
+
   /** `on` only once the silence is confirmed. */
   #muteStatus() {
     const {muteOn, muteSource, muteUnconfirmed} = this.obs
@@ -307,17 +315,18 @@ module.exports.CommandManager = class {
   }
 
   /**
-   * Shared by the Blur button (on === null: toggle) and /obs blur (on: true | false | 'auto').
-   * Posts who did it in the control channel.
+   * The Blur button (on === null: toggle) and /obs blur (on: true | false | 'auto'). Only the command makes the
+   * blur manual. Posts who did it in the control channel.
    */
   async #blur(interaction, on) {
     try {
       let result
       if (on === 'auto') result = await this.obs.releaseBlurHold()
-      else result = on === null ? await this.obs.toggleBlur() : await this.obs.setBlur(on)
+      else result = on === null ? await this.obs.toggleBlur() : await this.obs.setBlur(on, 'command')
       let text = on === 'auto'
         ? `${this.#who(interaction)} set blur to auto (now ${this.obs.blurOn ? 'on' : 'off'}).`
         : `${this.#who(interaction)} turned blur ${result.on ? 'on' : 'off'}.`
+      if (on !== 'auto' && isManualBlur(this.obs.blurSource)) text += ` ${MANUAL_BLUR}.`
       if (result?.missing?.length > 0) {
         text += ` The scene collection lacks the Blur filter on: ${result.missing.join(', ')}.`
       }

@@ -12,6 +12,7 @@ function fakeObs(overrides) {
     transitionTargetDB: -12.5,
     transitionCrossfadeDurationSecs: 10,
     transitionVisualDelaySecs: 5,
+    blurSource: 'auto',
     mutePreviewSource: async () => null,
     unmutePreviewSource: async () => null,
     ...overrides

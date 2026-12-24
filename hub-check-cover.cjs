@@ -189,11 +189,27 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
     endpoint.set({ cover: true, stale: false })
     await twoPolls()
 
+    // The button (manager.setBlur) never switches the automatic blur off; /obs blur (source 'command') does.
+    const holds = async (expected, holder) => (await twoPolls()) && same(await blurred(), expected) && manager.blurSource === holder
+    const detail = async () => `holder ${manager.blurSource}, blur [${(await blurred()).join(', ')}]`
     await manager.setBlur(false)
-    ok = await twoPolls()
-    check('a manual off holds while the endpoint says cover', ok && same(await blurred(), []))
+    check('button off during a warning holds for this warning', await holds([], 'off'), await detail())
+    endpoint.set({ cover: false })
+    check('the clear reading ends it', await holds([], 'auto'), await detail())
+    await manager.setBlur(true)
+    const pressedOn = await reaches(expectedA)
+    await manager.setBlur(false)
+    check('button on and off with no warning leaves blur automatic',
+      pressedOn && await reaches([]) && manager.blurSource === 'auto', await detail())
+    endpoint.set({ cover: true })
+    check('the next warning blurs without a scene change', await reaches(expectedA) && await programIs(scenes.program), await detail())
+    await manager.setBlur(true, 'command')
+    endpoint.set({ cover: false })
+    check('/obs blur state:on holds through a clear reading', await holds(expectedA, 'command-on'), await detail())
     await manager.releaseBlurHold()
-    check('auto applies the endpoint state again', await reaches(expectedA))
+    check('state:auto applies the clear reading', await reaches([]) && manager.blurSource === 'auto', await detail())
+    endpoint.set({ cover: true })
+    check('the warning after it blurs again', await reaches(expectedA), await detail())
 
     // Scene steps: the watcher is stopped, so only the bot's reaction to the transition can move the blur.
     watcher.stop()
@@ -219,8 +235,10 @@ async function runCheck(client, { env = process.env, log = console.log, signal, 
         (ended > endedBefore ? '' : ', no SceneTransitionEnded from OBS'))
     }
     await sceneStep('blur follows the program to the second scene', sceneB, expectedA, expectedB)
-    await manager.setBlur(false)
-    await sceneStep('a manual off is released at the next scene', scenes.program, [], expectedA)
+    await manager.setBlur(false, 'command')
+    await sceneStep('/obs blur state:off holds across a scene change', scenes.program, [], [])
+    await manager.releaseBlurHold()
+    check('state:auto applies the warning on this scene', await reaches(expectedA), await detail())
 
     watcher = startWatcher()
     await twoPolls()

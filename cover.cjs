@@ -329,7 +329,7 @@ module.exports.CoverWatcher = class {
     let blurLine = null
     try {
       await this.#obs.setCoverState(body.cover)
-      if (this.#obs.blurOn !== this.#lastBlur && this.#obs.blurSource === 'auto') {
+      if (this.#obs.blurOn !== this.#lastBlur && this.#obs.blurByWatch) {
         blurLine = `Blur turned ${this.#obs.blurOn ? 'on' : 'off'} by the copyright watch.`
       }
       this.#lastBlur = this.#obs.blurOn
