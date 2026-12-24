@@ -12,6 +12,7 @@ const { waitFor } = require('./test/helpers.cjs')
 const OFF = { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': false }
 const ON_A = { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false }
 const { mock } = require('node:test')
+const { isDeepStrictEqual } = require('node:util')
 const tick = (ms = 20) => new Promise(r => setTimeout(r, ms))
 const flush = () => new Promise(setImmediate)
 
@@ -23,7 +24,7 @@ function fakeClock(t, cfg = {}, { saved = null } = {}) {
   if (saved) fs.writeFileSync(stateFile, JSON.stringify(saved))
   const conf = {
     blur_state_file: stateFile, unison_cover_url: 'http://example.invalid/cover',
-    unison_cover_token: 'test-token', cover_poll_secs: 2, ...cfg,
+    unison_cover_token: 'test-token', cover_poll_secs: 2, cover_outage_notice_secs: 30, ...cfg,
   }
   const posts = []
   const postCtl = { fail: 0, hold: null, attempts: [] }
@@ -58,7 +59,8 @@ function fakeClock(t, cfg = {}, { saved = null } = {}) {
   return { ...first, spawn, posts, postCtl, ctl, stateFile, conf }
 }
 
-const NOT_WORKING = suffix => `⚠️ The copyright watch is not working (${suffix}). Blur stays as it is. Watch YouTube Studio yourself and use the buttons. I will post here when it is back.`
+const BACK = 'The copyright watch can see YouTube again.'
+const NOT_WORKING = '⚠️ The copyright watch cannot see YouTube. The blur stays as it is. Watch the stream for a suspension yourselves and act by hand until I say the watch is back.'
 
 async function setup(cfg = {}, { url = true, saved = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-'))
@@ -319,7 +321,7 @@ test('outage keeps the state and posts once per outage', async (t) => {
   assert.equal(m.blurOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
   assert.equal(notWorking(posts).length, 1)
-  assert.match(notWorking(posts)[0], /Blur stays as it is/)
+  assert.match(notWorking(posts)[0], /The blur stays as it is/)
   ctl.down = false
   ctl.state.cover = false
   await w.poll()
@@ -355,15 +357,15 @@ test('a 10 s gap posts nothing; a 40 s gap posts not working and working again w
   assert.deepEqual(posts, [])
   t.mock.timers.tick(10000) // 40 s: 30 s after the last good answer; the timer posts, no poll needed
   await flush()
-  assert.deepEqual(posts, [NOT_WORKING('no answer for 30 s')])
+  assert.deepEqual(posts, [NOT_WORKING])
   t.mock.timers.tick(10000) // 50 s: 40 s into the outage
   await w.poll() // still down: no second line
   assert.equal(posts.length, 1)
   ctl.down = false
   await w.poll() // fresh at 50 s, 40 s after the last good answer
   assert.deepEqual(posts, [
-    NOT_WORKING('no answer for 30 s'),
-    '✅ The copyright watch is working again, after 40 s.',
+    NOT_WORKING,
+    BACK,
   ])
 })
 
@@ -374,7 +376,7 @@ test('stale posts at once; recovery posts once; stale turning into no answer pos
   ctl.state.checkedAt = '2026-01-01T22:46:00Z'
   await w.poll()
   const since = Math.floor(Date.parse('2026-01-01T22:46:00Z') / 1000)
-  assert.deepEqual(posts, [NOT_WORKING(`no fresh reading from YouTube since <t:${since}:t>`)])
+  assert.deepEqual(posts, [NOT_WORKING])
   await w.poll() // still stale: no new line
   assert.equal(posts.length, 1)
   ctl.down = true
@@ -385,7 +387,7 @@ test('stale posts at once; recovery posts once; stale turning into no answer pos
   ctl.down = false
   ctl.state.stale = false
   await w.poll() // fresh at 31 s
-  assert.deepEqual(posts.slice(1), ['✅ The copyright watch is working again, after 31 s.'])
+  assert.deepEqual(posts.slice(1), [BACK])
   await w.poll() // still fresh: no new line
   assert.equal(posts.length, 2)
 })
@@ -408,7 +410,7 @@ test('an outage at start-up follows the same rule, and the saved blur and manual
   assert.deepEqual(posts, [])
   t.mock.timers.tick(1000)
   await flush()
-  assert.deepEqual(posts, [NOT_WORKING('no answer for 30 s')])
+  assert.deepEqual(posts, [NOT_WORKING])
   assert.equal(m.blurOn, true)
   assert.equal(m.muteOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
@@ -452,7 +454,7 @@ test('stale before the notice time posts at once and clears the no-answer timer'
   await w.poll()
   await flush()
   const since = Math.floor(Date.parse('2026-01-01T22:46:00Z') / 1000)
-  assert.deepEqual(posts, [NOT_WORKING(`no fresh reading from YouTube since <t:${since}:t>`)])
+  assert.deepEqual(posts, [NOT_WORKING])
   t.mock.timers.tick(60000)
   await flush()
   assert.equal(posts.length, 1, 'the old outage timer did not post another line')
@@ -460,7 +462,7 @@ test('stale before the notice time posts at once and clears the no-answer timer'
   ctl.state.stale = false
   await w.poll()
   await flush()
-  assert.deepEqual(posts.slice(1), ['✅ The copyright watch is working again, after 1 min 5 s.'])
+  assert.deepEqual(posts.slice(1), [BACK])
 })
 
 test('a post that does not resolve does not delay the blur switch', async (t) => {
@@ -478,7 +480,7 @@ test('a post that does not resolve does not delay the blur switch', async (t) =>
   await flush()
   assert.equal(m.blurOn, true)
   assert.deepEqual(fake.enabled(), ON_A)
-  assert.ok(postCtl.attempts.some(p => /working again/.test(p)))
+  assert.ok(postCtl.attempts.some(p => /see YouTube again/.test(p)))
   const before = fake.count('SetSourceFilterEnabled')
   w.stop()
   await flush()
@@ -494,15 +496,15 @@ test('a failed not-working post is retried on the next poll while the outage las
   t.mock.timers.tick(30000)
   await flush()
   assert.equal(notWorking(posts).length, 0)
-  assert.equal(postCtl.attempts.filter(p => /not working/.test(p)).length, 1)
+  assert.equal(postCtl.attempts.filter(p => /cannot see/.test(p)).length, 1)
   await w.poll()
   await flush()
   assert.equal(notWorking(posts).length, 1)
-  assert.equal(postCtl.attempts.filter(p => /not working/.test(p)).length, 2)
+  assert.equal(postCtl.attempts.filter(p => /cannot see/.test(p)).length, 2)
   ctl.down = false
   await w.poll()
   await flush()
-  assert.match(posts.at(-1), /^✅ The copyright watch is working again/)
+  assert.match(posts.at(-1), /can see YouTube again/)
 })
 
 test('a retried not-working line names the current cause', async (t) => {
@@ -520,7 +522,7 @@ test('a retried not-working line names the current cause', async (t) => {
   await w.poll()
   await flush()
   const since = Math.floor(Date.parse('2026-01-01T22:46:00Z') / 1000)
-  assert.deepEqual(posts, [NOT_WORKING(`no fresh reading from YouTube since <t:${since}:t>`)])
+  assert.deepEqual(posts, [NOT_WORKING])
 })
 
 test('no working-again line goes out if the not-working line was never accepted', async (t) => {
@@ -535,7 +537,7 @@ test('no working-again line goes out if the not-working line was never accepted'
   ctl.down = false
   await w.poll()
   await flush()
-  assert.ok(!posts.some(p => /working again/.test(p)))
+  assert.ok(!posts.some(p => /see YouTube again/.test(p)))
 })
 
 test('a failed working-again post is retried on the next good poll', async (t) => {
@@ -550,15 +552,15 @@ test('a failed working-again post is retried on the next good poll', async (t) =
   ctl.down = false
   await w.poll()
   await flush()
-  assert.ok(!posts.some(p => /working again/.test(p)))
+  assert.ok(!posts.some(p => /see YouTube again/.test(p)))
   await w.poll()
   await flush()
-  assert.deepEqual(posts.filter(p => /working again/.test(p)), [
-    '✅ The copyright watch is working again, after 30 s.',
+  assert.deepEqual(posts.filter(p => /see YouTube again/.test(p)), [
+    BACK,
   ])
   await w.poll()
   await flush()
-  assert.equal(posts.filter(p => /working again/.test(p)).length, 1)
+  assert.equal(posts.filter(p => /see YouTube again/.test(p)).length, 1)
 })
 
 test('a send still in progress is not sent a second time', async (t) => {
@@ -571,7 +573,7 @@ test('a send still in progress is not sent a second time', async (t) => {
   t.mock.timers.tick(30000)
   await flush()
   await w.poll(); await w.poll()
-  assert.equal(postCtl.attempts.filter(p => /not working/.test(p)).length, 1)
+  assert.equal(postCtl.attempts.filter(p => /cannot see/.test(p)).length, 1)
   postCtl.hold = null
   release()
   await flush(); await flush()
@@ -598,7 +600,7 @@ test('a restart during an outage remembers the posted line and its start time', 
   ctl.down = false
   await b.w.poll() // first good answer: recovery with the length from the saved start
   await flush()
-  assert.equal(posts.at(-1), '✅ The copyright watch is working again, after 1 min 30 s.')
+  assert.equal(posts.at(-1), BACK)
   assert.ok(!('coverOutage' in JSON.parse(fs.readFileSync(stateFile, 'utf8'))))
 })
 
@@ -615,11 +617,11 @@ test('saving blur state keeps the saved cover outage', async (t) => {
   assert.ok(saved.coverOutage)
 })
 
-test('an outage save keeps the saved manual blur choice across a restart', async (t) => {
+test('an outage save keeps the saved button blur across a restart', async (t) => {
   const { m, fake, w, posts, ctl, stateFile, spawn } = fakeClock(t, {}, { saved: { on: true, scene: 'Scene A', source: 'manual' } })
   fake.filters['RTMP 1'].Blur = true
   await m.reconcileBlur()
-  assert.equal(m.blurSource, 'manual')
+  assert.equal(m.blurSource, 'button')
   assert.equal(m.blurOn, true)
   ctl.down = true
   await w.poll()
@@ -628,25 +630,25 @@ test('an outage save keeps the saved manual blur choice across a restart', async
   assert.equal(notWorking(posts).length, 1)
   const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
   assert.equal(saved.on, true)
-  assert.equal(saved.source, 'manual')
+  assert.equal(saved.source, 'button')
   assert.ok(saved.coverOutage)
   w.stop()
   t.mock.timers.tick(60000)
   const b = spawn()
   b.fake.filters['RTMP 1'].Blur = true
   await b.m.reconcileBlur()
-  assert.equal(b.m.blurSource, 'manual')
+  assert.equal(b.m.blurSource, 'button')
   assert.equal(b.m.blurOn, true)
   ctl.down = false
   await b.w.poll()
   await flush()
-  assert.equal(posts.at(-1), '✅ The copyright watch is working again, after 1 min 30 s.')
+  assert.equal(posts.at(-1), BACK)
   const after = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
   assert.equal(after.on, true)
-  assert.equal(after.source, 'manual')
+  assert.equal(after.source, 'button')
   assert.ok(!('coverOutage' in after))
   await b.m.reconcileBlur()
-  assert.equal(b.m.blurSource, 'manual')
+  assert.equal(b.m.blurSource, 'button')
   assert.equal(b.m.blurOn, true)
 })
 
@@ -682,7 +684,7 @@ test('stale without a checkedAt follows the 30 s rule, not at once', async (t) =
   assert.deepEqual(posts, [])
   t.mock.timers.tick(1)
   await flush()
-  assert.deepEqual(posts, [NOT_WORKING('no fresh reading from YouTube since unknown')])
+  assert.deepEqual(posts, [NOT_WORKING])
 })
 
 test('active: false posts nothing and starts no outage; a missing active means true', async (t) => {
@@ -749,20 +751,7 @@ test('active: false ends a posted not-working line with one off line; blur and m
   ctl.state.cover = true
   await w.poll()
   await flush()
-  assert.ok(!posts.some(p => /working again/.test(p)))
-})
-
-test('the duration rounds to the nearest second', async (t) => {
-  const { w, posts, ctl } = fakeClock(t)
-  await w.poll()
-  ctl.down = true
-  await w.poll()
-  t.mock.timers.tick(119600)
-  await flush()
-  ctl.down = false
-  await w.poll()
-  await flush()
-  assert.equal(posts.at(-1), '✅ The copyright watch is working again, after 2 min.')
+  assert.ok(!posts.some(p => /see YouTube again/.test(p)))
 })
 
 test('the no-answer line names the configured time, even when posted later', async (t) => {
@@ -776,7 +765,7 @@ test('the no-answer line names the configured time, even when posted later', asy
   t.mock.timers.tick(5000)
   await w.poll()
   await flush()
-  assert.equal(posts.at(-1), NOT_WORKING('no answer for 5 s'))
+  assert.equal(posts.at(-1), NOT_WORKING)
 })
 
 test('for 5 minutes after working again, stale waits 30 s; no answer keeps its 30 s', async (t) => {
@@ -790,7 +779,7 @@ test('for 5 minutes after working again, stale waits 30 s; no answer keeps its 3
   ctl.down = false
   await w.poll() // working again at 30 s
   await flush()
-  assert.match(posts.at(-1), /^✅/)
+  assert.match(posts.at(-1), /^The copyright watch can see/)
   ctl.state.stale = true
   ctl.state.checkedAt = '2026-01-01T22:46:00Z'
   t.mock.timers.tick(2000)
@@ -803,21 +792,21 @@ test('for 5 minutes after working again, stale waits 30 s; no answer keeps its 3
   t.mock.timers.tick(1)
   await flush()
   assert.equal(notWorking(posts).length, 2)
-  assert.match(posts.at(-1), /no fresh reading from YouTube since/)
+  assert.match(posts.at(-1), /cannot see/)
   ctl.state.stale = false
   await w.poll() // working again at 60 s
   await flush()
-  assert.equal(posts.filter(p => /working again/.test(p)).length, 2)
+  assert.equal(posts.filter(p => /see YouTube again/.test(p)).length, 2)
   ctl.down = true
   await w.poll() // no answer at 60 s
   t.mock.timers.tick(30000)
   await flush()
   assert.equal(notWorking(posts).length, 3)
-  assert.equal(posts.at(-1), NOT_WORKING('no answer for 30 s'))
+  assert.equal(posts.at(-1), NOT_WORKING)
   ctl.down = false
   await w.poll() // working again at 90 s
   await flush()
-  assert.equal(posts.filter(p => /working again/.test(p)).length, 3)
+  assert.equal(posts.filter(p => /see YouTube again/.test(p)).length, 3)
   t.mock.timers.tick(5 * 60 * 1000)
   ctl.state.stale = true
   await w.poll() // after the 5 minute window: stale posts at once
@@ -826,23 +815,23 @@ test('for 5 minutes after working again, stale waits 30 s; no answer keeps its 3
 })
 
 for (const [label, cfg] of [
-  ['unset', {}],
+  ['unset', { cover_outage_notice_secs: undefined }],
   ['null', { cover_outage_notice_secs: null }],
   ['empty', { cover_outage_notice_secs: '' }],
   ['negative', { cover_outage_notice_secs: -1 }],
   ['not a number', { cover_outage_notice_secs: 'abc' }],
 ]) {
-  test(`cover_outage_notice_secs ${label} means 30 s`, async (t) => {
+  test(`cover_outage_notice_secs ${label} means 90 s`, async (t) => {
     const { w, posts, ctl } = fakeClock(t, cfg)
     await w.poll()
     ctl.down = true
     await w.poll()
-    t.mock.timers.tick(29999)
+    t.mock.timers.tick(89999)
     await flush()
     assert.deepEqual(posts, [])
     t.mock.timers.tick(1)
     await flush()
-    assert.deepEqual(posts, [NOT_WORKING('no answer for 30 s')])
+    assert.deepEqual(posts, [NOT_WORKING])
   })
 }
 
@@ -856,7 +845,7 @@ test('cover_outage_notice_secs sets the notice time', async (t) => {
   assert.deepEqual(posts, [])
   t.mock.timers.tick(1)
   await flush()
-  assert.deepEqual(posts, [NOT_WORKING('no answer for 5 s')])
+  assert.deepEqual(posts, [NOT_WORKING])
 })
 
 test('a wrong token counts as an outage, not as cover:false', async (t) => {
@@ -871,12 +860,12 @@ test('a wrong token counts as an outage, not as cover:false', async (t) => {
   assert.equal(notWorking(posts).length, 1)
 })
 
-test('a manual press holds against the endpoint until auto', async () => {
+test('a button off during a warning holds against the endpoint until auto', async () => {
   const { m, fake, w, endpoint } = await setup()
   endpoint.set({ cover: true })
   await w.poll()
-  await m.setBlur(false) // manual off
-  assert.equal(m.blurSource, 'manual')
+  await m.setBlur(false) // off for this warning
+  assert.equal(m.blurSource, 'off')
   await w.poll(); await w.poll()
   assert.equal(m.blurOn, false, 'endpoint still says cover but the press holds')
   await m.releaseBlurHold() // /obs blur state:auto
@@ -894,33 +883,6 @@ test('auto with the endpoint saying no cover turns a manual blur off', async () 
   assert.equal(m.blurSource, 'auto')
 })
 
-test('a manual press holds until the next scene, then the endpoint state applies', async () => {
-  const { m, fake, w, endpoint } = await setup()
-  endpoint.set({ cover: true })
-  await w.poll()
-  await m.setBlur(false) // manual off on Scene A
-  fake.emit('SceneTransitionEnded', {}) // same scene: still held
-  await tick()
-  assert.equal(m.blurOn, false)
-  fake.program = 'Scene B'; m.programSceneName = 'Scene B'
-  fake.emit('SceneTransitionEnded', {})
-  await tick()
-  assert.equal(m.blurSource, 'auto')
-  assert.equal(m.blurOn, true)
-  assert.deepEqual(fake.enabled(), { 'RTMP 1': false, 'RTMP 2': true, 'REC 1': false })
-})
-
-test('a manual on is released at the next scene to cover:false', async () => {
-  const { m, fake, w } = await setup()
-  await w.poll()
-  await m.setBlur(true)
-  fake.program = 'Scene B'; m.programSceneName = 'Scene B'
-  fake.emit('SceneTransitionEnded', {})
-  await tick()
-  assert.equal(m.blurOn, false)
-  assert.equal(m.blurSource, 'auto')
-})
-
 test('while the endpoint says cover, blur follows the program to each new scene', async () => {
   const { m, fake, w, endpoint } = await setup()
   endpoint.set({ cover: true })
@@ -933,13 +895,13 @@ test('while the endpoint says cover, blur follows the program to each new scene'
   assert.equal(m.blurSource, 'auto')
 })
 
-test('the source is saved: auto and manual survive in the state file', async () => {
+test('the source is saved: auto and off survive in the state file', async () => {
   const { m, stateFile, w, endpoint } = await setup()
   endpoint.set({ cover: true })
   await w.poll()
   assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { on: true, scene: 'Scene A', source: 'auto' })
   await m.setBlur(false)
-  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { on: false, scene: 'Scene A', source: 'manual' })
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { on: false, scene: 'Scene A', source: 'off', offSince: '2026-01-01T00:00:00Z' })
 })
 
 test('startup: endpoint unreachable and saved auto-on state: nothing is switched off', async () => {
@@ -978,44 +940,35 @@ test('startup: the endpoint answers after OBS connected: off only then', async (
   assert.deepEqual(fake.enabled(), OFF)
 })
 
-test('startup: cover:false does not override a saved manual on for the current scene', async () => {
+test('startup: cover:false does not override a saved button blur', async () => {
   const { m, fake, w } = await setup({}, { saved: { on: true, scene: 'Scene A', source: 'manual' } })
   await w.poll()
   await m.reconcileBlur()
   assert.deepEqual(fake.enabled(), ON_A)
-  assert.equal(m.blurSource, 'manual')
+  assert.equal(m.blurSource, 'button')
   await w.poll()
   assert.deepEqual(fake.enabled(), ON_A)
 })
 
-test('startup: a saved manual off holds against cover:true for the current scene', async () => {
-  const { m, fake, w, endpoint } = await setup({}, { saved: { on: false, scene: 'Scene A', source: 'manual' } })
+test('startup: a saved off for this warning holds against cover:true for the current scene', async () => {
+  const { m, fake, w, endpoint } = await setup({}, { saved: { on: false, scene: 'Scene A', source: 'off' } })
   endpoint.set({ cover: true })
   m.isConnected = false // the poll lands before OBS connects
   await w.poll()
   m.isConnected = true
   await m.reconcileBlur()
   assert.deepEqual(fake.enabled(), OFF)
-  assert.equal(m.blurSource, 'manual')
+  assert.equal(m.blurSource, 'off')
 })
 
-test('startup: a saved manual state for another scene has expired and the endpoint applies', async () => {
-  const { m, fake, w, endpoint } = await setup({}, { saved: { on: false, scene: 'Scene B', source: 'manual' } })
-  endpoint.set({ cover: true })
-  await w.poll()
-  await m.reconcileBlur()
-  assert.deepEqual(fake.enabled(), ON_A)
-  assert.equal(m.blurSource, 'auto')
-})
-
-test('without a cover url the old startup rule stands: off unless saved manual on for this scene', async () => {
+test('without a cover url a saved button blur is restored on the scene now in program', async () => {
   const { m, fake } = await setup({}, { url: false, saved: { on: true, scene: 'Scene B', source: 'manual' } })
   fake.filters['RTMP 2'].Blur = true
   await m.reconcileBlur()
-  assert.deepEqual(fake.enabled(), OFF)
+  assert.deepEqual(fake.enabled(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false })
 })
 
-const notWorking = posts => posts.filter(p => /not working/.test(p))
+const notWorking = posts => posts.filter(p => /cannot see/.test(p))
 
 test('a token the HTTP client rejects never reaches the channel or the log', async () => {
   const logs = []
@@ -1096,11 +1049,11 @@ test('the watch posts when it switches blur, and not when nothing changes', asyn
   assert.match(posts[1], /turned off/)
 })
 
-test('a state file from before the cover (no source) is read as manual', async () => {
+test('a state file from before the cover (no source) is read as a button blur', async () => {
   const { m, fake } = await setup({}, { saved: { on: true, scene: 'Scene A' } })
   m.isConnected = true
-  await m.reconcileBlur() // endpoint answers cover:false later; a manual on must hold
-  assert.equal(m.blurSource, 'manual')
+  await m.reconcileBlur() // endpoint answers cover:false later; the blur must hold
+  assert.equal(m.blurSource, 'button')
   assert.deepEqual(fake.enabled(), ON_A)
 })
 
@@ -1109,10 +1062,10 @@ test('a press that joins an in-flight automatic switch takes the hold', async ()
   fake.delayMs = 5
   const auto = m.setBlur(true, 'auto')
   await tick(2)
-  const press = m.setBlur(true) // manual, same target, joins
+  const press = m.setBlur(true) // button, same target, joins
   await Promise.all([auto, press])
-  assert.equal(m.blurSource, 'manual')
-  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).source, 'manual')
+  assert.equal(m.blurSource, 'button')
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).source, 'button')
 })
 
 test('auto does not act while OBS is still reconciling after a connect', async () => {
@@ -1121,7 +1074,7 @@ test('auto does not act while OBS is still reconciling after a connect', async (
   try {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-'))
     const stateFile = path.join(dir, 'state.json')
-    fs.writeFileSync(stateFile, JSON.stringify({ on: false, scene: 'Scene A', source: 'manual' }))
+    fs.writeFileSync(stateFile, JSON.stringify({ on: false, scene: 'Scene A', source: 'off' }))
     const endpoint = new FakeCover()
     await endpoint.listen()
     test.after(() => endpoint.close())
@@ -1141,7 +1094,7 @@ test('auto does not act while OBS is still reconciling after a connect', async (
     assert.equal(fake.count('SetSourceFilterEnabled'), 0)
     await tick(400) // connect finishes and reconciles
     assert.deepEqual(fake.enabled(), OFF)
-    assert.equal(m.blurSource, 'manual')
+    assert.equal(m.blurSource, 'off')
   } finally { mock.timers.reset() }
 })
 
@@ -1174,7 +1127,7 @@ test('a checkedAt that is not a timestamp is not repeated in the stale post', as
   assert.deepEqual(posts, [])
   t.mock.timers.tick(30000)
   await flush()
-  assert.deepEqual(posts, [NOT_WORKING('no fresh reading from YouTube since unknown')])
+  assert.deepEqual(posts, [NOT_WORKING])
 })
 
 // A manager driven through the real connect path, with the reconnect timer fired by hand.
@@ -1240,87 +1193,64 @@ const programChanged = (fake, scene) => {
 }
 const ended = (fake) => fake.emit('SceneTransitionEnded', {})
 const savedState = (file) => JSON.parse(fs.readFileSync(file, 'utf8'))
-/** Count the writes that release a manual hold (manual -> auto) through the switch's state. */
-function countReleases(m) {
-  const count = { n: 0 }
-  let source = m.blurSource
-  Object.defineProperty(m, 'blurSource', {
-    get: () => source,
-    set: (next) => { if (source === 'manual' && next === 'auto') count.n++; source = next },
-  })
-  return count
-}
-
-test('#20: an interrupted transition (no SceneTransitionEnded) releases a manual on', async () => {
+test('#20: after an interrupted transition (no SceneTransitionEnded) a button blur follows', async () => {
   const { m, fake, w, stateFile } = await setup()
   await w.poll()
   await m.setBlur(true)
   programChanged(fake, 'Scene B')
   await tick()
-  assert.equal(m.blurSource, 'auto')
-  assert.equal(m.blurOn, false)
-  assert.deepEqual(fake.enabled(), OFF)
-  assert.equal(savedState(stateFile).source, 'auto')
+  assert.equal(m.blurSource, 'button')
+  assert.deepEqual(fake.enabled(), ON_B)
+  assert.equal(savedState(stateFile).source, 'button')
 })
 
-test('#20: without a cover endpoint an interrupted transition also releases a manual on', async () => {
-  const { m, fake } = await setup({}, { url: false })
-  await m.setBlur(true)
-  programChanged(fake, 'Scene B')
-  await tick()
-  assert.equal(m.blurOn, false)
-  assert.deepEqual(fake.enabled(), OFF)
-})
-
-test('#20: an interrupted transition releases a manual off while cover is on', async () => {
+test('#20: after an interrupted transition off for this warning stays off', async () => {
   const { m, fake, w, endpoint } = await setup()
   endpoint.set({ cover: true })
   await w.poll()
   await m.setBlur(false)
   programChanged(fake, 'Scene B')
   await tick()
-  assert.equal(m.blurSource, 'auto')
-  assert.deepEqual(fake.enabled(), ON_B)
+  assert.equal(m.blurSource, 'off')
+  assert.deepEqual(fake.enabled(), OFF)
 })
 
 for (const [name, events] of [
   ['changed then ended', [(fake) => programChanged(fake, 'Scene B'), ended]],
   ['ended then changed', [(fake) => { fake.program = 'Scene B'; ended(fake) }, (fake) => programChanged(fake, 'Scene B')]],
 ]) {
-  test(`#20: a completed transition or Cut releases once (${name})`, async () => {
+  test(`#20: a completed transition or Cut moves the blur once (${name})`, async () => {
     const { m, fake, w } = await setup()
     await w.poll()
     await m.setBlur(true)
-    const releases = countReleases(m)
     const before = fake.count('SetSourceFilterEnabled')
     for (const event of events) event(fake)
     await tick()
-    assert.equal(releases.n, 1)
-    assert.equal(m.blurOn, false)
-    assert.equal(fake.count('SetSourceFilterEnabled') - before, 3) // one off pass over 3 sources
+    assert.deepEqual(fake.enabled(), ON_B)
+    assert.equal(fake.count('SetSourceFilterEnabled') - before, 3) // one pass over 3 sources
   })
 }
 
-test('#20: a manual choice made after the scene change is kept when SceneTransitionEnded arrives', async () => {
+test('#20: a press made after the scene change is kept when SceneTransitionEnded arrives', async () => {
   const { m, fake, w, stateFile } = await setup()
   await w.poll()
   programChanged(fake, 'Scene B')
   await m.setBlur(true)
   ended(fake)
   await tick()
-  assert.equal(m.blurSource, 'manual')
+  assert.equal(m.blurSource, 'button')
   assert.deepEqual(fake.enabled(), ON_B)
   assert.equal(savedState(stateFile).scene, 'Scene B')
 })
 
-// A switch still writing when the program moves: the choice belongs to the scene at the press.
-for (const [name, cover, on, expected] of [
-  ['manual on, cover off', false, true, OFF],
-  ['manual on, cover on', true, true, ON_B],
-  ['manual off, cover off', false, false, OFF],
-  ['manual off, cover on', true, false, ON_B],
+// A switch still writing when the program moves: the press holds on the new scene.
+for (const [name, cover, on, holder, expected] of [
+  ['button on, cover off', false, true, 'button', ON_B],
+  ['button on, cover on', true, true, 'button', ON_B],
+  ['button off, cover off', false, false, 'auto', OFF],
+  ['button off, cover on', true, false, 'off', OFF],
 ]) {
-  test(`#20: a press in flight at the scene change is released (${name})`, async () => {
+  test(`#20: a press in flight at the scene change holds (${name})`, async () => {
     const { m, fake, w, endpoint } = await setup()
     endpoint.set({ cover })
     await w.poll()
@@ -1329,9 +1259,8 @@ for (const [name, cover, on, expected] of [
     programChanged(fake, 'Scene B') // before the switch has read anything
     await press
     await tick(100)
-    assert.equal(m.blurSource, 'auto')
+    assert.equal(m.blurSource, holder)
     assert.deepEqual(fake.enabled(), expected)
-    assert.equal(m.blurOn, cover)
   })
 }
 
@@ -1344,12 +1273,12 @@ test('#20: a press on the new scene does not join the switch started on the old 
   const press = m.setBlur(true)
   await Promise.all([old, press])
   await tick(100)
-  assert.equal(m.blurSource, 'manual')
+  assert.equal(m.blurSource, 'button')
   assert.equal(m.blurScene, 'Scene B')
   assert.deepEqual(fake.enabled(), ON_B)
 })
 
-test('#20: a press that joined an automatic switch before the scene changed does not take the hold', async () => {
+test('#20: a press that joined an automatic switch before the scene changed keeps the hold', async () => {
   const { m, fake, w } = await setup({}, { url: false })
   fake.delayMs = 5
   const auto = m.setBlur(true, 'auto')
@@ -1357,10 +1286,11 @@ test('#20: a press that joined an automatic switch before the scene changed does
   programChanged(fake, 'Scene B')
   await Promise.all([auto, press])
   await tick(100)
-  assert.equal(m.blurSource, 'auto')
+  assert.equal(m.blurSource, 'button')
+  assert.deepEqual(fake.enabled(), ON_B)
 })
 
-test('#20: a scene change while the saved manual state is being restored releases it', async () => {
+test('#20: a scene change while a saved button blur is being restored moves it', async () => {
   // The real connect path, which holds auto off until the reconcile ends.
   mock.timers.enable({ apis: ['setInterval'] })
   try {
@@ -1384,9 +1314,9 @@ test('#20: a scene change while the saved manual state is being restored release
     mock.timers.tick(10)
     await tick(100)
     m.close()
-    assert.equal(m.blurSource, 'auto')
-    assert.equal(m.blurOn, false)
-    assert.deepEqual(fake.enabled(), OFF)
+    assert.equal(m.blurSource, 'button')
+    assert.equal(m.blurOn, true)
+    assert.deepEqual(fake.enabled(), ON_B)
   } finally {
     mock.timers.reset()
   }
@@ -1426,8 +1356,8 @@ async function onA({ cover, manual }) {
 
 // The fake's trigger sends CurrentProgramSceneChanged at once, mid-fade.
 for (const [name, state, after] of [
-  ['manual on, cover off', { cover: false, manual: true }, OFF],
-  ['manual on, cover on', { cover: true, manual: true }, ON_B],
+  ['button on, cover off', { cover: false, manual: true }, ON_B],
+  ['button on, cover on', { cover: true, manual: true }, ON_B],
   ['auto, cover on', { cover: true }, ON_B],
 ]) {
   test(`review: bot transition, program change before ended: nothing comes off until ended (${name})`, async () => {
@@ -1439,7 +1369,7 @@ for (const [name, state, after] of [
     assert.deepEqual(fake.enabled(), ON_A)
     ended(fake)
     await tick(50)
-    assert.equal(m.blurSource, 'auto')
+    assert.equal(m.blurSource, state.manual ? 'button' : 'auto')
     assert.deepEqual(fake.enabled(), after)
     await tick(500)
     assert.deepEqual(fake.enabled(), after)
@@ -1461,17 +1391,18 @@ for (const [name, state, after] of [
     await botTransition(m, fake, { change: false })
     assert.equal(triggered, 1)
     await tick(50)
-    assert.equal(m.blurSource, 'auto')
+    assert.equal(m.blurSource, state.manual ? 'button' : 'auto')
     assert.deepEqual(fake.enabled(), after) // without waiting for the guard
   })
 
-  test(`review: interrupted bot transition: released when the guard ends (${name})`, async () => {
+  test(`review: interrupted bot transition: moved when the guard ends (${name})`, async () => {
     const { m, fake } = await onA(state)
     started(fake)
     await botTransition(m, fake)
     assert.deepEqual(fake.enabled(), ON_A)
-    await tick(600)
-    assert.equal(m.blurSource, 'auto')
+    // The fade's timers can run late on a busy host: wait for the blur to move, not for a time.
+    await waitFor(() => isDeepStrictEqual(fake.enabled(), after), { message: 'the guard ends' })
+    assert.equal(m.blurSource, state.manual ? 'button' : 'auto')
     assert.deepEqual(fake.enabled(), after)
   })
 }
@@ -1485,22 +1416,22 @@ test('review: with no audio to fade the guard ends at the trigger; the blur stil
   await tick(100)
   assert.deepEqual(fake.enabled(), ON_A)
   await tick(400)
-  assert.deepEqual(fake.enabled(), OFF)
+  assert.deepEqual(fake.enabled(), ON_B)
 })
 
-test('review: a manual choice made on the new scene mid-fade is kept', async () => {
+test('review: a press made on the new scene mid-fade is kept', async () => {
   for (const finish of [ended, () => {}]) {
     const { m, fake } = await onA({ cover: false, manual: true })
     await botTransition(m, fake)
     await m.setBlur(true)
     finish(fake)
     await tick(600)
-    assert.equal(m.blurSource, 'manual')
+    assert.equal(m.blurSource, 'button')
     assert.deepEqual(fake.enabled(), ON_B)
   }
 })
 
-test('review: a transition made in OBS holds the release until it has ended', async () => {
+test('review: a transition made in OBS holds the blur where it is until it has ended', async () => {
   for (const state of [{ cover: false, manual: true }, { cover: true }]) {
     const { m, fake, w } = await onA(state)
     started(fake)
@@ -1510,10 +1441,27 @@ test('review: a transition made in OBS holds the release until it has ended', as
     assert.deepEqual(fake.enabled(), ON_A)
     ended(fake)
     await tick()
-    assert.equal(m.blurSource, 'auto')
-    assert.deepEqual(fake.enabled(), state.cover ? ON_B : OFF)
+    assert.equal(m.blurSource, state.manual ? 'button' : 'auto')
+    assert.deepEqual(fake.enabled(), ON_B)
   }
 })
+
+for (const [name, state, release] of [
+  ['a clear reading', { cover: true }, ({ w, endpoint }) => { endpoint.set({ cover: false }); return w.poll() }],
+  ['/obs blur state:auto', { cover: false, manual: true }, ({ m }) => m.releaseBlurHold()],
+]) {
+  test(`review: ${name} during a transition takes the blur off only once it has ended`, async () => {
+    const s = await onA(state)
+    started(s.fake)
+    programChanged(s.fake, 'Scene B')
+    await release(s)
+    await tick()
+    assert.deepEqual(s.fake.enabled(), ON_A)
+    ended(s.fake)
+    await tick(50)
+    assert.deepEqual(s.fake.enabled(), OFF)
+  })
+}
 
 test('review: cover turning on during a transition still blurs at once', async () => {
   const { m, fake, w, endpoint } = await setup()
@@ -1526,7 +1474,7 @@ test('review: cover turning on during a transition still blurs at once', async (
 })
 
 // A switch queued behind another one when the program moves must not be written for the old scene.
-for (const [name, on, source] of [['manual on', true, 'manual'], ['manual off', false, 'manual'], ['auto on', true, 'auto']]) {
+for (const [name, on, source] of [['button on', true, 'button'], ['button off', false, 'button'], ['auto on', true, 'auto']]) {
   test(`review: a queued switch from the old scene writes nothing for it (${name})`, async () => {
     const { m, fake, w, endpoint } = await setup()
     endpoint.set({ cover: true })
@@ -1540,7 +1488,33 @@ for (const [name, on, source] of [['manual on', true, 'manual'], ['manual off', 
     await tick(100)
     const enabledOld = fake.log.slice(from).filter(([r, d]) => r === 'SetSourceFilterEnabled' && d.sourceName === OUT_A && d.filterEnabled)
     assert.equal(enabledOld.length, on ? 0 : 1) // !on: the switch already in flight was itself an "on" for the old scene
-    assert.equal(m.blurSource, 'auto')
-    assert.deepEqual(fake.enabled(), ON_B)
+    assert.equal(m.blurSource, source === 'auto' ? 'auto' : on ? 'button' : 'off')
+    assert.deepEqual(fake.enabled(), on ? ON_B : OFF)
   })
 }
+
+test('#54: each request says whether the bot reaches OBS', async (t) => {
+  const endpoint = new FakeCover()
+  await endpoint.listen()
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cover-test-')), 'state.json')
+  const conf = { blur_state_file: stateFile, unison_cover_url: endpoint.url, unison_cover_token: 'test-token' }
+  const fake = new FakeObs()
+  let reachable = false
+  fake.connect = async () => { if (!reachable) throw new Error('synthetic: no OBS') }
+  fake.disconnect = () => {}
+  const m = new ObsManager({ get: k => conf[k] }, null, { client: fake, reconnectIntervalMs: 20 })
+  t.after(() => { m.close(); return endpoint.close() })
+  const w = new CoverWatcher({ get: k => conf[k] }, m, async () => {})
+  const said = async () => { await w.poll(); return endpoint.requests.at(-1).obs }
+
+  assert.equal(await said(), 'no', 'not connected yet')
+  reachable = true
+  await waitFor(() => m.isConnected, { message: 'connect' })
+  assert.equal(await said(), 'yes')
+  reachable = false
+  fake.emit('ConnectionClosed')
+  assert.equal(await said(), 'no', 'the connection closed')
+  reachable = true
+  await waitFor(() => m.isConnected, { message: 'reconnect' })
+  assert.equal(await said(), 'yes')
+})

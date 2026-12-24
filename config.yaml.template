@@ -33,12 +33,12 @@ obs_hub_ws_password: ""
 # mute_state_file: mute-state.json
 
 # Copyright watch (optional). With a URL set, the bot polls it and drives the blur switch from the
-# answer {cover, since, checkedAt, stale}. Without one, blur is manual only. Mute is always manual.
+# answer {cover, since, checkedAt, stale}. Without one, blur is only by the button and /obs blur. Mute is always manual.
 unison_cover_url: https://app.example.invalid/api/cover.json
 unison_cover_token: replace-with-cover-token
 # Seconds between polls. Defaults to 2.
 # cover_poll_secs: 2
 # Seconds before a poll is given up as an outage. Defaults to 1.5.
 # cover_timeout_secs: 1.5
-# Seconds without a usable answer before the channel says the watch is not working. Defaults to 30; empty means 30.
-# cover_outage_notice_secs: 30
+# Seconds without a usable answer before the channel says the watch is not working. Defaults to 90; empty means 90.
+# cover_outage_notice_secs: 90

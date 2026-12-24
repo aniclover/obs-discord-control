@@ -59,7 +59,7 @@ test('a good hub passes every step and nothing is left behind', async () => {
   const fake = hub()
   const { result, lines } = await run(fake)
   assert.equal(result.passed, true, lines.join('\n'))
-  assert.equal(lines.at(-1), 'RESULT: PASS (22/22 steps)')
+  assert.equal(lines.at(-1), 'RESULT: PASS (28/28 steps)')
   assert.match(line(lines, 'RTMP All scene items restored'), /^PASS /)
   untouched(fake)
 })
@@ -202,14 +202,14 @@ test('a transition-ended event that comes late still passes', async () => {
   untouched(fake)
 })
 
-test('without a transition-ended event both scene steps fail and say so; blur-off cannot pass on blur already off', async () => {
+test('without a transition-ended event both scene steps fail and say so, and the run cannot pass', async () => {
   const fake = hub('never')
   const { result, lines } = await run(fake, { deadlineMs: 700 })
   assert.equal(result.passed, false)
-  for (const step of ['blur follows the program', 'a manual off is released']) {
+  for (const step of ['blur follows the program', '/obs blur state:off holds across a scene change']) {
     assert.match(line(lines, step), /^FAIL .*no SceneTransitionEnded from OBS/)
   }
-  assert.match(line(lines, 'cover: false switches blur off'), /^FAIL .*blur before \[\]/)
+  assert.match(line(lines, 'cover: false switches blur off'), /^FAIL /)
   assert.match(lines.at(-1), /^RESULT: FAIL/)
   untouched(fake)
 })

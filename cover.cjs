@@ -5,9 +5,12 @@ const fs = require('node:fs')
 const { saveStateFile } = require('./obs.cjs')
 
 const DEFAULT_TIMEOUT_SECS = 1.5
-const DEFAULT_OUTAGE_NOTICE_SECS = 30
+const DEFAULT_OUTAGE_NOTICE_SECS = 90
 const BACKOFF_MAX_MS = 10000
 const FLAP_WINDOW_MS = 5 * 60 * 1000
+const REMIND_MS = 30 * 60 * 1000
+const BLIND_TEXT = '⚠️ The copyright watch cannot see YouTube. The blur stays as it is. Watch the stream for a suspension yourselves and act by hand until I say the watch is back.'
+const BACK_TEXT = 'The copyright watch can see YouTube again.'
 const OFF_TEXT = 'ℹ️ The copyright watch is off now: there is no stream to watch.'
 // The endpoint's text is posted only if it is a timestamp: a wrong URL could echo the request headers back.
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:?\d{2})?$/
@@ -16,22 +19,6 @@ function timestampMs(value) {
   if (!TIMESTAMP.test(value)) return null
   const ms = Date.parse(value)
   return Number.isFinite(ms) ? ms : null
-}
-
-function staleSince(checkedAt) {
-  const ms = timestampMs(checkedAt)
-  return ms === null ? 'unknown' : `<t:${Math.floor(ms / 1000)}:t>`
-}
-
-function formatDuration(ms) {
-  const secs = Math.max(0, Math.round(ms / 1000))
-  if (secs < 60) return `${secs} s`
-  const mins = Math.floor(secs / 60)
-  const rest = secs % 60
-  if (mins < 60) return rest ? `${mins} min ${rest} s` : `${mins} min`
-  const hours = Math.floor(mins / 60)
-  const restMins = mins % 60
-  return restMins ? `${hours} h ${restMins} min` : `${hours} h`
 }
 
 module.exports.CoverWatcher = class {
@@ -53,16 +40,17 @@ module.exports.CoverWatcher = class {
   #outageSince = null
   #logical = 'good' // 'good' | 'outage' | 'off'
   #outageCause = null // 'noanswer' | 'stale'
+  #watching = true // false only after a fresh answer of active: false. Without one, nobody knows whether the watch works
+  #postedAt = null // when the blind text last went out
   #staleCheckedAt = null
   #channelNotWorking = false // Discord accepted a not-working line and it has not ended
   #noticeSending = false
   #owedNotice = false
-  #recoveryLengthMs = null
   #recoveredAt = null
 
   /**
    * @param nconf config with unison_cover_url, unison_cover_token, cover_poll_secs (default 2),
-   *   cover_outage_notice_secs (default 30), blur_state_file
+   *   cover_outage_notice_secs (default 90), blur_state_file
    * @param obs ObsManager
    * @param post async (text) => void; posts a line in the control channel
    */
@@ -84,6 +72,7 @@ module.exports.CoverWatcher = class {
     if (saved) {
       this.#channelNotWorking = true
       this.#outageSince = saved.since
+      this.#postedAt = saved.postedAt ?? Date.now()
       this.#logical = 'outage'
     }
   }
@@ -128,7 +117,7 @@ module.exports.CoverWatcher = class {
       const saved = JSON.parse(fs.readFileSync(this.#stateFile, 'utf8'))
       if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return null
       const since = saved.coverOutage?.since
-      return Number.isFinite(since) ? { since } : null
+      return Number.isFinite(since) ? { since, postedAt: saved.coverOutage.postedAt } : null
     } catch (err) {
       return null
     }
@@ -136,7 +125,7 @@ module.exports.CoverWatcher = class {
 
   #saveCoverOutage() {
     saveStateFile(this.#stateFile, {
-      coverOutage: this.#channelNotWorking ? { since: this.#outageSince } : undefined,
+      coverOutage: this.#channelNotWorking ? { since: this.#outageSince, postedAt: this.#postedAt } : undefined,
     }, 'cover')
   }
 
@@ -154,13 +143,6 @@ module.exports.CoverWatcher = class {
     })
     this.#postQueue = run.then(() => {})
     return run
-  }
-
-  #notWorkingText() {
-    const bracket = this.#outageCause === 'stale'
-      ? `no fresh reading from YouTube since ${staleSince(this.#staleCheckedAt)}`
-      : `no answer for ${formatDuration(this.#outageNoticeMs)}`
-    return `⚠️ The copyright watch is not working (${bracket}). Blur stays as it is. Watch YouTube Studio yourself and use the buttons. I will post here when it is back.`
   }
 
   #stalePostsAtOnce() {
@@ -187,6 +169,7 @@ module.exports.CoverWatcher = class {
       if (ok) {
         this.#owedNotice = false
         this.#channelNotWorking = true
+        this.#postedAt = Date.now()
         this.#saveCoverOutage()
         this.#syncNotice()
       } else if (this.#logical === 'outage') {
@@ -194,7 +177,6 @@ module.exports.CoverWatcher = class {
       } else {
         this.#owedNotice = false
         if (!this.#channelNotWorking && this.#logical === 'good') {
-          this.#recoveryLengthMs = null
           this.#outageSince = Date.now()
         }
       }
@@ -203,12 +185,10 @@ module.exports.CoverWatcher = class {
 
   #sendRecovery() {
     this.#noticeSending = true
-    const text = `✅ The copyright watch is working again, after ${formatDuration(this.#recoveryLengthMs)}.`
-    this.#enqueuePost(text, ok => {
+    this.#enqueuePost(BACK_TEXT, ok => {
       this.#noticeSending = false
       if (ok) {
         this.#channelNotWorking = false
-        this.#recoveryLengthMs = null
         this.#recoveredAt = Date.now()
         this.#outageSince = Date.now()
         this.#saveCoverOutage()
@@ -223,7 +203,6 @@ module.exports.CoverWatcher = class {
       this.#noticeSending = false
       if (ok) {
         this.#channelNotWorking = false
-        this.#recoveryLengthMs = null
         this.#outageSince = Date.now()
         this.#saveCoverOutage()
         this.#syncNotice()
@@ -236,22 +215,23 @@ module.exports.CoverWatcher = class {
     if (this.#noticeSending) return
     if (this.#channelNotWorking) {
       if (this.#logical === 'good') {
-        if (this.#recoveryLengthMs === null) this.#recoveryLengthMs = Math.max(0, Date.now() - this.#outageSince)
         this.#sendRecovery()
       } else if (this.#logical === 'off') {
         this.#sendOff()
+      } else if (Date.now() - this.#postedAt >= REMIND_MS) {
+        this.#sendNotice(BLIND_TEXT) // again, for operators whose shift started later
       }
       return
     }
-    if (this.#logical !== 'outage') return
+    if (this.#logical !== 'outage' || !this.#watching) return
     if (this.#owedNotice) {
       this.#clearOutageTimer()
-      this.#sendNotice(this.#notWorkingText())
+      this.#sendNotice(BLIND_TEXT)
       return
     }
     if (this.#stalePostsAtOnce() || force) {
       this.#clearOutageTimer()
-      this.#sendNotice(this.#notWorkingText())
+      this.#sendNotice(BLIND_TEXT)
       return
     }
     this.#armOutageNotice()
@@ -266,7 +246,11 @@ module.exports.CoverWatcher = class {
     let failure = null
     try {
       const res = await fetch(this.#url, {
-        headers: { Authorization: `Bearer ${this.#token}` },
+        headers: {
+          Authorization: `Bearer ${this.#token}`,
+          // A bot that asks on time but has lost OBS can blur nothing.
+          'X-OBS-Connected': this.#obs.isConnected ? 'yes' : 'no',
+        },
         signal: AbortSignal.timeout(this.#timeoutMs)
       })
       if (!res.ok) {
@@ -285,19 +269,21 @@ module.exports.CoverWatcher = class {
       this.#logical = 'outage'
       this.#outageCause = 'noanswer'
       this.#staleCheckedAt = null
-      this.#recoveryLengthMs = null
+      // With no stream watched, time without an answer is not blind time.
+      if (!this.#watching) this.#outageSince = Date.now()
       this.#syncNotice()
       return
     }
     this.#failures = 0
+    this.#watching = body.active !== false
 
     if (body.active === false) {
+      this.#obs.setCoverIdle?.()
       this.#clearOutageTimer()
       this.#logical = 'off'
       this.#outageCause = null
       this.#staleCheckedAt = null
       this.#owedNotice = false
-      this.#recoveryLengthMs = null
       if (!this.#channelNotWorking) this.#outageSince = Date.now()
       this.#syncNotice()
       return
@@ -307,7 +293,6 @@ module.exports.CoverWatcher = class {
       this.#logical = 'outage'
       this.#outageCause = 'stale'
       this.#staleCheckedAt = body.checkedAt
-      this.#recoveryLengthMs = null
       this.#clearOutageTimer()
       this.#syncNotice()
       return
@@ -320,16 +305,14 @@ module.exports.CoverWatcher = class {
     this.#owedNotice = false
     this.#clearOutageTimer()
     if (this.#channelNotWorking || this.#noticeSending) {
-      if (this.#recoveryLengthMs === null) this.#recoveryLengthMs = Math.max(0, now - this.#outageSince)
     } else {
-      this.#recoveryLengthMs = null
       this.#outageSince = now
     }
 
     let blurLine = null
     try {
-      await this.#obs.setCoverState(body.cover)
-      if (this.#obs.blurOn !== this.#lastBlur && this.#obs.blurSource === 'auto') {
+      await this.#obs.setCoverState(body.cover, body.since)
+      if (this.#obs.blurOn !== this.#lastBlur && this.#obs.blurByWatch) {
         blurLine = `Blur turned ${this.#obs.blurOn ? 'on' : 'off'} by the copyright watch.`
       }
       this.#lastBlur = this.#obs.blurOn

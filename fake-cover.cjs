@@ -12,7 +12,7 @@ class FakeCover {
     this.inFlight = 0
     this.maxInFlight = 0
     this.down = false      // true: drop connections (outage)
-    this.requests = []     // {url, auth}
+    this.requests = []     // {url, auth, obs}
     this.server = http.createServer(async (req, res) => {
       this.inFlight++
       this.maxInFlight = Math.max(this.maxInFlight, this.inFlight)
@@ -21,7 +21,7 @@ class FakeCover {
   }
   async #handle(req, res) {
     {
-      this.requests.push({ url: req.url, auth: req.headers.authorization })
+      this.requests.push({ url: req.url, auth: req.headers.authorization, obs: req.headers['x-obs-connected'] })
       if (this.delayMs) await new Promise(r => setTimeout(r, this.delayMs))
       if (this.down) return req.socket.destroy()
       if (req.headers.authorization !== `Bearer ${this.token}`) {
