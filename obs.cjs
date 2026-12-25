@@ -160,8 +160,6 @@ module.exports.ObsManager = class {
   previewSceneIndex = -1
   programSources = []
   previewSources = []
-  rtmpAllSources = []
-  rtmpAllMap = new Map()
   scenes = []
   transitionTargetDB = -10;
   #defaultTargetDB = DEFAULT_TARGET_DB
@@ -194,6 +192,8 @@ module.exports.ObsManager = class {
   #mediaReads = new Map() // input name -> reads started, to tell an overtaken one
   // The preview source's meter: {name, since, listedAt?, peaks: [{at, mul}], falling in level}
   #meter = null
+  // Set by the connect setup. A manager that never ran it (the blur and cover hub checks) writes no "RTMP All" item.
+  #managesRtmpAll = false
 
   // Blur: one switch for the program picture. blurOn is the committed state; blurSource is one of BLUR_HOLDERS.
   blurOn = false
@@ -269,13 +269,20 @@ module.exports.ObsManager = class {
   }
 
   /**
-   * Media sources listed under "RTMP All". Read on every call so sources added
-   * or renamed mid-show are picked up. A failure propagates: an empty list
+   * The media items of "RTMP All", read on every use: an item can be added, removed or re-added mid-show, a source
+   * renamed, and a source can have more than one item.
+   */
+  async #listRtmpAllItems() {
+    const resp = await this.#call('GetSceneItemList', {sceneName: RTMP_ALL_SCENE})
+    return resp.sceneItems.filter(s => s.inputKind === 'ffmpeg_source')
+  }
+
+  /**
+   * Media sources listed under "RTMP All". A failure propagates: an empty list
    * would let a switch claim success without touching any filter.
    */
   async #listBlurSources() {
-    const resp = await this.#call('GetSceneItemList', {sceneName: RTMP_ALL_SCENE})
-    return [...new Set(resp.sceneItems.filter(s => s.inputKind === 'ffmpeg_source').map(s => s.sourceName))]
+    return [...new Set((await this.#listRtmpAllItems()).map(s => s.sourceName))]
   }
 
   #saveBlurState(on, scene) {
@@ -2177,21 +2184,18 @@ module.exports.ObsManager = class {
 
   async #syncRtmpAll() {
     // With a side not read its list is empty, which would switch its item off for a moment.
-    if (this.#notRead.program || this.#notRead.preview) return
+    const unread = () => this.#notRead.program || this.#notRead.preview
+    if (!this.#managesRtmpAll || unread()) return
 
-    const trackMap = new Map(this.rtmpAllMap);
+    const items = await this.#listRtmpAllItems()
+    // A scene may have changed while OBS answered: the read that follows it syncs again.
+    if (unread()) return
 
-    for (const s of this.programSources.concat(this.previewSources)) {
-      const rs = trackMap.get(s.sourceName)
-      if (rs) {
-        trackMap.delete(s.sourceName)
-        await this.#call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: rs.sceneItemId, sceneItemEnabled: true})
-      }
-    }
-
-    for (const rs of trackMap.values()) {
-      await this.#call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: rs.sceneItemId, sceneItemEnabled: false})
-    }
+    const wanted = new Set([...this.programSources, ...this.previewSources].map((s) => s.sourceName))
+    const set = (item, sceneItemEnabled) =>
+      this.#call('SetSceneItemEnabled', {sceneName: RTMP_ALL_SCENE, sceneItemId: item.sceneItemId, sceneItemEnabled})
+    for (const item of items.filter((i) => wanted.has(i.sourceName))) await set(item, true)
+    for (const item of items.filter((i) => !wanted.has(i.sourceName))) await set(item, false)
   }
 
   async #fetchSources(sceneName) {
@@ -2265,15 +2269,10 @@ module.exports.ObsManager = class {
     this.isConnected = true
     try {
       this.scenes = await this.fetchSceneList();
-      for (const scene of this.scenes) {
-        if (scene.sceneName == "RTMP All") {
-          this.rtmpAllSources = await this.#fetchSources(scene.sceneName);
-          console.log("Fetched RTMP All sources. Count: "+this.rtmpAllSources.length)
-          this.rtmpAllMap = new Map(this.rtmpAllSources.map((s) => [s.sourceName, s]));
-          for (const s of this.rtmpAllSources) {
-            // console.log(s)
-            await this.#call('SetSceneItemEnabled', {sceneName: "RTMP All", sceneItemId: s.sceneItemId, sceneItemEnabled: false});
-          }
+      this.#managesRtmpAll = this.scenes.some((scene) => scene.sceneName === RTMP_ALL_SCENE)
+      if (this.#managesRtmpAll) {
+        for (const item of await this.#listRtmpAllItems()) {
+          await this.#call('SetSceneItemEnabled', {sceneName: RTMP_ALL_SCENE, sceneItemId: item.sceneItemId, sceneItemEnabled: false});
         }
       }
       await this.#readScene('program', (name) => this.#updateProgramScene(name))

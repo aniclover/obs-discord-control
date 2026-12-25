@@ -116,7 +116,6 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       }, { message: 'RTMP All end state' })
       await quiet()
 
-      assert.deepEqual(manager.rtmpAllSources.map((s) => s.sourceName), ['RTMP 1', 'RTMP 2', 'REC 1'])
       assert.deepEqual(enabled(), { 'RTMP 1': true, 'RTMP 2': true, 'REC 1': false })
       assert.ok(fake.requestsOf('SetSceneItemEnabled').every((r) => r.requestData.sceneName === 'RTMP All'))
       // The hide pass came first: the first three writes disable every item
