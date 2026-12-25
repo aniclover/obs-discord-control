@@ -203,7 +203,7 @@ async function studio(t, { onUpdate = null, swapOnTrigger = true, requestTimeout
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const fake = new FakeObs()
   fake.inputs['RTMP 2'].volumeDb = -100
-  const m = new ObsManager({ get: () => undefined }, onUpdate && (() => onUpdate(m)), { client: fake, autoConnect: false, requestTimeoutMs })
+  const m = new ObsManager({ get: () => undefined }, onUpdate && (() => onUpdate(m)), { client: fake, autoConnect: false, requestTimeoutMs, now: () => Date.now() })
   m.isConnected = true
   const show = (program, preview) => {
     fake.program = program
@@ -369,7 +369,7 @@ for (const [changed, during, check] of [
   ['the fade time', ({ m }) => { m.transitionCrossfadeDurationSecs = 1 },
     async ({ t, lastWrite }) => {
       await advance(t, 5000)
-      assert.ok(lastWrite('REC 1').inputVolumeDb < -30, 'still fading over 10 s')
+      assert.ok(lastWrite('REC 1').inputVolumeDb < -16, 'still fading over 10 s') // -18.5 halfway; -12.5 over 1 s
       await advance(t, 9000)
     }],
   ['the visual delay', ({ m }) => { m.transitionVisualDelaySecs = 1 },
@@ -434,8 +434,9 @@ for (const [side, refused] of [['outgoing', 'RTMP 1'], ['incoming', 'RTMP 2']]) 
       assert.equal(writesAtClear, volumeWrites(fake).length, 'no write after the guard cleared')
       assert.deepEqual(volumeWrites(fake, 'RTMP 1').at(-1), { inputName: 'RTMP 1', inputVolumeMul: 0 })
       assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
-      // Refused for good, the incoming source stays where OBS last accepted it: 28 steps up from the -80 dB lift.
-      assert.equal(fake.inputs['RTMP 2'].volumeDb, lasting && side === 'incoming' ? -66 : 0)
+      // Refused for good, the incoming source stays where OBS last accepted it: the curve 2.8 s in (target 0 dB).
+      const level = fake.inputs['RTMP 2'].volumeDb
+      assert.equal(Math.round(level * 100) / 100, lasting && side === 'incoming' ? -11.06 : 0)
       assert.equal((await m.transition()).ignored, false)
       await advance(t, 13000)
     })

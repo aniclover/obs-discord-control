@@ -101,6 +101,7 @@ test('mute_preview sends the fader to -inf; unmute brings it to the target', asy
 
 test('a slow OBS never overlaps two fade ticks or takes a fader past the target', async () => {
   const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
+  m.transitionCrossfadeDurationSecs = 0.5
   const inFlight = new Map()
   const maxInFlight = new Map()
   m.obs.call = async (name, args) => {
@@ -113,19 +114,19 @@ test('a slow OBS never overlaps two fade ticks or takes a fader past the target'
     const current = (inFlight.get(args.inputName) ?? 0) + 1
     inFlight.set(args.inputName, current)
     maxInFlight.set(args.inputName, Math.max(maxInFlight.get(args.inputName) ?? 0, current))
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    // Slower than the 100 ms fade tick, so the next tick is overdue while a write is still in flight.
+    await new Promise((resolve) => setTimeout(resolve, 140))
     inFlight.set(args.inputName, current - 1)
   }
   m.transitionTargetDB = -12.5
   await m.transition()
-  // 136 preview writes (one lift + 135 steps) at 40 ms each.
-  await wait(7000)
+  await wait(1100)
 
   assert.strictEqual(maxInFlight.get('REC 2'), 1)
   assert.strictEqual(maxInFlight.get('REC 1'), 1)
 
   const preview = volumes(calls, 'REC 2').map((c) => c.inputVolumeDb)
-  assert.strictEqual(preview.length, 136)
+  assert.ok(preview.length >= 3, `writes: ${preview.join(',')}`) // the lift, steps of the curve, the target
   assert.strictEqual(Math.max(...preview), -12.5)
   assert.strictEqual(preview.at(-1), -12.5)
 
@@ -178,7 +179,8 @@ test('a target that is not on the 0.5 dB grid is the last write, never passed', 
 })
 
 test('fade writes are paced one per tick at the crossfade duration', async () => {
-  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -79.5, muted: false })
+  const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
+  m.transitionCrossfadeDurationSecs = 0.5
   const stamps = []
   m.obs.call = async (name, args) => {
     calls.push({ name, ...args })
@@ -187,11 +189,13 @@ test('fade writes are paced one per tick at the crossfade duration', async () =>
     if (name === 'TriggerStudioModeTransition') [m.programSceneName, m.previewSceneName] = [m.previewSceneName, m.programSceneName]
     return pair(m, name)
   }
-  m.transitionTargetDB = -78
+  m.transitionTargetDB = -12.5
   await m.transition()
-  await wait(600)
+  await wait(900)
 
-  assert.strictEqual(stamps.length, 3)
-  const gaps = stamps.slice(1).map((stamp, i) => stamp - stamps[i])
-  assert.ok(gaps.every((gap) => gap >= 50), `gaps: ${gaps.join(',')}`)
+  // The lift and one write per 100 ms; a busy host drops ticks, so it may be fewer.
+  assert.ok(stamps.length >= 3 && stamps.length <= 6, `writes: ${stamps.length}`)
+  // The last one goes out at the end of the fade, which may come sooner than a tick.
+  const gaps = stamps.slice(1, -1).map((stamp, i) => stamp - stamps[i])
+  assert.ok(gaps.every((gap) => gap >= 80), `gaps: ${gaps.join(',')}`)
 })

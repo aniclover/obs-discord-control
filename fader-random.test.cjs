@@ -87,7 +87,7 @@ async function run(seed) {
 
   const conf = { blur_state_file: path.join(dir, 'blur.json'), transition_advance_enabled: false, tt_transition_direction: 'none' }
   const m = new ObsManager({ get: (key) => conf[key] }, null,
-    { client: fake, autoConnect: false, rtmpRetryMs: 30, reconnectIntervalMs: 3600_000 })
+    { client: fake, autoConnect: false, rtmpRetryMs: 30, fadeTickMs: 10, reconnectIntervalMs: 3600_000 })
   m.isConnected = true
   const idle = async () => {
     let count = -1
@@ -276,7 +276,7 @@ async function busyRun(seed) {
 
   const conf = { blur_state_file: path.join(dir, 'blur.json'), transition_advance_enabled: false, tt_transition_direction: 'none' }
   const m = new ObsManager({ get: (key) => conf[key] }, null,
-    { client: fake, autoConnect: false, rtmpRetryMs: 30, reconnectIntervalMs: 3600_000 })
+    { client: fake, autoConnect: false, rtmpRetryMs: 30, fadeTickMs: 10, reconnectIntervalMs: 3600_000 })
   m.isConnected = true
   const out = []
   const later = (work) => out.push(Promise.resolve(work).catch((err) => {

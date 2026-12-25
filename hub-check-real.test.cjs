@@ -408,7 +408,7 @@ test('a real manager waits for an in-flight fade write before restoring', { time
         let writes = 0
         const call = srv.obs.call.bind(srv.obs)
         srv.obs.call = async (req, data) => {
-          if (!delayed && req === 'SetInputVolume' && ++writes === 15) {
+          if (!delayed && req === 'SetInputVolume' && data.inputVolumeDb < -20 && ++writes === 1) {
             delayed = true
             setTimeout(() => child.kill('SIGINT'), 30)
             await sleep(300)
