@@ -538,3 +538,63 @@ test('#62 Transition while the raise after a cut is unanswered never takes the s
   await s.idle()
   assert.deepEqual(s.writes(from).filter((w) => w.inputName === 'RTMP 2' && !(w.inputVolumeDb >= TARGET)), [])
 })
+
+/** REC 1 and REC 2 as recordings paused part way. */
+function pausedRecordings(s) {
+  for (const name of ['REC 1', 'REC 2']) {
+    Object.assign(s.fake.inputs[name], { mediaState: 'OBS_MEDIA_STATE_PAUSED', settings: { is_local_file: true, local_file: `/synthetic/${name}.mp4` } })
+  }
+}
+/** Requests that start or restart media. */
+const starts = (s, from) => s.fake.log.slice(from).filter(([r]) => r === 'TriggerMediaInputAction' || r === 'SetInputSettings')
+
+for (const [kind, crossfadeSecs] of [['a crossfade', 0.2], ['a cut', 0]]) {
+  test(`#62 the bot's Transition to a paused recording starts it playing: ${kind}`, async (t) => {
+    const s = await studio(t)
+    pausedRecordings(s)
+    s.show('preview', 'Scene C')
+    await s.idle()
+    s.m.transitionCrossfadeDurationSecs = crossfadeSecs
+    s.m.transitionVisualDelaySecs = 0.02
+    const from = s.fake.log.length
+    s.setHook((req, data, call) => {
+      if (req !== 'TriggerStudioModeTransition') return call(req, data)
+      s.fake.log.push([req, data])
+      s.show('program', 'Scene C')
+      s.show('preview', 'Scene A')
+      return {}
+    })
+    const { failure } = await s.m.transition()
+    await failure
+    await s.idle()
+    assert.deepEqual(starts(s, from), [['TriggerMediaInputAction', { inputName: 'REC 1', mediaAction: 'OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY' }]])
+    assert.equal(s.fake.inputs['REC 1'].mediaState, 'OBS_MEDIA_STATE_PLAYING')
+  })
+}
+
+test('#62 nothing else starts a paused recording', async (t) => {
+  const s = await studio(t)
+  pausedRecordings(s)
+  const from = s.fake.log.length
+  const after = async (what, act) => {
+    await act()
+    await s.idle()
+    assert.deepEqual(starts(s, from), [], what)
+  }
+  await after('choosing a preview scene', () => s.show('preview', 'Pair'))
+  await after('Preview dB', () => s.m.setPreviewSourceVolume(-10))
+  await after('a preview nudge', () => s.m.nudgePreviewLouder())
+  await after('the preview mute button', () => s.commands.interact(buttonInteraction('prevMute')))
+  await after('mute_preview off', () => s.commands.interact(slashInteraction('mute_preview', { muted: false })))
+  s.fake.inputs['REC 2'].volumeDb = -3
+  await after('the -inf pass', () => s.show('preview', 'Scene B'))
+  assert.equal(s.fake.inputs['REC 2'].volumeDb, OFF, 'the pass ran')
+  await after('a cut made in OBS', () => s.show('program', 'Pair'))
+  await after('mute on', () => s.m.setMute(true))
+  await after('mute off', () => s.m.setMute(false))
+  await after('a reconnect with its RTMP All sync', async () => {
+    s.fake.emit('ConnectionClosed')
+    await s.m.connectNow()
+  })
+  for (const name of ['REC 1', 'REC 2']) assert.equal(s.fake.inputs[name].mediaState, 'OBS_MEDIA_STATE_PAUSED')
+})
