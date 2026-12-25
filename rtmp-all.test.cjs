@@ -11,7 +11,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const PROGRAM_A_PREVIEW_B = { 'RTMP 1': true, 'RTMP 2': true, 'REC 1': false }
 
 /** A connected manager over the fake OBS: "Scene A" (RTMP 1) on program, "Scene B" (RTMP 2) in preview. */
-async function studio(t, { requestTimeoutMs, rtmpRetryMs = 20, setup } = {}) {
+async function studio(t, { requestTimeoutMs, rtmpRetryMs = 20, setup, connected = PROGRAM_A_PREVIEW_B } = {}) {
   const logs = []
   t.mock.method(console, 'log', (line) => { logs.push(String(line)) })
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rtmp-all-'))
@@ -48,7 +48,7 @@ async function studio(t, { requestTimeoutMs, rtmpRetryMs = 20, setup } = {}) {
   setup?.(fake)
   await m.connectNow()
   await idle()
-  assert.deepEqual(states(), PROGRAM_A_PREVIEW_B)
+  assert.deepEqual(states(), connected)
   return { m, fake, logs, item, states, idle, show, writes, isWrite, setHook: (h) => { hook = h } }
 }
 
@@ -323,6 +323,122 @@ test('#61 a renamed source in program keeps its item on', async (t) => {
   s.show('preview', 'Scene C')
   await s.idle()
   assert.deepEqual(s.states(), { Camera: true, 'RTMP 2': false, 'REC 1': true })
+})
+
+const refused = () => Promise.reject(Object.assign(new Error('500 synthetic'), { code: 500 }))
+
+test('#61 with Studio Mode off there is no preview: only the program items are on', async (t) => {
+  const s = await studio(t, {
+    setup: (fake) => { fake.studioMode = false },
+    connected: { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': false },
+  })
+  s.show('program', 'Scene C')
+  await s.idle()
+  assert.deepEqual(s.states(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': true })
+  // Studio Mode comes on: the preview counts from its first scene event
+  s.fake.studioMode = true
+  s.show('preview', 'Scene B')
+  await s.idle()
+  assert.deepEqual(s.states(), { 'RTMP 1': false, 'RTMP 2': true, 'REC 1': true })
+})
+
+for (const [side, scene, states] of [
+  ['program', 'Scene C', { 'RTMP 1': false, 'RTMP 2': true, 'REC 1': true }],
+  ['preview', 'Scene C', { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': true }],
+]) {
+  test(`#61 a ${side} scene whose read failed is read again, and its item comes on`, async (t) => {
+    const s = await studio(t)
+    let failures = 0
+    s.setHook((req, data, call) => req === 'GetInputVolume' && data.inputName === 'REC 1' && failures++ < 2 ? refused() : call(req, data))
+    s.show(side, scene)
+    await s.idle()
+    assert.deepEqual(s.states(), states)
+  })
+}
+
+test('#61 a program scene that cannot be read is read four times in all, then logged', async (t) => {
+  const s = await studio(t)
+  let reads = 0
+  s.setHook((req, data, call) => req === 'GetSceneItemList' && data.sceneName === 'Scene C' ? (reads++, refused()) : call(req, data))
+  s.show('program', 'Scene C')
+  await s.idle()
+  assert.equal(reads, 4)
+  assert.ok(s.logs.some((l) => /The program scene is not read: gave up/.test(l)), s.logs.join('\n'))
+})
+
+test('#61 a read that ends with its connection is not tried again', async (t) => {
+  const s = await studio(t)
+  s.setHook((req, data, call) => req === 'GetSceneItemList' && data.sceneName === 'Scene C' ? new Promise(() => {}) : call(req, data))
+  s.show('program', 'Scene C')
+  await sleep(20)
+  s.fake.emit('ConnectionClosed')
+  const from = s.fake.log.length
+  await sleep(200)
+  assert.deepEqual(s.fake.log.slice(from), [])
+})
+
+test('#61 "RTMP All" is managed when its scene collection is loaded after connect', async (t) => {
+  const s = await studio(t)
+  const all = s.fake.scenes['RTMP All']
+  delete s.fake.scenes['RTMP All']
+  let reads = 0
+  s.setHook((req, data, call) => req === 'GetSceneItemList' && !s.fake.scenes[data.sceneName]
+    ? (reads++, Promise.reject(Object.assign(new Error('600 no such scene'), { code: 600 }))) : call(req, data))
+  s.fake.emit('ConnectionClosed')
+  await s.m.connectNow()
+  await s.idle()
+  const before = reads
+  await sleep(200)
+  assert.equal(reads, before, 'a collection without the scene is no failure to try again')
+  for (const item of all) item.sceneItemEnabled = false
+  s.fake.scenes['RTMP All'] = all
+  s.show('program', 'Scene C')
+  await s.idle()
+  assert.deepEqual(s.states(), { 'RTMP 1': false, 'RTMP 2': true, 'REC 1': true })
+})
+
+test('#61 a preview read again by the mute during a run does not leave an item on', async (t) => {
+  const s = await studio(t)
+  await s.m.setMute(true)
+  await s.idle()
+  s.item('REC 1').sceneItemEnabled = true
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let gone = false
+  s.setHook(async (req, data, call) => {
+    if (req === 'SetSceneItemEnabled') await gate
+    if (gone && req === 'GetSceneItemList' && data.sceneName === 'Scene B') {
+      release() // the run goes on while the preview is not read
+      await sleep(60)
+    }
+    return call(req, data)
+  })
+  s.show('preview', 'Scene B')
+  await sleep(40)
+  gone = true
+  delete s.fake.inputs['RTMP 2']
+  s.fake.scenes['Scene B'] = []
+  s.fake.emit('InputVolumeChanged', { inputName: 'RTMP 1', inputVolumeDb: -7 }) // the mute looks at its faders
+  await s.idle()
+  assert.equal(s.item('REC 1').sceneItemEnabled, false)
+})
+
+test('#61 a program source renamed during a run keeps its item on', async (t) => {
+  const s = await studio(t)
+  let renamed = false
+  s.setHook((req, data, call) => {
+    if (!renamed && req === 'GetSceneItemList' && data.sceneName === 'RTMP All') {
+      renamed = true
+      for (const scene of ['RTMP All', 'Scene A']) s.fake.scenes[scene].find((i) => i.sourceName === 'RTMP 1').sourceName = 'Camera'
+      s.fake.inputs.Camera = s.fake.inputs['RTMP 1']
+      delete s.fake.inputs['RTMP 1']
+      setTimeout(() => s.fake.emit('InputNameChanged', { oldInputName: 'RTMP 1', inputName: 'Camera' }), 20)
+    }
+    return call(req, data)
+  })
+  s.show('preview', 'Scene B')
+  await s.idle()
+  assert.deepEqual(s.states(), { Camera: true, 'RTMP 2': true, 'REC 1': false })
 })
 
 // Point 4 of #61: what happens today, not a ruling.

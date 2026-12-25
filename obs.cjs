@@ -5,6 +5,7 @@ const path = require('path')
 const BLUR_FILTER_NAME = 'Blur'
 const RTMP_ALL_SCENE = 'RTMP All'
 const OBS_RESOURCE_NOT_FOUND = 600
+const OBS_STUDIO_MODE_NOT_ACTIVE = 506
 
 const RECONNECT_INTERVAL_MS = 5000
 // A fader that is not confirmed where it should be is looked at again this often.
@@ -22,7 +23,8 @@ const PEAK_HOLD_MS = 10000
 // A source no event has listed for this long has no level.
 const METER_GRACE_MS = 1000
 
-// A sync of "RTMP All" with a failed request is tried again this many times, this far apart.
+// A sync of "RTMP All" with a failed request, and a program or preview scene that could not be read, are tried
+// again this many times, this far apart.
 const RTMP_RETRIES = 3
 const RTMP_RETRY_MS = 2000
 
@@ -198,6 +200,8 @@ module.exports.ObsManager = class {
   #meter = null
   // Set by the connect setup. A manager that never ran it (the blur and cover hub checks) writes no "RTMP All" item.
   #managesRtmpAll = false
+  #noPreview = false // OBS said that Studio Mode is off: there is no preview to read
+  #rereading = {program: false, preview: false} // a failed read is being tried again
   // One sync at a time, per connection. changes counts the requests; pause ends the wait for a retry.
   #rtmp = {changes: 0, running: false, pause: null}
   #rtmpRetryMs = RTMP_RETRY_MS
@@ -811,7 +815,10 @@ module.exports.ObsManager = class {
     }
     if (gone.size > 0) {
       await this.#forget(gone)
-      return this.#settleFaders()
+      const failures = await this.#settleFaders()
+      // A sync that ran while the scenes were read again has switched nothing off.
+      this.#requestRtmpSync()
+      return failures
     }
     this.#afterSettle()
     if (failures.length > 0) console.log('Mute: a fader is not where it should be: '+failures[0].error)
@@ -1980,7 +1987,11 @@ module.exports.ObsManager = class {
       if (!changed) return
       this.#priorityUpdate()
     })
-    this.obs.on('InputNameChanged', ({oldInputName, inputName}) => { this.#rename(oldInputName, inputName) })
+    this.obs.on('InputNameChanged', ({oldInputName, inputName}) => {
+      this.#rename(oldInputName, inputName)
+      // A sync may have read the new name in "RTMP All" before this event, and switched its item off.
+      if ([...this.programSources, ...this.previewSources].some((s) => s.sourceName === inputName)) this.#requestRtmpSync()
+    })
     // A source added to the program or preview scene is known from now, so the mute holds it.
     this.obs.on('SceneItemCreated', async ({sceneName}) => {
       try {
@@ -2090,6 +2101,7 @@ module.exports.ObsManager = class {
     const read = ++this.#reads[side]
     const connection = this.#connection.signal
     this.#markNotRead(side)
+    if (side === 'preview') this.#noPreview = false
     this.#reading[side]++
     const events = new Map()
     this.#eventsDuringRead.add(events)
@@ -2106,6 +2118,9 @@ module.exports.ObsManager = class {
       // Not awaited: the audio levels must not wait for the media states.
       for (const source of sources) this.#readMedia(source.sourceName)
       return true
+    } catch (err) {
+      this.#retryRead(side, connection)
+      throw err
     } finally {
       this.#eventsDuringRead.delete(events)
       this.#reading[side]--
@@ -2134,6 +2149,16 @@ module.exports.ObsManager = class {
       scene = side === 'program'
         ? (await this.#call('GetCurrentProgramScene')).currentProgramSceneName
         : (await this.#call('GetCurrentPreviewScene')).currentPreviewSceneName
+    } catch (err) {
+      if (side === 'preview' && err?.code === OBS_STUDIO_MODE_NOT_ACTIVE && read === this.#reads[side]) {
+        if (!this.#noPreview) {
+          this.#noPreview = true
+          this.#requestRtmpSync()
+        }
+      } else {
+        this.#retryRead(side, connection)
+      }
+      throw err
     } finally {
       this.#reading[side]--
     }
@@ -2141,7 +2166,34 @@ module.exports.ObsManager = class {
     await apply(scene)
   }
 
-  /** For a refused press, unless a read of this side is already running. */
+  /** Is there something on this side that the bot does not know? With Studio Mode off there is no preview. */
+  #unread(side) {
+    return this.#notRead[side] && !(side === 'preview' && this.#noPreview)
+  }
+
+  /**
+   * After a failed read: the side is read again until it is known, or logged. Until then a source that has come on
+   * program may be off in "RTMP All". One at a time per side; it ends with its connection.
+   */
+  async #retryRead(side, connection) {
+    if (this.#rereading[side] || connection.aborted) return
+    const over = () => connection.aborted || this.#closed || !this.#unread(side)
+    this.#rereading[side] = true
+    try {
+      for (let tries = 0; tries < RTMP_RETRIES;) {
+        await sleep(this.#rtmpRetryMs, connection)
+        if (over()) return
+        if (this.#reading[side] > 0) continue
+        tries++
+        await this.#readAgain(side).catch((err) => console.log(`Could not read the ${side} scene again: ${err}`))
+      }
+      if (!over()) console.log(`The ${side} scene is not read: gave up. Its items in "RTMP All" may be wrong until the next ${side} scene change.`)
+    } finally {
+      this.#rereading[side] = false
+    }
+  }
+
+  /** For a refused press or a failed read, unless a read of this side is already running. */
   async #readAgain(side) {
     if (this.#reading[side] > 0) return
     await this.#readScene(side, async (scene) => {
@@ -2231,7 +2283,7 @@ module.exports.ObsManager = class {
   async #syncRtmpAll(superseded) {
     if (!this.#managesRtmpAll) return []
     // A side that is not read has an empty list: its items must not be switched off for that.
-    const unread = () => this.#notRead.program || this.#notRead.preview
+    const unread = () => this.#unread('program') || this.#unread('preview')
     const current = () => new Set([...this.programSources, ...this.previewSources].map((s) => s.sourceName))
     const wanted = current()
     if (unread() && wanted.size === 0) return []
@@ -2261,6 +2313,8 @@ module.exports.ObsManager = class {
       await write(after.filter((i) => !i.sceneItemEnabled && now.has(i.sourceName)), true)
       await write(after.filter((i) => i.sceneItemEnabled && !now.has(i.sourceName)), false)
     } catch (err) {
+      // This scene collection has no "RTMP All". Another one may be loaded later.
+      if (err?.code === OBS_RESOURCE_NOT_FOUND) return []
       console.log('RTMP All: could not read the items: '+err)
       failed.push('the item list')
     }
@@ -2338,7 +2392,7 @@ module.exports.ObsManager = class {
     this.isConnected = true
     try {
       this.scenes = await this.fetchSceneList();
-      this.#managesRtmpAll = this.scenes.some((scene) => scene.sceneName === RTMP_ALL_SCENE)
+      this.#managesRtmpAll = true
       await this.#readScene('program', (name) => this.#updateProgramScene(name))
       try {
         await this.#readScene('preview', (name) => this.#updatePreviewScene(name))
@@ -2390,6 +2444,7 @@ module.exports.ObsManager = class {
     // The run on this connection ends by itself; a pending retry ends with the connection's signal.
     this.#rtmp = {changes: 0, running: false, pause: null}
     this.#managesRtmpAll = false
+    this.#noPreview = false
     this.#ttStatus = null
     this.#ttReading = false
     // Nothing held is known to be silent until it has been read on the next connection.
