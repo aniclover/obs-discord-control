@@ -5,6 +5,12 @@ Discord bot for controlling OBS hubs for multi-performer festivals
 
 Copy `config.yaml.template` to `config.yaml` and fill it in. `config.yaml` holds the Discord token and is never committed.
 
+## Preview dB
+
+The "Preview dB" menu, `/obs preview_volume` and the preview volume buttons set the level of the preview source. A source whose fader is at -inf stays there, so nothing is heard early: only the transition target changes, and the transition fades it up to that level. Each press is shown in the status box's `Last press` line. A menu pick is also answered privately; a volume button only when it could not do what was asked, or while mute is on.
+
+When another source at -inf comes into preview, the target goes back to `obs.defaultTargetDb` (0 dB without it, see `config.yaml.template`).
+
 ## Timetable row
 
 With `tt_row_scene`, `tt_row_item`, `tt_row_first_offset` and `tt_row_height` set (see `config.yaml.template`), the status box shows where the timetable stands. The bot reads the item's vertical position (`positionY`) over obs-websocket. The row is 1 + (position − first offset) ÷ row height.

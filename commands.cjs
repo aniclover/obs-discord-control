@@ -190,6 +190,30 @@ const BUTTON_NAMES = {
   ttRetract: 'Timetable retract (⬅️)'
 }
 
+const PREVIEW_FAILED = {
+  disconnected: 'nothing changed, OBS is not connected.',
+  'no-source': 'nothing changed, there is no preview media source.',
+  refused: 'nothing changed, OBS refused the volume write.',
+  unanswered: 'OBS did not answer. The change may have worked; check the status box.'
+}
+
+/** What a preview level press did, from ObsManager's answer: the menu, /obs preview_volume and the nudge buttons. */
+function describePreviewLevel({failed, targetDB, dB, moved, reading, noSource}, muted) {
+  const db = (value) => `${Number(value.toFixed(1))} dB`
+  if (failed) {
+    // A nudge moves the target even when the fader could not be written.
+    if (targetDB === undefined) return `Preview dB: ${PREVIEW_FAILED[failed]}`
+    const what = failed === 'refused' ? 'OBS refused the volume write.' : 'OBS did not answer the volume write.'
+    return `Preview dB: ${what} The transition target is now ${db(targetDB)}.`
+  }
+  let text
+  if (noSource) text = `there is no preview media source; the transition target is now ${db(dB)}`
+  else if (reading) text = `the next transition fades up to ${db(dB)} (the preview scene is still being read, no fader moved)`
+  else if (!moved) text = `the next transition fades up to ${db(dB)} (the preview stays silent until then)`
+  else text = muted ? `preview level set to ${db(dB)}` : `preview now at ${db(dB)}`
+  return `Preview dB: ${text}${muted ? `. ${MUTED_PRESS}` : ''}`
+}
+
 // An OBS request can fail where nobody waits for the outcome: log it, do not crash.
 const logFailure = (err) => console.log('OBS request failed: '+err)
 
@@ -210,7 +234,7 @@ module.exports.CommandManager = class {
   #statusInterval = null;
   #replacing = false;
   #presses = 0;
-  #lastPress = null; // {n, line}: the newest Blur or Mute button press that did something
+  #lastPress = null; // {n, line, target?}: the newest press shown in the box
   
   async #updateStatusTick() {
     if (this.#ready && this.message && this.message.editable) {
@@ -271,12 +295,21 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.#lastPress ? `\nLast press: ${this.#lastPress.line}` : ''}${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.#lastPressLine()}${timetableLine}` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
   }
   
+  // A preview level line says what a transition will do: once the target has moved on, it says that too.
+  #lastPressLine() {
+    if (!this.#lastPress) return ''
+    const {line, target} = this.#lastPress
+    const now = this.obs.transitionTargetDB
+    const replaced = target !== undefined && target !== now ? `; since replaced, the target is now ${now} dB` : ''
+    return `\nLast press: ${line}${replaced}`
+  }
+
   #blurStatus() {
     const {blurOn, blurSource} = this.obs
     const state = blurOn ? 'on' : 'off'
@@ -300,20 +333,34 @@ module.exports.CommandManager = class {
    * @param {StringSelectMenuInteraction} interaction
    */
   async #select(interaction) {
-    switch (interaction.customId) {
-      case "selectPreviewDB":
-        this.obs.setPreviewSourceVolume(parseFloat(interaction.values[0]))?.catch(logFailure);
-        break;
-      default:
-        console.log("Select menu id: "+interaction.customId+" value: "+interaction.values[0])
-    }
+    const pick = interaction.customId === 'selectPreviewDB'
+    const press = pick ? this.#startPress(interaction) : null
+    const result = pick ? this.obs.setPreviewSourceVolume(parseFloat(interaction.values[0])) : null
+    if (!pick) console.log("Select menu id: "+interaction.customId+" value: "+interaction.values[0])
     try {
       // await interaction.reply({content: null, ephemeral: true});
       await interaction.deferUpdate();
     } catch (err) {
       // Expect an error because content is null, so do nothing
     }
-    if (interaction.customId === 'selectPreviewDB' && this.obs.muteOn) await this.#notify(interaction, MUTED_PRESS)
+    if (pick) await this.#notify(interaction, (await this.#previewLevel(press, result))?.text)
+  }
+
+  /** Show in the box what a preview level press did. Resolves to {result, text}. */
+  async #previewLevel(press, pending) {
+    const result = await pending
+    if (!result) return null
+    const text = describePreviewLevel(result, this.obs.muteOn)
+    this.#showPress(press, text, result.failed ? undefined : this.obs.transitionTargetDB)
+    return {result, text}
+  }
+
+  // A nudge is pressed again and again: the presser is only told what the box's fader and target do not show.
+  async #nudgePreview(interaction, pending) {
+    const done = await this.#previewLevel(this.#startPress(interaction), pending)
+    if (!done) return null
+    const {result, text} = done
+    return result.failed || result.noSource || this.obs.muteOn ? text : null
   }
 
   /** What a volume reply adds while the mute is on. */
@@ -337,9 +384,9 @@ module.exports.CommandManager = class {
   }
 
   /** A press posts nothing: a new message would move the buttons away from the next press. */
-  #showPress(press, what) {
+  #showPress(press, what, target) {
     if (this.#lastPress?.n > press.n) return
-    this.#lastPress = {n: press.n, line: `${what} ${press.by}`}
+    this.#lastPress = {n: press.n, line: `${what} ${press.by}`, target}
     this.#updateStatusTick()
   }
 
@@ -434,12 +481,10 @@ module.exports.CommandManager = class {
         notice = await this.obs.nudgeProgramSofter();
         break;
       case "prevLouder":
-        this.obs.nudgePreviewLouder();
-        if (this.obs.muteOn) notice = MUTED_PRESS;
+        failure = this.#nudgePreview(interaction, this.obs.nudgePreviewLouder());
         break;
       case "prevSofter":
-        this.obs.nudgePreviewSofter();
-        if (this.obs.muteOn) notice = MUTED_PRESS;
+        failure = this.#nudgePreview(interaction, this.obs.nudgePreviewSofter());
         break;
       case "prevPlayPause":
         failure = this.#named(interaction, this.obs.playPausePreviewSource());
@@ -541,6 +586,7 @@ module.exports.CommandManager = class {
           } else {
             this.obs.transitionTargetDB = db_target;
             interaction.reply(`Transition target volume set to ${db_target} dB`)
+            this.#updateStatusTick()
           }
           break;
           case "preview_volume":
@@ -548,8 +594,11 @@ module.exports.CommandManager = class {
             if (db_prev > 0) {
               interaction.reply("Requested target greater than 0 dB. Ignoring...");
             } else {
-              this.obs.setPreviewSourceVolume(db_prev)?.catch(logFailure)
-              interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)${this.#mutedNote()}`)
+              const press = this.#startPress(interaction)
+              // The write may take longer than Discord waits for a reply.
+              await interaction.deferReply()
+              const done = await this.#previewLevel(press, this.obs.setPreviewSourceVolume(db_prev))
+              await interaction.editReply({content: done.text})
             }
             break;
           case "mute_preview": {

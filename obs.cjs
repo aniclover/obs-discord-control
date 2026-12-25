@@ -131,8 +131,16 @@ const sameLevel = (a, b) => (a <= SILENT_DB && b <= SILENT_DB) ||
   (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 0.05);
 
 // Target for a preview source whose fader does not say what level it should play at: one at -inf, or the old
-// program our own transition is still fading out.
+// program our own transition is still fading out. obs.defaultTargetDb in the config replaces it.
 const DEFAULT_TARGET_DB = 0;
+
+function defaultTargetDb(nconf) {
+  const dB = nconf.get('obs:defaultTargetDb')
+  if (dB === undefined || dB === null) return DEFAULT_TARGET_DB
+  if (Number.isFinite(dB) && dB <= 0) return dB
+  console.log(`obs.defaultTargetDb is not a level of 0 dB or less: using ${DEFAULT_TARGET_DB} dB.`)
+  return DEFAULT_TARGET_DB
+}
 
 module.exports.ObsManager = class {
   isConnected = false
@@ -148,6 +156,7 @@ module.exports.ObsManager = class {
   rtmpAllMap = new Map()
   scenes = []
   transitionTargetDB = -10;
+  #defaultTargetDB = DEFAULT_TARGET_DB
   transitionCrossfadeDurationSecs = 10;
   transitionVisualDelaySecs = 5;
 
@@ -1123,14 +1132,28 @@ module.exports.ObsManager = class {
     }
   }
 
+  /**
+   * A "Preview dB" pick. Resolves to what it did, for the operator: {failed} when nothing changed, else {dB, moved},
+   * where `moved` says the fader took the level and otherwise only the transition target did.
+   */
   async setPreviewSourceVolume(dB) {
-    if (!this.isConnected || (this.previewSources.length < 1 && !this.#notRead.preview)) return;
-
+    if (!this.isConnected) return {failed: 'disconnected'}
     const source = this.previewSources[0]
+    if (!source && !this.#notRead.preview) return {failed: 'no-source'}
+
     // Moving the fader of a source the bot left at the floor would put it on the stream: only the target changes.
     // So too while the preview is being read. While muted the level is kept for when the mute goes off.
-    if (source && !isAtFadeFloor({dB: this.#baseOf(source)})) await this.#setLevel(source, dB)
+    const moved = !!source && !isAtFadeFloor({dB: this.#baseOf(source)})
+    if (moved) {
+      try {
+        await this.#setLevel(source, dB)
+      } catch (err) {
+        console.log('Preview volume change failed: '+err)
+        return {failed: isRefusal(err) ? 'refused' : 'unanswered'}
+      }
+    }
     this.transitionTargetDB = dB;
+    return {dB, moved, reading: !source}
   }
 
   async mutePreviewSource() {
@@ -1600,22 +1623,31 @@ module.exports.ObsManager = class {
   }
 
   async nudgePreviewSofter() {
-    if (!this.isConnected) return;
-
-    if (this.#previewNudgeable()) this.#logFailure(this.#changeDeltaPreviewDB(-NUDGE_DB))
-    this.transitionTargetDB -= NUDGE_DB
+    return this.#nudgePreview(-NUDGE_DB)
   }
 
   async nudgePreviewLouder() {
-    if (!this.isConnected) return;
-
-    if (this.#previewNudgeable()) this.#logFailure(this.#changeDeltaPreviewDB(NUDGE_DB))
-    this.transitionTargetDB += NUDGE_DB
+    return this.#nudgePreview(NUDGE_DB)
   }
 
-  #previewNudgeable() {
+  // As setPreviewSourceVolume, but the target moves by the step whatever becomes of the fader.
+  async #nudgePreview(deltaDB) {
+    if (!this.isConnected) return {failed: 'disconnected'}
     const source = this.previewSources[0]
-    return !source || !isAtFadeFloor({dB: this.#baseOf(source)})
+    const moved = !!source && !isAtFadeFloor({dB: this.#baseOf(source)})
+    // Both read before the write: the next press counts from this one.
+    const level = moved ? this.#baseOf(source) + deltaDB : null
+    const write = !source || moved ? this.#changeDeltaPreviewDB(deltaDB) : null
+    this.transitionTargetDB += deltaDB
+    const targetDB = this.transitionTargetDB
+    try {
+      await write
+    } catch (err) {
+      console.log('Preview volume change failed: '+err)
+      return {failed: isRefusal(err) ? 'refused' : 'unanswered', targetDB}
+    }
+    const noSource = !source && !this.#notRead.preview
+    return {dB: moved ? level : targetDB, moved, reading: !source && !noSource, noSource}
   }
 
   async #togglePlayPause(sourceName) {
@@ -1834,6 +1866,7 @@ module.exports.ObsManager = class {
     // Defaults to true when unset, preserving the original behavior
     this.#transitionAdvanceEnabled = nconf.get('transition_advance_enabled') !== false
     this.#ttSettings = timetableSettings(nconf)
+    this.#defaultTargetDB = defaultTargetDb(nconf)
     if (options.autoConnect !== false) {
       // The flag counts from the start: nothing may be raised while connecting after a restart while muted.
       this.muteOn = !!this.#loadMuteState().on
@@ -2077,13 +2110,13 @@ module.exports.ObsManager = class {
     // Read and applied before the await: the transition can end while OBS answers, and a volume the
     // operator sets meanwhile must not be overwritten.
     const duringTransition = this.#transitionRunning
-    if (duringTransition) this.transitionTargetDB = DEFAULT_TARGET_DB
+    if (duringTransition) this.transitionTargetDB = this.#defaultTargetDB
 
     if (!await this.#readSources('preview', name)) return
 
     if (!duringTransition && this.previewSources.length > 0 && this.previewSources[0]) {
       const dB = this.#baseOf(this.previewSources[0])
-      this.transitionTargetDB = dB <= SILENT_DB ? DEFAULT_TARGET_DB : dB;
+      this.transitionTargetDB = dB <= SILENT_DB ? this.#defaultTargetDB : dB;
     }
     // Muted: what is now in preview is held too.
     await this.#settleFaders()

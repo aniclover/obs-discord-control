@@ -57,6 +57,9 @@ function stubObs() {
   obs.unmutePreviewSource = async () => { calls.push(['unmutePreviewSource']); return obs.unmuteResult }
   obs.transition = async () => { calls.push(['transition']); return obs.transitionResult ?? { ignored: false } }
   for (const name of OBS_METHODS) obs[name] = (...args) => { calls.push([name, ...args]); return obs.notices?.[name] }
+  for (const name of ['setPreviewSourceVolume', 'nudgePreviewLouder', 'nudgePreviewSofter']) {
+    obs[name] = async (...args) => { calls.push([name, ...args]); return { dB: args[0] ?? obs.transitionTargetDB, moved: true } }
+  }
   return obs
 }
 
@@ -428,7 +431,7 @@ describe('CommandManager with discord.js stubbed', () => {
       manager.interact(press)
       await waitFor(() => press.of('followUp').length === 1, { message: 'button note' })
       assert.match(press.of('followUp')[0].args[0].content, /takes effect when mute goes off/)
-      assert.match(JSON.stringify(cmd.of('reply')[0].args[0]), /takes effect when mute goes off/)
+      assert.match(cmd.of('editReply')[0].args[0].content, /takes effect when mute goes off/)
     })
 
     it('preview_volume sets the preview source volume', async () => {
@@ -437,7 +440,7 @@ describe('CommandManager with discord.js stubbed', () => {
       manager.interact(cmd)
       await settle()
       assert.deepEqual(obs.calls, [['setPreviewSourceVolume', -7.5]])
-      assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Preview volume -7.5 dB (a preview source at -inf stays there until the transition)'])
+      assert.deepEqual(cmd.of('editReply').map((c) => c.args[0].content), ['Preview dB: preview now at -7.5 dB'])
     })
 
     it('preview_volume above 0 dB is refused', async () => {
