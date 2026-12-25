@@ -920,3 +920,80 @@ test('a pass let go by a newer scene change does not turn the stream mute off', 
   assert.equal(s.m.muteOn, false)
   assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2'), s.level('REC 1')], [OFF, TARGET, OFF])
 })
+
+for (const [what, again] of Object.entries({
+  'OBS names the program scene once more': (s) => s.show('program', 'Scene B'),
+  'an item is added to the program scene': (s) => s.fake.emit('SceneItemCreated', { sceneName: 'Scene B' }),
+})) {
+  test(`${what} while the pass is running: the source on air is still brought up`, async (t) => {
+    const s = await studio(t)
+    // The new read is out when the pass learns that the source is silent, and in before the pass has ended.
+    let step = 0
+    s.setHook(async (req, data, call) => {
+      if (step === 0 && req === 'GetCurrentSceneTransitionCursor') step = 1
+      else if (step === 1 && req === 'GetInputVolume' && data.inputName === 'RTMP 2') {
+        step = 2
+        again(s)
+        await sleep(30)
+      } else if (step === 2 && req === 'GetSceneItemList' && data.sceneName === 'Scene B') await sleep(50)
+      else if (step === 2 && req === 'GetInputVolume' && data.inputName !== 'RTMP 2') await sleep(80)
+      return call(req, data)
+    })
+    s.show('program', 'Scene B')
+    await sleep(400)
+    s.setHook(null)
+    await s.idle()
+    assert.equal(step, 2)
+    assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2')], [OFF, TARGET])
+  })
+}
+
+test('a cut to the incoming scene while a stopped Transition puts the levels back: one refused raise is tried again', async (t) => {
+  const s = await studio(t)
+  s.m.transitionVisualDelaySecs = 0.1
+  let raises = null // since the source is back at -inf
+  s.setHook(async (req, data, call) => {
+    if (req !== 'SetInputVolume' || data.inputName !== 'RTMP 2') return call(req, data)
+    if (data.inputVolumeMul === 0) {
+      const answer = await call(req, data)
+      raises = 0
+      s.show('program', 'Scene B')
+      return answer
+    }
+    if (raises !== null && raises++ === 0) throw refusal()
+    return call(req, data)
+  })
+  const { failure } = await s.m.transition()
+  await sleep(50)
+  s.show('preview', 'Scene C')
+  assert.match(await failure, /^Transition stopped: the preview scene changed before the switch\./)
+  await s.idle()
+  await s.idle()
+  assert.equal(raises, 2)
+  assert.equal(s.level('RTMP 2'), TARGET)
+})
+
+test('Transition pressed while the bot is still connecting: a third scene stops the fade all the same', async (t) => {
+  const s = await studio(t)
+  s.m.transitionVisualDelaySecs = 0.6
+  s.fake.emit('ConnectionClosed')
+  s.setHook(async (req, data, call) => {
+    await sleep(10)
+    return call(req, data)
+  })
+  const connected = s.m.connectNow()
+  let press
+  do {
+    await sleep(5)
+    press = await s.m.transition()
+  } while (!press || press.ignored)
+  await connected
+  await sleep(150)
+  s.show('program', 'C with A')
+  await sleep(30)
+  const from = s.fake.log.length
+  assert.match(await press.failure, /^Transition stopped: the program scene changed before the switch\./)
+  await s.idle()
+  assert.deepEqual(s.written('RTMP 1', from).filter((dB) => dB < -6), [])
+  assert.equal(s.level('RTMP 1'), -6)
+})

@@ -958,6 +958,7 @@ module.exports.ObsManager = class {
     } catch (err) {
       console.log(`Mute: could not read the ${side} scene again: ${err}`)
     }
+    await this.#afterOvertaken() // a pass may have been put off by this read
   }
 
   /** A source renamed in OBS keeps its fader, and so what the mute knows of it. */
@@ -1143,7 +1144,11 @@ module.exports.ObsManager = class {
     const change = pass.changes
     const connection = this.#connection.signal
     const program = this.programSceneName
-    const superseded = () => connection.aborted || change !== pass.changes || blocked()
+    const read = this.#reads.program
+    // Once overtaken it stays so: what it skipped meanwhile would otherwise count as done. Program may also be read
+    // again without a scene change.
+    let over = false
+    const superseded = () => over ||= connection.aborted || change !== pass.changes || read !== this.#reads.program || blocked()
     // The same answer "RTMP All" is synced by.
     const inProgram = (name) => this.#inProgram(name)
     const silenceFailed = []
@@ -1171,6 +1176,7 @@ module.exports.ObsManager = class {
         return this.#faders.get(name)?.base ?? await this.#readFader(name)
       }
       for (const [name, record] of this.#restoring) {
+        if (superseded()) return false
         // Off Program by now: nothing to undo, and no newer scene waits for its answer.
         if (!inProgram(name)) {
           this.#restoring.delete(name)
@@ -1728,6 +1734,10 @@ module.exports.ObsManager = class {
       for (const side of notRead) this.#logFailure(this.#readAgain(side))
       return { ignored: true, notice: `The bot has not read the ${notRead.join(' and ')} scene from OBS yet. Reading it again: press Transition again in a few seconds.` }
     }
+    // Taking up the saved levels would end this transition's hold on the faders: nothing would stop its fades.
+    if (this.#awaitingReconcile || this.#awaitingMuteLoad) {
+      return { ignored: true, notice: 'The bot has just connected to OBS and is not ready yet: press Transition again in a few seconds.' }
+    }
     // Nothing of this transition is sent once this connection has closed.
     const connection = this.#connection.signal
 
@@ -1763,6 +1773,10 @@ module.exports.ObsManager = class {
     if (connection.aborted) return
 
     this.#transitionRunning = true
+    // A pass under way is over; one that is still due runs after the transition.
+    this.#scenePass.changes++
+    this.#scenePass.waiting = false
+    this.#passing = null
     this.#botAwaitingEnd = true
     this.#botTransitions++
 
@@ -1868,11 +1882,10 @@ module.exports.ObsManager = class {
             Object.assign(this.#scenePass, again, {raiseOnly: false, also})
           } else {
             this.#dropScenePass()
-            // The program scene's source was still to be brought up at the press: nothing has done it. That is done
-            // now, and nothing else.
-            if (this.programSceneName === press.programScene && press.raiseDue) {
-              Object.assign(this.#scenePass, again, {raiseOnly: true, raise: press.raiseDue})
-            }
+            // The program scene's source was still to be brought up at the press: nothing has done it. Or the incoming
+            // scene is on program, and OBS may have refused its source's raise. That is done now, and nothing else.
+            const raise = this.programSceneName === press.programScene ? press.raiseDue : again.raise
+            if (raise) Object.assign(this.#scenePass, again, {raiseOnly: true, raise})
           }
           // Never triggered: no transition of the bot's own is coming in OBS, so nothing waits for its end.
           if (third && !run.triggerSent) {
