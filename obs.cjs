@@ -1557,17 +1557,18 @@ module.exports.ObsManager = class {
   }
 
   /**
-   * The preview source's highest peak before the fader over the last 10 s: {state: 'level', dB}, or why there is no
-   * number: 'disconnected', 'no-source', 'waiting', 'silent' or 'no-level'.
+   * The preview source's highest peak before the fader over the last 10 s: {state: 'level', dB, isLocal}, or why
+   * there is no number: 'disconnected', 'no-source', 'waiting', 'silent' or 'no-level'.
    */
   get previewPeak() {
     if (!this.isConnected) return {state: 'disconnected'}
-    const name = this.previewSources[0]?.sourceName
+    const source = this.previewSources[0]
+    const name = source?.sourceName
     if (!name) return {state: this.#notRead.preview ? 'waiting' : 'no-source'}
     const meter = this.#meterFor(name)
     const now = Date.now()
     const highest = meter.peaks.find((peak) => now - peak.at <= PEAK_HOLD_MS)
-    if (highest) return {state: 'level', dB: 20 * Math.log10(highest.mul)}
+    if (highest) return {state: 'level', dB: 20 * Math.log10(highest.mul), isLocal: Boolean(source.isLocal)}
     if (now - (meter.listedAt ?? meter.since) > METER_GRACE_MS) return {state: 'no-level'}
     return {state: meter.listedAt === undefined ? 'waiting' : 'silent'}
   }

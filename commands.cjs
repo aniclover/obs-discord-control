@@ -442,11 +442,12 @@ module.exports.CommandManager = class {
     const shown = Math.round(peak.dB * 10) / 10
     const line = `\nPreview peak: ${shown.toFixed(1)} dB`
     // Recorded files play at the configured default.
-    if (this.obs.previewSources[0].isLocal) return line
+    if (peak.isLocal) return line
     if (shown < PEAK_LOWEST_DB) return `${line}. Too quiet: 0 dB is the highest, ask the DJ for more level`
     const {label, value} = suggestPreviewDB(shown)
     // Compared as the box shows them: a target read from a fader is not exactly the menu's number.
-    const right = this.obs.transitionTargetDB.toFixed(1) === Number(value).toFixed(1)
+    const target = this.obs.transitionTargetDB
+    const right = Number.isFinite(target) && Math.round(target * 10) / 10 === Number(value)
     return right ? `${line}. Preview dB is right (${label})` : `${line}. Suggested Preview dB: ${label}`
   }
 

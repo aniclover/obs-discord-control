@@ -159,6 +159,34 @@ test('#65 a target that is not a menu value gets a suggestion; one that reads as
   assert.equal(await s.line(), level('-3.0', suggest('-17.5')))
   s.m.transitionTargetDB = -17.499998 // a fader as OBS reports it
   assert.equal(await s.line(), level('-3.0', right('-17.5')))
+  s.m.transitionTargetDB = undefined
+  assert.equal(await s.line(), level('-3.0', suggest('-17.5')))
+  s.m.transitionTargetDB = null
+  assert.equal(await s.line(), level('-3.0', suggest('-17.5')))
+  s.m.transitionTargetDB = Number.NaN
+  assert.equal(await s.line(), level('-3.0', suggest('-17.5')))
+  s.tick(11000)
+  s.hear({ 'RTMP 2': -19.5 })
+  s.m.transitionTargetDB = -0.000001 // 0 dB fader as OBS reports it (-0.0)
+  assert.equal(await s.line(), level('-19.5', right('0')))
+})
+
+test('#65 an empty previewSources list with a level peak does not crash the status box', async (t) => {
+  t.mock.method(console, 'log', () => {})
+  const obs = {
+    isConnected: true, transitionTargetDB: -12.5, transitionCrossfadeDurationSecs: 10, transitionVisualDelaySecs: 5,
+    blurOn: false, blurSource: 'auto', muteOn: false, muteSource: 'auto', muteUnconfirmed: false,
+    previewSceneName: 'Scene B', programSceneName: 'Scene A', previewSources: [], programSources: [],
+    previewPeak: { state: 'level', dB: -3, isLocal: false }
+  }
+  const commands = new CommandManager({ get: () => undefined }, obs, { streamListMsg: '-' }, { statusIntervalMs: 3600_000 })
+  t.after(() => commands.close())
+  const channel = new FakeChannel()
+  commands.ready(channel)
+  await waitFor(() => channel.lastMessage?.of('edit').length >= 1, { message: 'status box' })
+  const { embeds } = channel.lastMessage.of('edit').at(-1).args[0]
+  const peakLine = embeds[0].data.fields.find((f) => f.name === 'OBS Hub').value.split('\n').find((l) => l.startsWith('Preview peak:'))
+  assert.equal(peakLine, level('-3.0', suggest('-17.5')))
 })
 
 test('#65 a recorded file gets no suggestion', async (t) => {
