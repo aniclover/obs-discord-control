@@ -256,3 +256,134 @@ for (const side of ['preview', 'program']) {
     assert.deepEqual([s.level('RTMP 2'), s.level('RTMP 1')], [TARGET, OFF])
   })
 }
+
+const volume = (name) => (req, data) => req === 'SetInputVolume' && data.inputName === name
+const move = (s, name, dB) => {
+  s.fake.inputs[name].volumeDb = dB
+  s.fake.emit('InputVolumeChanged', { inputName: name, inputVolumeDb: dB })
+}
+/** Hold the first request that matches, until release(). */
+function holdFirst(s, matches, then = (req, data, call) => call(req, data)) {
+  let release, seen = false
+  const gate = new Promise((resolve) => { release = resolve })
+  s.setHook(async (req, data, call) => {
+    if (seen || !matches(req, data)) return then(req, data, call)
+    seen = true
+    await gate
+    return call(req, data)
+  })
+  return { release, held: () => seen }
+}
+
+test('a pass tried again does not raise a source on air that a person has silenced since it was brought up', async (t) => {
+  const s = await studio(t)
+  let refused = false
+  s.setHook((req, data, call) => {
+    if (refused || !volume('RTMP 1')(req, data)) return call(req, data)
+    refused = true
+    move(s, 'REC 1', OFF) // the raise is done; someone takes it down again by hand
+    return Promise.reject(refusal())
+  })
+  s.show('program', 'Scene C')
+  await s.idle()
+  assert.equal(refused, true)
+  assert.deepEqual([s.level('REC 1'), s.level('RTMP 1')], [OFF, OFF])
+})
+
+test('a transition stopped by a third scene: that source comes up at once, the other two stay', async (t) => {
+  const s = await studio(t)
+  const { failure } = await s.m.transition()
+  s.show('program', 'Scene C')
+  assert.match(await failure, /^Transition stopped/)
+  await s.idle()
+  assert.equal(s.level('REC 1'), TARGET)
+  assert.ok(s.level('RTMP 1') > OFF && s.level('RTMP 2') > OFF, 'nothing is lowered (#30)')
+  move(s, 'REC 1', OFF) // on purpose: a later preview change does not bring it back
+  s.show('preview', 'Pair')
+  await s.idle()
+  assert.equal(s.level('REC 1'), OFF)
+})
+
+/** REC 1 at -3 dB in neither scene, its silence held, then Program cuts to `scene`. */
+async function silenceOnTheWay(s, scene, then) {
+  s.show('preview', 'Scene C')
+  await s.idle()
+  s.fake.inputs['REC 1'].volumeDb = -3
+  const silence = holdFirst(s, volume('REC 1'), then)
+  s.show('preview', 'Scene B')
+  while (!silence.held()) await sleep(5)
+  s.show('program', scene)
+  await s.idle()
+  silence.release()
+  await s.idle()
+}
+
+test('a refused write that would undo a silence which met Program is tried again', async (t) => {
+  const s = await studio(t)
+  let refused = false
+  await silenceOnTheWay(s, 'Scene C', (req, data, call) => {
+    if (refused || !volume('REC 1')(req, data)) return call(req, data)
+    refused = true
+    return Promise.reject(refusal())
+  })
+  assert.equal(refused, true)
+  assert.equal(s.level('REC 1'), -3)
+  assert.equal(s.m.faderNotice, null)
+})
+
+test('a silence on its way to a source that Program then shows in a nested scene is undone', async (t) => {
+  const s = await studio(t)
+  s.fake.scenes['Nesting C'] = [nestedScene('Scene C', false)]
+  await silenceOnTheWay(s, 'Nesting C')
+  assert.equal(s.level('REC 1'), -3)
+})
+
+test('a source added to a nested scene that is on air is not lowered', async (t) => {
+  const s = await studio(t)
+  s.show('program', 'Nested')
+  await s.idle()
+  s.fake.scenes['Scene A'] = [...s.fake.scenes['Scene A'], { ...SRC('REC 2'), sceneItemId: 9 }]
+  s.fake.inputs['REC 2'].volumeDb = -4
+  s.fake.emit('SceneItemCreated', { sceneName: 'Scene A' })
+  await s.idle()
+  s.show('preview', 'Scene C')
+  await s.idle()
+  assert.equal(s.level('REC 2'), -4)
+})
+
+test('a crossfade does not fade down a source that the incoming scene shows in a nested scene', async (t) => {
+  const s = await studio(t)
+  s.fake.scenes['B with A'] = [SRC('RTMP 2'), { ...nestedScene('Scene A', false), sceneItemId: 2 }]
+  s.show('preview', 'B with A')
+  await s.idle()
+  s.m.transitionTargetDB = TARGET
+  s.setHook((req, data, call) => {
+    if (req !== 'TriggerStudioModeTransition') return call(req, data)
+    s.show('program', 'B with A')
+    s.show('preview', 'Scene A')
+    return {}
+  })
+  const from = s.fake.log.length
+  const { failure } = await s.m.transition()
+  assert.equal(await failure, null)
+  await s.idle()
+  assert.deepEqual(s.written('RTMP 1', from), [])
+  assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2')], [-6, TARGET])
+})
+
+test('a nudge that is not sent because its source has come into Program leaves the level as it was', async (t) => {
+  const s = await studio(t)
+  await s.m.unmutePreviewSource() // audible at the target
+  const write = holdFirst(s, volume('RTMP 2'))
+  const first = s.m.nudgePreviewSofter()
+  const second = s.m.nudgePreviewSofter()
+  const source = s.m.previewSources[0]
+  s.show('program', 'Scene B')
+  await s.idle()
+  write.release()
+  await first
+  const result = await second
+  await s.idle()
+  assert.deepEqual([result.moved, result.stays], [false, 'program'])
+  assert.equal(source.dB, s.level('RTMP 2'))
+})

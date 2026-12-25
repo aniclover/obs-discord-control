@@ -212,12 +212,15 @@ module.exports.ObsManager = class {
   #followsScenes = false
   // The fader pass a scene change asks for. changes tells an older pass from a newer one; raise holds the target
   // for a program source that nothing else brought up.
-  #scenePass = {changes: 0, pending: false, raise: null, tries: 0}
+  // raiseOnly: after a stopped transition, the source of a third scene is brought up and nothing is lowered.
+  #scenePass = {changes: 0, pending: false, raise: null, raiseOnly: false, tries: 0}
   faderNotice = null // what the last pass could not do, for the status box
   // A pass's silence that is not yet known to have missed Program: source name -> {from, sent}.
   #lowering = new Map()
   #restoring = new Map() // source name -> the write that undoes such a silence
   #programNested = new Set() // media sources that Program shows through a nested scene or a group
+  #previewNested = new Set() // the same for Preview
+  #nestedScenes = {program: new Set(), preview: new Set()} // the scenes and groups they came from
   #silenced = new Set() // names whose fader the bot took to -inf and nothing has raised since
 
   // Blur: one switch for the program picture. blurOn is the committed state; blurSource is one of BLUR_HOLDERS.
@@ -326,12 +329,12 @@ module.exports.ObsManager = class {
   #levelsToSave(name, {base, moved}) {
     const press = this.#press
     if (!press || moved) return {base}
-    const {programSource, previewSource, previewSources, programDB, previewDB, targetDB} = press
+    const {programSource, previewSource, previewSources, previewNested, programDB, previewDB, targetDB} = press
     if (name === previewSource?.sourceName) {
       return {base: previewDB, after: targetDB > MUTE_DB ? Math.max(previewDB, targetDB) : previewDB}
     }
     if (name === programSource?.sourceName) {
-      return previewSources.some((s) => s.sourceName === name) ? {base: programDB} : {base: programDB, after: SILENT_DB}
+      return previewSources.some((s) => s.sourceName === name) || previewNested.has(name) ? {base: programDB} : {base: programDB, after: SILENT_DB}
     }
     return {base}
   }
@@ -830,7 +833,8 @@ module.exports.ObsManager = class {
   /** The program sources are known again: a silence that met one of them on its way in is undone. */
   #undoLowerings() {
     for (const [name, {from, sent}] of this.#lowering) {
-      const source = this.programSources.find((s) => s.sourceName === name)
+      const source = this.programSources.find((s) => s.sourceName === name) ??
+        (this.#programNested.has(name) ? {sourceName: name} : null)
       if (!source) {
         if (sent) this.#lowering.delete(name)
         continue
@@ -1029,12 +1033,14 @@ module.exports.ObsManager = class {
     const pass = this.#scenePass
     pass.changes++
     pass.pending = true
+    pass.raiseOnly = false
     pass.tries = 0
     // The target from before the change: the preview it brings sets another.
     if (raise) pass.raise = {target: this.transitionTargetDB}
   }
 
   #dropScenePass() {
+    this.#scenePass.raiseOnly = false
     this.#scenePass.pending = false
     this.#scenePass.raise = null
   }
@@ -1060,7 +1066,6 @@ module.exports.ObsManager = class {
     const inProgram = (name) => this.#inProgram(name)
     const silenceFailed = []
     const notes = []
-    const unrestored = []
     try {
       // Outside: OBS states no order between its scene and transition events, so ask before lowering.
       const {transitionCursor} = await this.#call('GetCurrentSceneTransitionCursor')
@@ -1082,26 +1087,41 @@ module.exports.ObsManager = class {
         await this.#writes.get(name)
         return this.#faders.get(name)?.base ?? await this.#readFader(name)
       }
-      for (const [name, {from, restored}] of this.#restoring) {
-        this.#restoring.delete(name)
-        await restored.catch(() => unrestored.push(`Could not raise ${name} back to ${from.toFixed(1)} dB. Check the level.`))
+      for (const [name, record] of this.#restoring) {
+        try {
+          if (record.restored) await record.restored
+          // Refused before: again, if the source is still on air and silent.
+          else if (inProgram(name) && await levelOf(name) <= SILENT_DB) {
+            if (superseded()) return false
+            const source = sourceOf(name, SILENT_DB)
+            source.dB = await this.#setLevel(source, record.from)
+          }
+          if (this.#restoring.get(name) === record) this.#restoring.delete(name)
+        } catch (err) {
+          console.log(`Could not raise ${name} back: ${err}`)
+          record.restored = null
+          notes.push(`Could not raise ${name} back to ${record.from.toFixed(1)} dB. Check the level.`)
+        }
       }
 
       // First up, then the rest down: the stream is not left without the incoming source.
       const incoming = this.programSources[0]?.sourceName
       const target = pass.raise?.target
-      if (incoming && target > SILENT_DB) {
+      // One whose old level is still to be restored waits for that, up to the last try.
+      if (incoming && target > SILENT_DB && !(this.#restoring.has(incoming) && pass.tries < RTMP_RETRIES)) {
         try {
           if (await levelOf(incoming) <= SILENT_DB && !superseded()) {
             const source = sourceOf(incoming)
             source.dB = await this.#setLevel(source, target)
           }
+          // Up: a later try of this pass leaves it to whoever moves it from here.
+          if (!superseded()) pass.raise = null
         } catch (err) {
           console.log(`Could not raise ${incoming}: ${err}`)
           notes.push(`Could not raise ${incoming} to ${target} dB. Check the level.`)
         }
       }
-      for (const name of names) {
+      for (const name of pass.raiseOnly ? [] : names) {
         if (inProgram(name)) continue
         try {
           const held = this.#faders.get(name)
@@ -1124,12 +1144,11 @@ module.exports.ObsManager = class {
     }
     if (superseded()) return false
     // A program source left at -inf by one refused request is silence on the stream: tried again.
-    if ((notes.length > 0 || silenceFailed.length > 0) && unrestored.length === 0 && pass.tries++ < RTMP_RETRIES) {
+    if ((notes.length > 0 || silenceFailed.length > 0) && pass.tries++ < RTMP_RETRIES) {
       sleep(this.#rtmpRetryMs, connection).then(() => {
         if (!connection.aborted && !this.#closed && pass.pending && change === pass.changes) return this.#applyMuteAuto()
       }).catch((err) => console.log('Mute scene check failed: '+err))
     } else this.#dropScenePass()
-    notes.push(...unrestored)
     if (silenceFailed.length > 0) notes.unshift(`Could not set to -inf: ${silenceFailed.join(', ')}. Check the level.`)
     const notice = notes.join(' ') || null
     if (notice !== this.faderNotice) {
@@ -1592,6 +1611,7 @@ module.exports.ObsManager = class {
       previewSource: this.previewSources[0],
       programSources: [...this.programSources],
       previewSources: [...this.previewSources],
+      previewNested: new Set(this.#previewNested),
       targetDB: this.transitionTargetDB,
       // The pair this transition is for, and the levels to put back if it is stopped before the switch (#30).
       programScene: this.programSceneName,
@@ -1697,8 +1717,10 @@ module.exports.ObsManager = class {
         // A stopped transition leaves the levels as it says (#30), whatever scene changes came while it ran.
         if (stopped) {
           this.#dropScenePass()
-          // A third scene is on program: nothing has brought its source up. The next pass does, before it lowers.
-          if (![press.programScene, press.previewScene].includes(this.programSceneName)) this.#scenePass.raise = {target: press.targetDB}
+          // A third scene is on program: nothing has brought its source up. That is done now, and nothing else.
+          if (![press.programScene, press.previewScene].includes(this.programSceneName)) {
+            Object.assign(this.#scenePass, {pending: true, raise: {target: press.targetDB}, raiseOnly: true, tries: 0})
+          }
         }
         await this.#applyMuteAuto().catch((err) => console.log('Mute scene check failed: '+err))
       }
@@ -1997,14 +2019,16 @@ module.exports.ObsManager = class {
     const write = !source || moved ? this.#changeDeltaPreviewDB(deltaDB) : null
     this.transitionTargetDB += deltaDB
     const targetDB = this.transitionTargetDB
+    let sent
     try {
-      await write
+      sent = await write
     } catch (err) {
       console.log('Preview volume change failed: '+err)
       return {failed: isRefusal(err) ? 'refused' : 'unanswered', targetDB}
     }
     const noSource = !source && !this.#notRead.preview
-    return {dB: moved ? level : targetDB, moved, targetDB, reading: !source && !noSource, noSource, ...(audible && !moved && {stays: 'program'})}
+    const written = moved && sent !== false
+    return {dB: written ? level : targetDB, moved: written, targetDB, reading: !source && !noSource, noSource, ...(audible && !written && {stays: 'program'})}
   }
 
   async #togglePlayPause(sourceName) {
@@ -2040,7 +2064,7 @@ module.exports.ObsManager = class {
     }
   }
 
-  async #crossfadeTransitionToTarget({ programSource, previewSource, previewSources, targetDB, fadeMs, playUnanswered }, run) {
+  async #crossfadeTransitionToTarget({ programSource, previewSource, previewSources, previewNested, targetDB, fadeMs, playUnanswered }, run) {
     if (!this.isConnected || !programSource || !previewSource) return;
 
     // OBS mute silences nothing on the stream (#4) and only hides the meter: clear one someone set.
@@ -2060,7 +2084,7 @@ module.exports.ObsManager = class {
     // The fade goes up from the floor, also after a refused lift.
     const previewStartDB = liftPreview ? MUTE_DB : previewDB
     // A source the incoming scene shows too stays on the air: it is never faded down.
-    const stays = previewSources.some((s) => s.sourceName === programSource.sourceName)
+    const stays = previewSources.some((s) => s.sourceName === programSource.sourceName) || previewNested.has(programSource.sourceName)
     // The preview only moves up: one already at or above the target is left alone, as before #4.
     const previewFades = (!previewAtFloor || liftPreview) && previewStartDB < targetDB
     // The program only moves down: one already at or below the floor gets the -inf write and no fade.
@@ -2173,10 +2197,15 @@ module.exports.ObsManager = class {
     let source = this.previewSources[0];
     const nextDB = this.#baseOf(source) + deltaDB
     const fader = this.#faders.get(source.sourceName)
+    const before = fader ? fader.base : source.dB
     if (fader) fader.base = nextDB
     else if (!this.muteOn) source.dB = nextDB
 
-    await this.#setLevel(source, nextDB, {still: () => this.#offAir(source.sourceName)})
+    if (await this.#setLevel(source, nextDB, {still: () => this.#offAir(source.sourceName)}) !== null) return true
+    // Not sent: the source has come into Program.
+    if (fader) fader.base = before
+    else if (!this.muteOn) source.dB = before
+    return false
   }
 
   async #playSource(sourceName) {
@@ -2263,6 +2292,7 @@ module.exports.ObsManager = class {
       this.#noteDuringRead(data.inputName, {dB: data.inputVolumeDb})
       if (data.inputVolumeDb > SILENT_DB) {
         this.#silenced.delete(data.inputName)
+        this.#restoring.delete(data.inputName)
         // Raised since the silence, by a person: that level wins over the one from before it.
         this.#lowering.delete(data.inputName)
       }
@@ -2292,8 +2322,8 @@ module.exports.ObsManager = class {
     // A source added to the program or preview scene is known from now, so the mute holds it.
     this.obs.on('SceneItemCreated', async ({sceneName}) => {
       try {
-        if (sceneName === this.programSceneName) await this.#updateProgramScene(sceneName)
-        if (sceneName === this.previewSceneName) await this.#rereadSide('preview')
+        if (sceneName === this.programSceneName || this.#nestedScenes.program.has(sceneName)) await this.#updateProgramScene(this.programSceneName)
+        if (sceneName === this.previewSceneName || this.#nestedScenes.preview.has(sceneName)) await this.#rereadSide('preview')
         await this.#settleFaders()
         if (sceneName === this.programSceneName || sceneName === this.previewSceneName) this.#requestRtmpSync()
       } catch (err) {
@@ -2403,10 +2433,14 @@ module.exports.ObsManager = class {
     const events = new Map()
     this.#eventsDuringRead.add(events)
     try {
-      const nested = new Set()
-      const sources = await this.#fetchSources(sceneName, side === 'program' ? nested : null)
+      const nested = {sources: new Set(), scenes: new Set([sceneName, RTMP_ALL_SCENE])}
+      const sources = await this.#fetchSources(sceneName, nested)
       if (read !== this.#reads[side] || connection.aborted) return false
-      if (side === 'program') this.#programNested = nested
+      if (side === 'program') this.#programNested = nested.sources
+      else this.#previewNested = nested.sources
+      nested.scenes.delete(sceneName)
+      nested.scenes.delete(RTMP_ALL_SCENE)
+      this.#nestedScenes[side] = nested.scenes
       // An answer can be older than an event that arrived during the read: the event's value wins.
       for (const source of sources.filter((s) => events.has(s.sourceName))) {
         Object.assign(source, events.get(source.sourceName))
@@ -2649,13 +2683,13 @@ module.exports.ObsManager = class {
    * The media sources inside the scenes and groups among these items. "RTMP All" is left out: it holds every source,
    * and an overlay may carry it.
    */
-  async #findNested(items, nested, seen) {
+  async #findNested(items, nested) {
     for (const {sourceName, sourceType, isGroup} of items) {
-      if (sourceType !== 'OBS_SOURCE_TYPE_SCENE' || seen.has(sourceName)) continue
-      seen.add(sourceName)
+      if (sourceType !== 'OBS_SOURCE_TYPE_SCENE' || nested.scenes.has(sourceName)) continue
+      nested.scenes.add(sourceName)
       const {sceneItems} = await this.#call(isGroup ? 'GetGroupSceneItemList' : 'GetSceneItemList', {sceneName: sourceName})
-      for (const item of sceneItems) if (item.inputKind === 'ffmpeg_source') nested.add(item.sourceName)
-      await this.#findNested(sceneItems, nested, seen)
+      for (const item of sceneItems) if (item.inputKind === 'ffmpeg_source') nested.sources.add(item.sourceName)
+      await this.#findNested(sceneItems, nested)
     }
   }
 
@@ -2663,7 +2697,7 @@ module.exports.ObsManager = class {
 
     let response = await this.#call('GetSceneItemList', {sceneName: sceneName});
     let sources = response.sceneItems.filter(s => s.inputKind==="ffmpeg_source");
-    if (nested) await this.#findNested(response.sceneItems, nested, new Set([sceneName, RTMP_ALL_SCENE]))
+    if (nested) await this.#findNested(response.sceneItems, nested)
     for (const s of sources) {
       let volData = await this.#call('GetInputVolume', {inputName: s.sourceName})
       let muteData = await this.#call('GetInputMute', {inputName: s.sourceName})
@@ -2787,7 +2821,7 @@ module.exports.ObsManager = class {
     this.#managesRtmpAll = false
     this.#noPreview = false
     this.#followsScenes = false
-    this.#scenePass = {changes: 0, pending: false, raise: null, tries: 0}
+    this.#scenePass = {changes: 0, pending: false, raise: null, raiseOnly: false, tries: 0}
     this.faderNotice = null
     this.#lowering.clear()
     this.#restoring.clear()
