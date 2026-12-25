@@ -167,17 +167,16 @@ for (const [scene, incoming] of [['A again', null], ['Both', 'RTMP 2']]) {
     if (incoming) assert.equal(s.level(incoming), OFF)
   })
 
-  // The manual mute ends once the program has settled on the other scene.
-  test(`#62 muted, a transition into "${scene}": silent up to the switch, then the shared source is right`, async (t) => {
+  test(`#62 muted, a transition into "${scene}": silent throughout, and right once mute goes off`, async (t) => {
     const s = await studio(t)
     await s.show('preview', scene)
     s.m.transitionTargetDB = -12.5
     await s.m.setMute(true)
     const from = s.fake.log.length
     await s.transition()
-    const before = s.fake.log.slice(from, s.fake.log.findIndex(([r], i) => i >= from && r === 'TriggerStudioModeTransition'))
-    assert.deepEqual(before.filter(([r, d]) => r === 'SetInputVolume' && d.inputVolumeMul !== 0), [])
-    assert.equal(s.m.muteOn, false)
+    assert.deepEqual(s.fake.log.slice(from).filter(([r, d]) => r === 'SetInputVolume' && d.inputVolumeMul !== 0), [])
+    assert.equal(s.m.muteOn, true)
+    await s.m.setMute(false)
     assert.equal(s.level('RTMP 1'), -6)
     if (incoming) assert.equal(s.level(incoming), -12.5)
   })

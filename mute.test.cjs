@@ -177,7 +177,7 @@ test('a person holds mute during a cover, when the cover ends and when the scene
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
 })
 
-test('a manual mute on is released at the next settled scene and unmutes the new program', async (t) => {
+test('a manual mute stays on through a transition, and the next press unmutes the new program', async (t) => {
   const { m, fake } = setup(t)
   m.transitionCrossfadeDurationSecs = 0.02
   m.transitionVisualDelaySecs = 0
@@ -186,8 +186,11 @@ test('a manual mute on is released at the next settled scene and unmutes the new
   const { failure } = await m.transition()
   await waitFor(() => m.programSceneName === 'Scene B' && m.programSources[0]?.sourceName === 'RTMP 2', { message: 'program updated' })
   await failure
-  await waitFor(() => m.muteOn === false && fake.inputs['RTMP 2'].volumeDb === -12, { message: 'new program unmuted' })
-  assert.equal(m.muteSource, 'auto')
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.deepEqual([m.muteOn, m.muteSource, m.muteUnconfirmed], [true, 'manual', false])
+  assert.equal(fake.inputs['RTMP 2'].volumeDb, -100)
+  await m.toggleMute()
+  assert.deepEqual([m.muteOn, fake.inputs['RTMP 1'].volumeDb, fake.inputs['RTMP 2'].volumeDb], [false, -100, -12])
 })
 
 test('unmute leaves a source found at -inf at -inf', async (t) => {
