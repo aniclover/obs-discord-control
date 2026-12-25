@@ -291,14 +291,14 @@ test('a pass tried again does not raise a source on air that a person has silenc
   assert.deepEqual([s.level('REC 1'), s.level('RTMP 1')], [OFF, OFF])
 })
 
-test('a transition stopped by a third scene: that source comes up at once, the other two stay', async (t) => {
+test('a transition stopped by a third scene: that source comes up, the other two go to -inf', async (t) => {
   const s = await studio(t)
   const { failure } = await s.m.transition()
   s.show('program', 'Scene C')
   assert.match(await failure, /^Transition stopped/)
   await s.idle()
   assert.equal(s.level('REC 1'), TARGET)
-  assert.ok(s.level('RTMP 1') > OFF && s.level('RTMP 2') > OFF, 'nothing is lowered (#30)')
+  assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2')], [OFF, OFF])
   move(s, 'REC 1', OFF) // on purpose: a later preview change does not bring it back
   s.show('preview', 'Pair')
   await s.idle()
@@ -664,7 +664,7 @@ test('a stopped transition whose connection closes: the reconnect moves no fader
   const { failure } = await s.m.transition()
   await sleep(50)
   hang = true
-  s.show('program', 'Scene C')
+  s.show('program', 'C with A') // shows the outgoing source too, so the stop has a level to put back
   await sleep(150)
   s.fake.emit('ConnectionClosed')
   assert.match(await failure, /connection to OBS closed/)
@@ -725,4 +725,66 @@ test('nudges not sent because their source has come into Program leave the level
   await s.m.setMute(false)
   await s.idle()
   assert.equal(s.level('RTMP 2'), -12 - 0.5 * moved)
+})
+
+// A third scene stops the Transition: neither of its two sources is in Program, so both go to -inf.
+test('a third scene before the trigger: nothing waits for a transition that was never triggered', async (t) => {
+  const s = await studio(t)
+  s.setHook(async (req, data, call) => req === 'GetCurrentSceneTransition' ? { transitionDuration: 60_000 } : call(req, data))
+  s.m.transitionVisualDelaySecs = 5
+  const { failure } = await s.m.transition()
+  await sleep(20)
+  s.show('program', 'Scene C')
+  await failure
+  await s.idle()
+  assert.deepEqual([s.level('REC 1'), s.level('RTMP 1'), s.level('RTMP 2')], [TARGET, OFF, OFF])
+})
+
+for (const triggered of [false, true]) {
+  test(`a third scene, ${triggered ? 'after' : 'before'} the trigger: both sources of the Transition go to -inf at once`, async (t) => {
+    const s = await studio(t)
+    if (triggered) {
+      s.setHook((req, data, call) => {
+        if (!trigger(req)) return call(req, data)
+        s.show('program', 'Scene C')
+        return {}
+      })
+    }
+    s.m.transitionVisualDelaySecs = triggered ? 0.05 : 5
+    const { failure } = await s.m.transition()
+    if (!triggered) {
+      await sleep(20)
+      s.show('program', 'Scene C')
+    }
+    assert.match(await failure, /^Transition stopped: /)
+    await s.idle()
+    assert.deepEqual([s.level('REC 1'), s.level('RTMP 1'), s.level('RTMP 2')], [TARGET, OFF, OFF])
+  })
+}
+
+test('a third scene reached by a fade made in OBS: the two sources are lowered only once that has ended', async (t) => {
+  const s = await studio(t)
+  s.m.transitionVisualDelaySecs = 5
+  const { failure } = await s.m.transition()
+  await sleep(20)
+  s.fake.emit('SceneTransitionStarted', {})
+  s.show('program', 'Scene C')
+  await failure
+  await s.idle()
+  assert.ok(s.level('RTMP 1') > OFF && s.level('RTMP 2') > OFF, 'OBS is still fading')
+  s.fake.emit('SceneTransitionEnded', {})
+  await s.idle()
+  assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2')], [OFF, OFF])
+})
+
+test('a third scene: the outgoing source goes to -inf also when "RTMP All" does not list it', async (t) => {
+  const s = await studio(t)
+  s.fake.scenes['RTMP All'] = s.fake.scenes['RTMP All'].filter((item) => item.sourceName !== 'RTMP 1')
+  s.m.transitionVisualDelaySecs = 5
+  const { failure } = await s.m.transition()
+  await sleep(20)
+  s.show('program', 'Scene C')
+  await failure
+  await s.idle()
+  assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2')], [OFF, OFF])
 })

@@ -1084,6 +1084,7 @@ module.exports.ObsManager = class {
   }
 
   #dropScenePass() {
+    this.#scenePass.also = []
     this.#scenePass.waiting = false
     this.#scenePass.raiseOnly = false
     this.#scenePass.pending = false
@@ -1143,7 +1144,8 @@ module.exports.ObsManager = class {
       // Either way an event is on its way that brings the pass back.
       if (transitionCursor < 1 || currentProgramSceneName !== program) return false
       const shown = [...this.programSources, ...this.previewSources]
-      const names = new Set(shown.map((s) => s.sourceName))
+      // also: the sources of a stopped Transition, which neither scene may list any more.
+      const names = new Set([...shown.map((s) => s.sourceName), ...pass.also ?? []])
       try {
         for (const item of await this.#listRtmpAllItems()) names.add(item.sourceName)
       } catch (err) {
@@ -1816,19 +1818,29 @@ module.exports.ObsManager = class {
         // press's connection closed there is nothing left to do: a reconnect moves no fader.
         if (stopped && !connection.aborted) {
           const again = {pending: true, raise: {target: press.targetDB}, tries: 0, waiting: false}
-          // Stopped by what came on program, and program has changed again since: the pass puts the levels right.
-          if (stopped.byScene && movesAtStop !== this.#programMoves) Object.assign(this.#scenePass, again, {raiseOnly: false})
-          else {
+          // A third scene is on program: neither side of the pair is, so the pass treats it as any scene change.
+          const third = ![press.programScene, press.previewScene].includes(this.programSceneName)
+          // So too if what came on program stopped it and program has changed again since.
+          if (third || (stopped.byScene && movesAtStop !== this.#programMoves)) {
+            const also = [...press.programSources, ...press.previewSources].map((s) => s.sourceName)
+            Object.assign(this.#scenePass, again, {raiseOnly: false, also})
+          } else {
             this.#dropScenePass()
-            // A third scene is on program, or the program scene's source was still to be brought up at the press:
-            // nothing has done it. That is done now, and nothing else.
-            const due = this.programSceneName === press.programScene && press.raiseDue
-            if (due || ![press.programScene, press.previewScene].includes(this.programSceneName)) {
-              Object.assign(this.#scenePass, again, {raiseOnly: true}, due && {raise: press.raiseDue})
+            // The program scene's source was still to be brought up at the press: nothing has done it. That is done
+            // now, and nothing else.
+            if (this.programSceneName === press.programScene && press.raiseDue) {
+              Object.assign(this.#scenePass, again, {raiseOnly: true, raise: press.raiseDue})
             }
           }
+          // Never triggered: no transition of the bot's own is coming in OBS, so nothing waits for its end.
+          if (third && !run.triggerSent) {
+            this.#botAwaitingEnd = false
+            this.#releaseLeftHold()
+          }
         }
-        await this.#applyMuteAuto().catch((err) => console.log('Mute scene check failed: '+err))
+        // Blur too, where nothing else is going to bring it back here.
+        if (stopped && !run.triggerSent && !connection.aborted) await this.#followProgram()
+        else await this.#applyMuteAuto().catch((err) => console.log('Mute scene check failed: '+err))
       }
       this.#giveUpOnTransitionEnd().catch((err) => console.log('Blur transition check failed: '+err))
       return notice
@@ -1937,7 +1949,8 @@ module.exports.ObsManager = class {
    * The level writes of a stopped transition, on the press's connection only. With the pair's program scene on
    * air, both sources go back to their levels from before the press, the incoming one only once OBS has accepted
    * the program's and no request of the transition is unanswered. In every other case nothing is lowered: the
-   * program source is raised to its old level and the incoming one to the target. Returns what to tell the operator.
+   * program source is raised to its old level and the incoming one to the target. With a third scene on program
+   * only what that scene shows is raised; the scene pass takes the rest to -inf. Returns what to tell the operator.
    */
   async #settleLevels(stopped, press, run, rest, connection) {
     const {programSource, previewSource, programScene, programDB, previewDB, targetDB, deadline} = press
@@ -1996,24 +2009,32 @@ module.exports.ObsManager = class {
       }
     }
 
+    // A third scene: what it shows has to be read to know which of the two is on air. Not read, Program is not known.
+    const onThird = () => ![programScene, press.previewScene].includes(this.programSceneName)
+    while (onThird() && this.#reading.program > 0 && !connection.aborted && Date.now() < deadline) await sleep(20, connection)
+    const third = onThird() && !this.#notRead.program
+
     // By name, the higher level winning: the two scenes may share a source.
     const wanted = new Map()
     for (const [source, dB] of [[programSource, programDB], [previewSource, targetDB]]) {
       if (!source) continue
       if (!(wanted.get(source.sourceName)?.dB >= dB)) wanted.set(source.sourceName, {source, dB})
     }
+    const gone = third ? [...wanted.keys()].filter((name) => !this.#inProgram(name)) : []
+    for (const name of gone) wanted.delete(name)
     // All at once, each only once.
     await inTime(Promise.all([...wanted.values()]
       .filter(({source, dB}) => !(this.#baseOf(source) > dB) && asked.get(source.sourceName) !== dB)
       .map(({source, dB}) => set(source, dB))))
-    return this.#levelsNotice(failed, [...wanted.keys()].filter((name) => !failed.has(name)))
+    return this.#levelsNotice(failed, [...wanted.keys()].filter((name) => !failed.has(name)), gone)
   }
 
-  #levelsNotice(failed, up) {
+  #levelsNotice(failed, up, gone = []) {
     const said = []
     if (failed.size > 0) said.push(`OBS did not take a level write for ${[...failed].map(([name, why]) => `${name} (${why})`).join(' and ')}.`)
     if (this.muteOn) said.push('Mute is on: no fader was raised.')
     else if (up.length > 0) said.push(`${up.join(' and ')} ${up.length > 1 ? 'are both' : 'is'} up.`)
+    if (gone.length > 0) said.push(`${gone.join(' and ')} ${gone.length > 1 ? 'are' : 'is'} not on program and ${gone.length > 1 ? 'go' : 'goes'} to -inf.`)
     said.push('Check the picture and the levels.')
     return said.join(' ')
   }

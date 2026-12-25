@@ -13,7 +13,7 @@ async function studio(t) {
   fake.inputs['RTMP 2'].volumeDb = -100
   fake.scenes['Scene C'] = [SRC('REC 1')] // a local file
   // A scene that shows RTMP 2 through a nested scene: its own item list does not name the source.
-  fake.scenes['Scene N'] = [{ sourceName: 'Scene B', inputKind: null, sceneItemId: 1, sceneItemEnabled: true }]
+  fake.scenes['Scene N'] = [{ sourceName: 'Scene B', sourceType: 'OBS_SOURCE_TYPE_SCENE', inputKind: null, sceneItemId: 1, sceneItemEnabled: true }]
   const m = new ObsManager({ get: () => undefined }, null, { client: fake, autoConnect: false })
   m.isConnected = true
   const call = fake.call.bind(fake)
@@ -76,6 +76,8 @@ const triggers = (s) => s.sent.filter(([r]) => trigger(r)).length
 const RESTORED = { 'RTMP 1': -6, 'RTMP 2': -100 }
 const BOTH_UP = { 'RTMP 1': -6, 'RTMP 2': 0 }
 const FINISHED = { 'RTMP 1': -100, 'RTMP 2': 0 }
+const BOTH_OFF = { 'RTMP 1': -100, 'RTMP 2': -100 } // #62: a third scene on program shows neither
+const BOTH_GONE = /RTMP 1 and RTMP 2 are not on program and go to -inf/
 
 async function ends(s, { levels, notice, triggered }) {
   if (levels) assert.deepEqual({ 'RTMP 1': s.level('RTMP 1'), 'RTMP 2': s.level('RTMP 2') }, levels)
@@ -118,12 +120,12 @@ const rows = {
     await s.advance(7000)
     await ends(s, { levels: RESTORED, notice: /rejected the studio transition.*back to what they were/, triggered: 1 })
   },
-  'table 4, program on another scene: nothing is lowered': async (s) => {
+  'table 4, program on another scene: neither source of the pair stays up (#62)': async (s) => {
     await s.press()
     await s.advance(2000)
     s.program('Scene C')
     await s.advance(5000)
-    await ends(s, { levels: BOTH_UP, notice: /program scene changed.*RTMP 1 and RTMP 2 are both up/, triggered: 0 })
+    await ends(s, { levels: BOTH_OFF, notice: /program scene changed.*RTMP 1 and RTMP 2 are not on program/, triggered: 0 })
   },
   'table 4, unanswered trigger: nothing is lowered': async (s) => {
     s.lose(trigger)
@@ -156,9 +158,9 @@ const rows = {
   'table 4, both raises are sent without waiting for each other, and the guard clears by 21 s': async (s) => {
     await s.press()
     await s.advance(2000)
-    s.program('Scene C')
+    s.lose((req) => req === 'GetCurrentProgramScene')
     s.lose((req, data) => restoreProgram(req, data))
-    await s.advance(3100)
+    await s.advance(8100)
     assert.equal(s.level('RTMP 2'), 0, 'the incoming raise did not wait for the program raise')
     await s.advance(11000)
     await ends(s, { notice: /did not take a level write for RTMP 1 \(no answer.*RTMP 2 is up/ })
@@ -247,7 +249,7 @@ const rows = {
     await s.advance(100)
     s.program('Scene C')
     await s.advance(100)
-    await ends(s, { levels: BOTH_UP, notice: /not on the incoming scene.*both up/, triggered: 1 })
+    await ends(s, { levels: BOTH_OFF, notice: BOTH_GONE, triggered: 1 })
   },
   'finding 1, the trigger reaches OBS after the time limit: the incoming source stays up': async (s) => {
     const held = s.hold(trigger)
@@ -295,7 +297,7 @@ const rows = {
     s.program('Scene N')
     held.release()
     await s.advance(100)
-    await ends(s, { levels: BOTH_UP, notice: /both up/ })
+    await ends(s, { levels: { 'RTMP 1': -100, 'RTMP 2': 0 }, notice: /RTMP 1 is not on program/ })
   },
   'finding 3, OBS stops answering from the play request on: nothing lowered, the guard is free at 21 s': async (s) => {
     s.preview('Scene C')
@@ -391,7 +393,7 @@ const rows = {
     await held.release()
     s.program('Scene C')
     await s.advance(6000)
-    await ends(s, { levels: BOTH_UP, notice: /not on the incoming scene.*both up/, triggered: 1 })
+    await ends(s, { levels: BOTH_OFF, notice: BOTH_GONE, triggered: 1 })
   },
 }
 

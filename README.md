@@ -11,7 +11,7 @@ After the program or preview scene changes, every media source the bot handles (
 
 - A source in Program is never lowered. After a change the bot's crossfade did not make (a cut, or a change in OBS), the first media source of the program scene is raised to the Transition Target Volume if it is at -inf; one above -inf keeps its level.
 - The bot waits while a transition runs and while the program scene is not read; a newer scene change replaces the older pass.
-- A stopped transition leaves the levels as its message says; the next scene change lowers as usual. If a third scene is on program then, its first source is brought up at once.
+- A stopped transition leaves the levels as its message says; the next scene change lowers as usual. If a third scene is on program then, its first source is brought up at once, and the transition's two sources, where that scene does not show them, go to -inf: without waiting if the transition was never triggered in OBS, else once OBS has no transition running.
 - While mute is on nothing is raised, and mute off does not bring back a source that has left Program.
 - A source that Program shows through a nested scene or a group is in Program too: it is never lowered, not by the crossfade either when the incoming scene shows it that way. The bot does not raise it either; one it had lowered is named in the status box.
 - A pass with a refused request is tried again 3 times, 2 s apart. What OBS refused is named in the status box until a later pass succeeds.

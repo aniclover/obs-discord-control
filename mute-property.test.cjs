@@ -241,9 +241,10 @@ for (const [label, leave] of Object.entries(LEAVING)) {
       assert.equal(s.db('RTMP 1'), INF)
     } else {
       assert.equal(s.m.muteOn, false)
-      // A source that left Program by a change in OBS stays silent (#62). A stopped transition (#30) and a
-      // restart move it back.
-      const leftInObs = label === 'a cut made in OBS' || label === 'a cut to a scene with no media source'
+      // A source that left Program by a change in OBS stays silent (#62), also when that change stopped a
+      // transition. A restart moves it back.
+      const leftInObs = label === 'a cut made in OBS' || label === 'a cut to a scene with no media source' ||
+        label === 'a transition overtaken by a third scene'
       assert.equal(s.db('RTMP 1'), leftInObs ? INF : -6)
     }
   })

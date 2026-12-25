@@ -209,7 +209,7 @@ test('#62 two fast scene changes: the older pass is dropped, the new program sou
   assert.equal(s.writes(from).some((w) => w.inputName === 'RTMP 1' && w.inputVolumeMul === 0), false)
 })
 
-test('#62 after a stopped transition both sources stay as #30 leaves them', async (t) => {
+test('#62 a transition stopped by a third scene leaves neither of its sources up', async (t) => {
   const s = await studio(t)
   s.m.transitionCrossfadeDurationSecs = 0.2
   s.m.transitionVisualDelaySecs = 0.1
@@ -218,8 +218,8 @@ test('#62 after a stopped transition both sources stay as #30 leaves them', asyn
   s.fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene C' })
   assert.match(await result.failure, /Transition stopped/)
   await s.idle()
-  assert.equal(s.levelsNow()['RTMP 1'], -6)
-  assert.equal(s.levelsNow()['RTMP 2'], TARGET)
+  assert.equal(s.levelsNow()['RTMP 1'], OFF)
+  assert.equal(s.levelsNow()['RTMP 2'], OFF)
 })
 
 test('#62 mute on, then a cut: the old source is never raised, the incoming one gets the target', async (t) => {

@@ -894,15 +894,14 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       assert.equal(level('RTMP 1'), -100)
     })
 
-    it('a program change to another scene before the trigger: nothing is lowered', async () => {
+    it('a program change to another scene before the trigger: neither source of the pair stays up', async () => {
       const { failure } = await press()
       await fading()
       changeProgram('Scene C')
       const notice = await failure
       assert.equal(triggers(), 0)
-      assert.equal(level('RTMP 1'), -6)
-      assert.equal(level('RTMP 2'), -10)
-      assert.match(notice, /program scene changed.*RTMP 1 and RTMP 2 are both up/)
+      assert.match(notice, /program scene changed.*RTMP 1 and RTMP 2 are not on program/)
+      await waitFor(() => level('RTMP 1') === -100 && level('RTMP 2') === -100, { message: 'both at -inf' })
     })
 
     it('OBS switching to the incoming scene by itself: no trigger, and the crossfade finishes', async () => {

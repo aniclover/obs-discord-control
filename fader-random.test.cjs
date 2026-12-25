@@ -42,6 +42,8 @@ async function run(seed) {
 
   const lowered = []
   const story = []
+  const left = [] // up, outside Program, after a third scene had stopped a Transition
+  let thirds = 0
   let calm = true
   let pair = null // the scenes of the bot's Transition, while one runs
   // As OBS does, tell of every change, and before the answer to the request that made it. (The fake hands these to
@@ -87,6 +89,13 @@ async function run(seed) {
   const m = new ObsManager({ get: (key) => conf[key] }, null,
     { client: fake, autoConnect: false, rtmpRetryMs: 30, reconnectIntervalMs: 3600_000 })
   m.isConnected = true
+  const idle = async () => {
+    let count = -1
+    while (count !== fake.log.length) {
+      count = fake.log.length
+      await sleep(150)
+    }
+  }
   try {
     await m.connectNow()
     calm = false
@@ -112,9 +121,28 @@ async function run(seed) {
         story.push('transition')
         pair = { from: fake.program, to: fake.preview, putBack: [], levels: Object.fromEntries(names.map((name) => [name, fake.inputs[name].volumeDb])) }
         const result = await m.transition()
+        // Sometimes a third scene comes on while it runs.
+        let third = null
+        const cut = rand() < 0.5 && setTimeout(() => {
+          third = pick(scenes.filter((scene) => scene !== pair.from && scene !== pair.to))
+          show('program', third)
+        }, rand() * 40)
         const notice = result?.ignored ? null : await result?.failure
+        clearTimeout(cut)
         if (!/^Transition stopped/.test(notice)) lowered.push(...pair.putBack)
         pair = null
+        // Still on program: nothing else may stay up once it has all settled.
+        if (third && /^Transition stopped/.test(notice)) {
+          calm = true
+          fake.emit('SceneTransitionEnded', {})
+          await idle()
+          // OBS may still have switched, by a trigger sent before the third scene.
+          const stayed = fake.program === third
+          if (stayed) thirds++
+          if (stayed) left.push(...names.filter((name) => !inScene(third).includes(name) && fake.inputs[name].volumeDb > OFF)
+            .map((name) => `${name} at ${fake.inputs[name].volumeDb} with ${third} on program after ${story.join(', ')}`))
+          calm = false
+        }
       }
       await sleep(rand() * 60)
     }
@@ -126,15 +154,10 @@ async function run(seed) {
     show('program', fake.program)
     await sleep(100)
     show('preview', pick(scenes.filter((scene) => scene !== fake.preview)))
-    let count = -1
-    fake.log.length = 0
-    while (count !== fake.log.length) {
-      count = fake.log.length
-      await sleep(150)
-    }
+    await idle()
     const up = names.filter((name) => !inScene(fake.program).includes(name) && fake.inputs[name].volumeDb > OFF)
       .map((name) => `${name} at ${fake.inputs[name].volumeDb} with ${fake.program} on program after ${story.join(', ')}`)
-    return { lowered, up }
+    return { lowered, up, left, thirds }
   } finally {
     m.close()
     fs.rmSync(dir, { recursive: true, force: true })
@@ -146,6 +169,9 @@ test('#62 random runs: nothing in Program is lowered, and everything else ends a
   const results = await Promise.all(Array.from({ length: RUNS }, (_, seed) => run(seed + 1)))
   assert.deepEqual(results.flatMap((r, i) => r.lowered.map((line) => `seed ${i + 1}: ${line}`)), [])
   assert.deepEqual(results.flatMap((r, i) => r.up.map((line) => `seed ${i + 1}: ${line}`)), [])
+  assert.deepEqual(results.flatMap((r, i) => r.left.map((line) => `seed ${i + 1}: ${line}`)), [])
+  const thirds = results.reduce((sum, r) => sum + r.thirds, 0)
+  assert.ok(thirds >= 8, `too few runs had a third scene: ${thirds}`)
 })
 
 // The same, without waiting for the Transition: what comes next arrives in its visual delay, in the middle of the

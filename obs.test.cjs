@@ -356,14 +356,15 @@ for (const [changed, during, check] of [
       assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeMul: 0 })
       assert.equal(lastWrite('RTMP 2'), undefined)
     }],
-  ['the program source', ({ fake }) => fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' }),
+  ['the program source', ({ fake }) => { fake.program = 'Scene B'; fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' }) },
     async ({ t, fake, lastWrite }) => {
       await advance(t, 14000)
       assert.equal(triggers(fake), 0)
-      // Program is another scene: nothing is lowered, both of the press's sources are up.
-      assert.deepEqual(lastWrite('RTMP 1'), { inputName: 'RTMP 1', inputVolumeDb: -6 })
-      assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeDb: -12.5 })
-      assert.equal(lastWrite('RTMP 2'), undefined)
+      // Program is a third scene: neither of the press's sources stays up (#62), its own comes up.
+      await advance(t, 14000)
+      assert.deepEqual(lastWrite('RTMP 1'), { inputName: 'RTMP 1', inputVolumeMul: 0 })
+      assert.ok(!(lastWrite('REC 1')?.inputVolumeDb > -100), JSON.stringify(lastWrite('REC 1')))
+      assert.deepEqual(lastWrite('RTMP 2'), { inputName: 'RTMP 2', inputVolumeDb: -12.5 }) // the third scene's own
     }],
   ['the fade time', ({ m }) => { m.transitionCrossfadeDurationSecs = 1 },
     async ({ t, lastWrite }) => {
