@@ -288,7 +288,7 @@ test('#22 an operator volume set while OBS is still answering for the preview wi
   await m.transition()
   await advance(t, 4900)
   fake.delayMs = 100
-  await advance(t, 200)
+  await advance(t, 300)
   const set = m.setPreviewSourceVolume(-12.5)
   await advance(t, 1000)
   await set
@@ -395,6 +395,7 @@ for (const [changed, during, check] of [
       return call(req, data)
     }
     const pressed = m.transition()
+    await advance(t, 1) // the check before the press is answered
     during({ t, ...studioState })
     await advance(t, 10) // the event's sources are fetched while the clip is still starting
     release()

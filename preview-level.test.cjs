@@ -294,3 +294,11 @@ test('#59 a transition leaves the default target for the next one, and still fad
   assert.equal(s.fake.inputs['RTMP 2'].volumeDb, -20)
   assert.equal(s.fake.inputs['RTMP 1'].volumeDb, -100)
 })
+
+test('#62 a pick that moves no fader says why: a lower level is kept, a source on air is not touched', async (t) => {
+  const s = await studio(t, { previewDB: -20 })
+  assert.match(await s.pick(-10), /fades up to -10 dB \(a pick does not raise the preview/)
+  await s.show('preview', 'Scene A')
+  assert.match(await s.pick(-30), /the transition target is now -30 dB; no fader moved, the source is on air/)
+  assert.deepEqual(s.writes(), [])
+})

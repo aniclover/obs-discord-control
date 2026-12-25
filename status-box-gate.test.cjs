@@ -303,3 +303,50 @@ test('ten hours of ticks leave exactly one box', async (t) => {
   assert.equal(boxes(s).length, 1)
   assert.equal(boxes(s)[0], s.channel.lastMessage)
 })
+
+/** Edits and sends of the next `minutes`, with every edit failing after 300 ms. */
+async function failing(s, minutes, error) {
+  const count = { edits: 0, sends: 0 }
+  const breakEdits = (message) => {
+    message.edit = async () => {
+      count.edits++
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      throw error()
+    }
+  }
+  s.channel.messages.forEach(breakEdits)
+  const send = s.channel.send
+  s.channel.send = async (payload) => {
+    count.sends++
+    if (count.refuseSends) throw broken()
+    const message = await send(payload)
+    breakEdits(message)
+    return message
+  }
+  const run = async () => { for (let ms = 0; ms < minutes * MINUTE; ms += 100) await s.tick(100) }
+  return { count, run }
+}
+
+test('edits that keep failing while no box can be sent: one try every 2 s, however long it lasts', async (t) => {
+  const s = await studio(t)
+  const { count, run } = await failing(s, 5, broken)
+  count.refuseSends = true
+  await run()
+  assert.ok(count.edits <= 5 * 32, `${count.edits} edits in 5 minutes`)
+  assert.ok(count.sends <= 6, `${count.sends} sends in 5 minutes`)
+})
+
+test('a new box whose edits fail too is not replaced again within a minute', async (t) => {
+  const s = await studio(t)
+  const { count, run } = await failing(s, 5, gone)
+  await run()
+  assert.ok(count.sends >= 2 && count.sends <= 6, `${count.sends} boxes in 5 minutes`)
+})
+
+test('more warnings than a field holds are cut off; the box is still edited', async (t) => {
+  const s = await studio(t)
+  answering(s)
+  s.obs.faderNotice = 'x'.repeat(1500)
+  await s.change(-4)
+  assert.equal(value(s.channel.lastMessage, 'OBS Hub').length, 1024)
+})

@@ -249,9 +249,9 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
     it('follows program scene changes made in OBS, including the RTMP All sync', async () => {
       await startConnected()
       fake.emitEvent('CurrentProgramSceneChanged', { sceneName: 'Scene C' })
-      await waitFor(() => manager.programSceneName === 'Scene C', { message: 'program change' })
+      await waitFor(() => manager.programSources[0]?.sourceName === 'REC 1', { message: 'program change' })
+      assert.equal(manager.programSceneName, 'Scene C')
       assert.equal(manager.programSceneIndex, 3)
-      assert.equal(manager.programSources[0].sourceName, 'REC 1')
 
       await waitFor(() => fake.obs.scenes['RTMP All'].find((i) => i.sourceName === 'REC 1').sceneItemEnabled, { message: 'REC 1 enabled in RTMP All' })
       await waitFor(() => !fake.obs.scenes['RTMP All'].find((i) => i.sourceName === 'RTMP 1').sceneItemEnabled, { message: 'RTMP 1 disabled in RTMP All' })

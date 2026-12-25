@@ -13,12 +13,13 @@ After the program or preview scene changes, every media source the bot handles (
 - The bot waits while a transition runs and while the program scene is not read; a newer scene change replaces the older pass.
 - A stopped transition leaves the levels as its message says; the next scene change lowers as usual.
 - While mute is on nothing is raised, and mute off does not bring back a source that has left Program.
-- A write OBS refuses is named in the status box until a later pass succeeds.
+- A source that Program shows through a nested scene or a group is in Program too: it is never lowered. The bot does not raise it either; one it had lowered is named in the status box.
+- A pass with a refused request is tried again 3 times, 2 s apart. What OBS refused is named in the status box until a later pass succeeds.
 - Connecting or reconnecting moves no fader.
 
-`/obs mute_preview muted:True` sets every media source of the preview scene to -inf, except those also in Program, and says so. The blue 🔇 button after 🔊 in the preview row does the same and tells only the presser what it did not silence. Neither changes the Transition Target Volume. The preview row is play/pause, reload, softer, louder, mute; the picture button (🖼️) is on the Blur/Mute row.
+`/obs mute_preview muted:True` sets every media source of the preview scene to -inf, except those also in Program, and says so. The blue 🔇 button after 🔊 in the preview row does the same and tells only the presser what it did not silence. During a transition both are refused. Neither changes the Transition Target Volume. The preview row is play/pause, reload, softer, louder, mute; the picture button (🖼️) is on the Blur/Mute row.
 
-Transition is refused while Preview and Program show the same scene: there is nothing to transition to. A source that the incoming scene shows too is never faded down: first in both scenes, it goes from its level straight to the Transition Target Volume; otherwise it keeps its level.
+Transition is refused while Preview and Program show the same scene: there is nothing to transition to. A source that the incoming scene shows too is never faded down: first in both scenes, it goes up from its level to the Transition Target Volume, and stays where it is if that is lower; otherwise it keeps its level. The press is also refused when OBS shows other scenes than the bot had at the press.
 
 ## RTMP All
 
@@ -26,7 +27,7 @@ The `RTMP All` scene carries the audio meters and audio path of the media source
 
 ## Preview dB
 
-The "Preview dB" menu, `/obs preview_volume` and the preview volume buttons set the level of the preview source. A source whose fader is at -inf stays there, so nothing is heard early: only the transition target changes, and the transition fades it up to that level. Each press is shown in the status box's `Last press` line. A menu pick is also answered privately; a volume button only when it could not do what was asked, or while mute is on.
+The "Preview dB" menu, `/obs preview_volume` and the preview volume buttons set the level of the preview source. A source whose fader is at -inf stays there, so nothing is heard early: only the transition target changes, and the transition fades it up to that level. A pick never raises the preview: one that is already audible follows it down, not up. Neither a pick nor a volume button moves a source that is also in Program. Each press is shown in the status box's `Last press` line. A menu pick is also answered privately; a volume button only when it could not do what was asked, or while mute is on.
 
 The bot replaces the status box every 50 minutes, because Discord takes half a minute to edit an older message. The new box is sent without a notification sound; the old one keeps working for 2 more minutes and is then deleted (or loses its buttons). One edit of the box is out at a time, for 15 s at most; a new box also comes when Discord says the old one is gone, or after 3 failed edits in a row.
 

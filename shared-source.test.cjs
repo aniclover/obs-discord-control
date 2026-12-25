@@ -98,22 +98,30 @@ for (const [name, arrange] of [
   })
 }
 
-for (const target of [-2, -20]) {
-  test(`#62 the first source of both scenes fades once, from its level to ${target} dB`, async (t) => {
-    const s = await studio(t)
-    await s.show('preview', 'A again')
-    s.m.transitionTargetDB = target
-    const from = s.fake.log.length
-    await s.transition()
-    const levels = s.written('RTMP 1', from)
-    assert.equal(levels.at(-1), target)
-    const [low, high] = [Math.min(-6, target), Math.max(-6, target)]
-    assert.ok(levels.every((dB) => dB >= low && dB <= high), levels.join(' '))
-    assert.deepEqual(levels, [...levels].sort((a, b) => target > -6 ? a - b : b - a), 'one direction')
-    assert.equal(s.level('RTMP 1'), target)
-    assert.equal(s.advances.length, 1)
-  })
-}
+test('#62 the first source of both scenes fades once, from its level up to the target', async (t) => {
+  const s = await studio(t)
+  await s.show('preview', 'A again')
+  s.m.transitionTargetDB = -2
+  const from = s.fake.log.length
+  await s.transition()
+  const levels = s.written('RTMP 1', from)
+  assert.equal(levels.at(-1), -2)
+  assert.ok(levels.every((dB) => dB >= -6 && dB <= -2), levels.join(' '))
+  assert.deepEqual(levels, [...levels].sort((a, b) => a - b), 'one direction')
+  assert.equal(s.level('RTMP 1'), -2)
+  assert.equal(s.advances.length, 1)
+})
+
+test('#62 the first source of both scenes is on air: a target below its level does not take it down', async (t) => {
+  const s = await studio(t)
+  await s.show('preview', 'A again')
+  s.m.transitionTargetDB = -20
+  const from = s.fake.log.length
+  await s.transition()
+  assert.deepEqual(s.written('RTMP 1', from), [])
+  assert.equal(s.level('RTMP 1'), -6)
+  assert.equal(s.triggered(from), true)
+})
 
 test('#62 the first source of the outgoing scene that is second in the incoming one keeps its level', async (t) => {
   const s = await studio(t)
@@ -170,7 +178,7 @@ for (const [scene, incoming] of [['A again', null], ['Both', 'RTMP 2']]) {
     const before = s.fake.log.slice(from, s.fake.log.findIndex(([r], i) => i >= from && r === 'TriggerStudioModeTransition'))
     assert.deepEqual(before.filter(([r, d]) => r === 'SetInputVolume' && d.inputVolumeMul !== 0), [])
     assert.equal(s.m.muteOn, false)
-    assert.equal(s.level('RTMP 1'), incoming ? -6 : -12.5)
+    assert.equal(s.level('RTMP 1'), -6)
     if (incoming) assert.equal(s.level(incoming), -12.5)
   })
 }

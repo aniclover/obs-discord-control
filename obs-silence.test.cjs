@@ -83,10 +83,10 @@ test('setting or nudging the volume of a preview source at -inf changes the targ
   assert.deepStrictEqual(calls, [])
 })
 
-test('an audible preview source still follows the volume setting', async () => {
+test('an audible preview source still follows the volume setting down', async () => {
   const { m, calls } = manager(null, { sourceName: 'REC 2', dB: -20, muted: false })
-  await m.setPreviewSourceVolume(-12.5)
-  assert.deepStrictEqual(calls, [{ name: 'SetInputVolume', inputName: 'REC 2', inputVolumeDb: -12.5 }])
+  await m.setPreviewSourceVolume(-22.5)
+  assert.deepStrictEqual(calls, [{ name: 'SetInputVolume', inputName: 'REC 2', inputVolumeDb: -22.5 }])
 })
 
 test('mute_preview sends the fader to -inf; unmute brings it to the target', async () => {

@@ -71,6 +71,8 @@ const STATUSBOX_EDIT_FAILURES = 3; // in a row, then a new box
 const STATUSBOX_SEND_RETRY_MS = 60000;
 const STATUSBOX_OLD_MS = 2*60*1000; // how long a replaced box stays
 
+const STATUSBOX_FIELD_MAX = 1024; // Discord refuses a longer field, and with it the whole box
+
 const statusEmbed = new EmbedBuilder()
   .setColor('#0099ff')
   .setTitle('OBS Hub Status');
@@ -221,7 +223,7 @@ function describePreviewMute(result) {
 }
 
 /** What a preview level press did, from ObsManager's answer: the menu, /obs preview_volume and the nudge buttons. */
-function describePreviewLevel({failed, targetDB, dB, moved, reading, noSource}, muted) {
+function describePreviewLevel({failed, targetDB, dB, moved, reading, noSource, stays}, muted) {
   const db = (value) => `${Number(value.toFixed(1))} dB`
   if (failed) {
     // A nudge moves the target even when the fader could not be written.
@@ -232,6 +234,8 @@ function describePreviewLevel({failed, targetDB, dB, moved, reading, noSource}, 
   let text
   if (noSource) text = `there is no preview media source; the transition target is now ${db(dB)}`
   else if (reading) text = `the next transition fades up to ${db(dB)} (the preview scene is still being read, no fader moved)`
+  else if (stays === 'program') text = `the transition target is now ${db(dB)}; no fader moved, the source is on air or Program is being read`
+  else if (stays === 'lower') text = `the next transition fades up to ${db(dB)} (a pick does not raise the preview: it stays at its lower level until then)`
   else if (!moved) text = `the next transition fades up to ${db(dB)} (the preview stays silent until then)`
   else text = muted ? `preview level set to ${db(dB)}` : `preview now at ${db(dB)}`
   return `Preview dB: ${text}${muted ? `. ${MUTED_PRESS}` : ''}`
@@ -270,6 +274,7 @@ module.exports.CommandManager = class {
   #editing = null; // the edit of the current box that is on its way to Discord
   #editAgain = false; // and the box has changed since
   #editFailures = 0; // in a row
+  #retrying = false; // a failed edit is waiting to be tried again
   #sendAfter = 0; // no new box before this time, after one that could not be sent
   #timers = new Set();
   
@@ -310,11 +315,17 @@ module.exports.CommandManager = class {
     console.log('Error when updating status: ' + (failure ?? 'no answer from Discord'));
     this.#editFailures++;
     if (failure?.code === RESTJSONErrorCodes.UnknownMessage || this.#editFailures >= STATUSBOX_EDIT_FAILURES) {
-      this.#replaceStatusBox();
+      this.#replaceStatusBox({failed: true});
     }
     // With the state of that moment. An edit that got no answer has had its wait.
     if (late) this.#updateStatusTick();
-    else this.#later(STATUSBOX_EDIT_RETRY_MS, () => this.#updateStatusTick());
+    else if (!this.#retrying) {
+      this.#retrying = true;
+      this.#later(STATUSBOX_EDIT_RETRY_MS, () => {
+        this.#retrying = false;
+        this.#updateStatusTick();
+      });
+    }
   }
 
   /** Resolves to true if Discord has not answered in time; what it answers later changes nothing. Rejects if it fails. */
@@ -338,13 +349,14 @@ module.exports.CommandManager = class {
 
   /**
    * One new box however many edits of the old one failed. A box that could not be sent is tried again a minute
-   * later, or at once for /obs status (`asked`).
+   * later, or at once for /obs status (`asked`). So is one that replaced a failing box (`failed`) and fails too.
    */
-  async #replaceStatusBox({asked = false} = {}) {
+  async #replaceStatusBox({asked = false, failed = false} = {}) {
     if (this.#replacing || (!asked && Date.now() < this.#sendAfter)) return
     this.#replacing = true
     try {
       await this.#newStatusBox()
+      if (failed) this.#sendAfter = Date.now() + STATUSBOX_SEND_RETRY_MS
     } catch (err) {
       this.#sendAfter = Date.now() + STATUSBOX_SEND_RETRY_MS
       console.log('Error when sending a new status box: '+err)
@@ -403,7 +415,7 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`${this.#previewPeakLine()}\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.obs.faderNotice ? `\n⚠️ ${this.obs.faderNotice}` : ''}${this.#silentLine()}${this.#rtmpLine()}${this.#lastPressLine()}${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`${this.#previewPeakLine()}\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.obs.faderNotice ? `\n⚠️ ${this.obs.faderNotice}` : ''}${this.#silentLine()}${this.#rtmpLine()}${this.#lastPressLine()}${timetableLine}`.slice(0, STATUSBOX_FIELD_MAX) },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )

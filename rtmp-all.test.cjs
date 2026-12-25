@@ -118,7 +118,7 @@ test('#61 when the item list cannot be read, nothing is switched, and it is trie
   s.show('preview', 'Scene C')
   await s.idle()
   assert.deepEqual(s.writes(from), [])
-  assert.equal(reads, 5, 'the fader pass of #62 once, the sync four times')
+  assert.equal(reads, 8, 'the fader pass of #62 and the sync, four times each')
   assert.ok(s.logs.some((l) => /RTMP All: gave up/.test(l)), s.logs.join('\n'))
 })
 
@@ -456,9 +456,9 @@ test('#61 today: a hidden media item in preview keeps its source on in "RTMP All
   s.fake.inputs['REC 1'].volumeDb = -20
   s.fake.emit('InputVolumeChanged', { inputName: 'REC 1', inputVolumeDb: -20 })
   const from = s.fake.log.length
-  await s.m.setPreviewSourceVolume(-12.5)
+  await s.m.setPreviewSourceVolume(-22.5)
   assert.deepEqual(s.fake.log.slice(from).filter(([r]) => r === 'SetInputVolume').map(([, d]) => d),
-    [{ inputName: 'REC 1', inputVolumeDb: -12.5 }])
+    [{ inputName: 'REC 1', inputVolumeDb: -22.5 }])
 })
 
 test('#61 a program item that cannot be switched on is named in the status box until a sync succeeds', async (t) => {
