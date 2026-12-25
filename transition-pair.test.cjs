@@ -70,6 +70,8 @@ const trigger = (req) => req === 'TriggerStudioModeTransition'
 const write = (name, db) => (req, data) => req === 'SetInputVolume' && data.inputName === name &&
   (db === undefined || data.inputVolumeDb === db)
 const restoreProgram = write('RTMP 1', -6)
+// The nth volume write of a source, whatever its level, once.
+const nthWrite = (name, nth) => { let count = 0; return (req, data) => write(name)(req, data) && ++count === nth }
 const silenceIncoming = (req, data) => req === 'SetInputVolume' && data.inputName === 'RTMP 2' && data.inputVolumeMul === 0
 const triggers = (s) => s.sent.filter(([r]) => trigger(r)).length
 
@@ -148,7 +150,7 @@ const rows = {
     await ends(s, { levels: BOTH_UP, notice: /both up/, triggered: 0 })
   },
   'table 4, a fade write unanswered and preview changed: both raises, nothing lowered': async (s) => {
-    s.lose(write('RTMP 1', -20))
+    s.lose(nthWrite('RTMP 1', 19)) // about 2 s into the fade
     await s.press()
     await s.advance(3000)
     s.preview('Scene C')
@@ -168,7 +170,7 @@ const rows = {
   // obs-websocket handles each request on its own pool thread: one still out can run after a later one.
   'a fade write that OBS runs late does not run after the levels are put back': async (s) => {
     s.refuse(trigger)
-    const held = s.hold(write('RTMP 1', -20))
+    const held = s.hold(nthWrite('RTMP 1', 19))
     await s.press()
     await s.advance(5500)
     assert.equal(held.reached, true)
@@ -237,7 +239,8 @@ const rows = {
     await s.advance(12000)
     await ends(s, { levels: BOTH_UP, notice: /not on the incoming scene.*both up/, triggered: 0 })
   },
-  'round 2 finding 4, the trigger lands elsewhere after the fades, its event after the reply': async (s) => {
+  'round 2 finding 4, the trigger lands elsewhere as the fades end, its event after the reply': async (s) => {
+    s.m.transitionCrossfadeDurationSecs = 12
     const read = s.hold((req) => req === 'GetCurrentPreviewScene')
     const sent = s.hold(trigger)
     await s.press()
@@ -401,12 +404,12 @@ for (const [name, row] of Object.entries(rows)) {
   test(`#30 ${name}`, async (t) => row(await studio(t)))
 }
 
-// The amendment's replays, on real timers: the request limit and the visual delay are equal, so a lost first fade
-// step gets the program's -inf write out just before the trigger is due. The mocked clock does not order these.
+// The amendment's replays, on real timers: the fade and the request limit both end before the visual delay does, so
+// a lost first fade step gets the program's -inf write out just before the trigger is due. The mocked clock does not order these.
 for (const [name, { lost, preview, fadeSecs, delaySecs = 0.5, refused }] of Object.entries({
-  'a lost first fade step, trigger refused': { lost: write('RTMP 1', -6.5), preview: -12, fadeSecs: 1, refused: true },
-  'a lost first fade step, preview changed': { lost: write('RTMP 1', -6.5), preview: -12, fadeSecs: 1 },
-  'the program fade complete, a preview write unanswered, trigger refused': { lost: write('RTMP 2', -79.5), preview: -100, fadeSecs: 0.1, delaySecs: 1.5, refused: true },
+  'a lost first fade step, trigger refused': { lost: nthWrite('RTMP 1', 1), preview: -12, fadeSecs: 0.5, delaySecs: 1, refused: true },
+  'a lost first fade step, preview changed': { lost: nthWrite('RTMP 1', 1), preview: -12, fadeSecs: 0.5, delaySecs: 1 },
+  'the program fade complete, a preview write unanswered, trigger refused': { lost: nthWrite('RTMP 2', 2), preview: -100, fadeSecs: 0.3, delaySecs: 1.5, refused: true },
 })) {
   test(`#30 row 5 replay: ${name}: the scene on air is not left silent`, async (t) => {
     t.mock.method(console, 'log', () => {})

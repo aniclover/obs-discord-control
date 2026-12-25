@@ -513,16 +513,17 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
     it('fades preview up to the target and program down to the floor, then leaves the old program at -inf', async () => {
       await startConnected()
       fastTransition()
-      manager.transitionTargetDB = -10 // preview is at -12: four 0.5 dB steps
-      manager.programSources[0].dB = -79 // program: two steps down to -80
+      manager.transitionTargetDB = -10 // preview is at -12: it waits for the curve to pass it
+      manager.programSources[0].dB = -79 // program: near the fade floor
 
       await manager.transition()
       await settled()
       await waitFor(() => fake.obs.inputs['RTMP 2'].volumeDb === -10, { message: 'preview at target' })
 
-      assert.deepEqual(volumes('RTMP 2'), [-11.5, -11, -10.5, -10].map((db) => ({ inputName: 'RTMP 2', inputVolumeDb: db })))
+      const up = volumes('RTMP 2').map((v) => v.inputVolumeDb)
+      assert.ok(up.every((db, i) => db > (up[i - 1] ?? -12) && db <= -10), String(up))
+      assert.equal(up.at(-1), -10)
       assert.deepEqual(volumes('RTMP 1'), [
-        { inputName: 'RTMP 1', inputVolumeDb: -79.5 },
         { inputName: 'RTMP 1', inputVolumeDb: -80 },
         { inputName: 'RTMP 1', inputVolumeMul: 0 }, // -inf, not mute and not a reset to 0 dB
       ])
@@ -549,7 +550,9 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       await manager.transition()
       await settled()
       await waitFor(() => fake.obs.inputs['RTMP 2'].volumeDb === -78, { message: 'preview faded in' })
-      assert.deepEqual(volumes('RTMP 2').map((v) => v.inputVolumeDb), [-80, -79.5, -79, -78.5, -78])
+      const up = volumes('RTMP 2').map((v) => v.inputVolumeDb)
+      assert.ok(up.every((db, i) => i === 0 || db > up[i - 1]), String(up))
+      assert.deepEqual([up[0], up.at(-1)], [-80, -78])
     })
 
     it('does not lift a -inf preview source when the target is at or below the floor', async () => {
@@ -609,6 +612,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
     it('a disconnect with a fade write in flight ends the transition; a press after the reconnect is accepted', async () => {
       await startConnected()
       fastTransition()
+      manager.transitionVisualDelaySecs = 0.5 // the held write is the second one: out before the trigger
       manager.transitionTargetDB = -30
       const call = fake.obs.call.bind(fake.obs)
       let writes = 0
@@ -633,7 +637,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
     })
 
     for (const steps of [1, 2]) {
-      it(`a ${steps}-step fade with a disconnect and a quick reconnect writes nothing on the new connection`, async () => {
+      it(`a fade from ${-80 + steps * 0.5} dB with a disconnect and a quick reconnect writes nothing on the new connection`, async () => {
         await startConnected()
         manager.transitionCrossfadeDurationSecs = 2
         manager.transitionVisualDelaySecs = 1
@@ -641,7 +645,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
         manager.programSources[0].dB = -80 + steps * 0.5
         manager.transitionTargetDB = -12 + steps * 0.5
         await manager.transition()
-        await waitFor(() => fake.requestsOf('SetInputVolume').length >= 2)
+        await waitFor(() => fake.requestsOf('SetInputVolume').length >= 1)
         fake.dropClients()
         await waitFor(() => fake.identifyCount === 2)
         await connected()

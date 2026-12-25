@@ -123,10 +123,11 @@ const SILENT_DB = -100;
 // A source at or below the fade floor: its fader no longer says what level it should play at.
 const isAtFadeFloor = (source) => source.dB <= MUTE_DB;
 
-const fadeSteps = (fromDB, toDB) => {
-  const distanceDB = Math.abs(toDB - fromDB);
-  return Number.isFinite(distanceDB) ? Math.ceil(distanceDB / NUDGE_DB) : 0;
-};
+// About one write per source and tick of a crossfade.
+const FADE_TICK_MS = 100
+
+// The crossfade is a straight line in amplitude: a side at `gain` (0 to 1) of its full level, never below the floor.
+const fadeCurveDB = (levelDB, gain) => Math.max(levelDB + 20 * Math.log10(gain), MUTE_DB)
 
 // Returns early when the signal aborts.
 const sleep = (ms, signal) => new Promise((resolve) => {
@@ -188,6 +189,7 @@ module.exports.ObsManager = class {
   #reconnectIntervalMs = RECONNECT_INTERVAL_MS
   #closed = false
   #requestTimeoutMs = REQUEST_TIMEOUT_MS
+  #fadeTickMs = FADE_TICK_MS
   #pendingRequests = new Set() // reject functions, called when the connection closes
   #connection = new AbortController() // aborted and replaced when the connection closes
   // Per side: notRead from the start of a source read until the latest one succeeds. The source list is empty
@@ -2280,9 +2282,7 @@ module.exports.ObsManager = class {
     const previewFades = (!previewAtFloor || liftPreview) && previewStartDB < targetDB
     // The program only moves down: one already at or below the floor gets the -inf write and no fade.
     const programFades = !stays && programDB > MUTE_DB
-    const previewSteps = previewFades ? fadeSteps(previewStartDB, targetDB) : 0
-    const programSteps = programFades ? fadeSteps(programDB, MUTE_DB) : 0
-    console.log(`Crossfade: ${previewSteps} nudges of ${previewSource.sourceName}, ${programSteps} of ${programSource?.sourceName ?? 'no program source'}`)
+    console.log(`Crossfade: ${previewFades ? `${previewSource.sourceName} up to ${targetDB} dB` : 'nothing up'}, ${programFades ? `${programSource.sourceName} down from ${programDB} dB` : 'nothing down'}`)
     if (!previewFades) {
       console.log(`Crossfade: source ${previewSource.sourceName} is at or above ${targetDB}`)
     }
@@ -2302,17 +2302,20 @@ module.exports.ObsManager = class {
         () => this.#setLevel(previewSource, MUTE_DB, running, {transition: true}))
       previewStalled = lift === 'unanswered'
     }
+    // One clock for both, so that their gains add up to one.
+    const clock = {startedAt: Date.now(), durationMs: fadeMs}
     const fadePreview = async () => {
-      if (previewSteps === 0) return
-      const stalled = previewStalled ||
-        await this.#fadeSource(previewSource, previewStartDB, targetDB, fadeMs, run)
+      if (!previewFades) return
+      const stalled = previewStalled || await this.#fadeSource(previewSource,
+        {startDB: previewStartDB, rising: true, valueAt: (x) => fadeCurveDB(targetDB, x)}, clock, run)
       if (!stalled) return
       await this.#transitionWrite(previewSource, run,
         () => this.#setLevel(previewSource, targetDB, running, {transition: true}))
     }
     const fadeProgram = async () => {
-      if (programSteps === 0) return
-      await this.#fadeSource(programSource, programDB, MUTE_DB, fadeMs, run)
+      if (!programFades) return
+      await this.#fadeSource(programSource,
+        {startDB: programDB, rising: false, valueAt: (x) => x < 1 ? fadeCurveDB(programDB, 1 - x) : MUTE_DB}, clock, run)
     }
     // Both fades stop before the transition counts as ended (#25).
     const failed = (await Promise.allSettled([fadePreview(), fadeProgram()])).find((r) => r.status === 'rejected')
@@ -2325,26 +2328,28 @@ module.exports.ObsManager = class {
       () => this.#setLevel(programSource, SILENT_DB, running, {transition: true}), {silencing: true})
   }
 
-  // One fade step per tick, and the next tick waits for OBS to answer. A tick that comes due while OBS is
-  // still answering is dropped, so two writes never overlap. Callers pass one direction; every write is
-  // clamped to the target, so the last step lands on it and none goes past it.
-  // Returns true when it gave up on an unanswered write with steps still to go.
-  async #fadeSource(source, startDB, targetDB, durationMs, run) {
-    const steps = fadeSteps(startDB, targetDB)
-    if (steps < 1) return false
-    const stepDB = targetDB > startDB ? NUDGE_DB : -NUDGE_DB
-    const intervalMs = durationMs / steps
-    for (let step = 1; step <= steps; step++) {
+  // `valueAt` takes the part of the fade time that has passed, 0 to 1, and runs one way. It is asked when the write
+  // is sent, so a late or dropped write does not stretch the fade. Nothing is written until the curve has passed
+  // the last level sent, `startDB` at first. A write waits for OBS to answer the one before, so two never overlap.
+  // Returns true when it gave up on an unanswered write with the end still to go.
+  async #fadeSource(source, {startDB, rising, valueAt}, {startedAt, durationMs}, run) {
+    const elapsed = () => Date.now() - startedAt
+    const now = () => valueAt(durationMs > 0 ? Math.min(elapsed() / durationMs, 1) : 1)
+    let sentDB = startDB
+    for (;;) {
+      run.signal.throwIfAborted()
       const tickStart = Date.now()
-      const nextDB = startDB + step * stepDB
-      const valueDB = stepDB > 0 ? Math.min(nextDB, targetDB) : Math.max(nextDB, targetDB)
-      const outcome = await this.#transitionWrite(source, run,
-        () => this.#setLevel(source, valueDB, () => !run.signal.aborted, {transition: true}))
-      if (outcome === 'unanswered') return step < steps
-      const remainingMs = intervalMs - (Date.now() - tickStart)
-      if (remainingMs > 0) await sleep(remainingMs, run.signal)
+      const last = elapsed() >= durationMs
+      if (rising ? now() > sentDB : now() < sentDB) {
+        const outcome = await this.#transitionWrite(source, run,
+          () => this.#setLevel(source, () => (sentDB = now()), () => !run.signal.aborted, {transition: true}))
+        if (outcome === 'unanswered') return sentDB !== valueAt(1)
+      }
+      if (last) return false
+      // The end is not slept past: its write goes out on time.
+      const waitMs = Math.min(this.#fadeTickMs - (Date.now() - tickStart), durationMs - elapsed())
+      if (waitMs > 0) await sleep(waitMs, run.signal)
     }
-    return false
   }
 
   async #reloadSource(sourceName) {
@@ -2422,12 +2427,13 @@ module.exports.ObsManager = class {
   /**
    * @param nconf
    * @param {Function} priorityUpdateFunc
-   * @param {{reconnectIntervalMs?: number, requestTimeoutMs?: number, rtmpRetryMs?: number, client?: object, autoConnect?: boolean}} [options] test seams; defaults match production
+   * @param {{reconnectIntervalMs?: number, requestTimeoutMs?: number, rtmpRetryMs?: number, fadeTickMs?: number, client?: object, autoConnect?: boolean}} [options] test seams; defaults match production
    */
   constructor(nconf, priorityUpdateFunc, options = {}) {
     this.#reconnectIntervalMs = options.reconnectIntervalMs ?? RECONNECT_INTERVAL_MS
     this.#requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
     this.#rtmpRetryMs = options.rtmpRetryMs ?? RTMP_RETRY_MS
+    this.#fadeTickMs = options.fadeTickMs ?? FADE_TICK_MS
     // options.client / options.autoConnect exist so tests can inject a fake OBS client
     if (options.client) this.obs = options.client
     this.#blurStateFile = nconf.get('blur_state_file') || 'blur-state.json'

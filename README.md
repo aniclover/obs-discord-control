@@ -21,6 +21,22 @@ After the program or preview scene changes, every media source the bot handles (
 
 Transition is refused while Preview and Program show the same scene: there is nothing to transition to. From a scene without a media source, the Transition fades the incoming source up. A source that the incoming scene shows too is never faded down: first in both scenes, it goes up from its level to the Transition Target Volume, and stays where it is if that is lower; otherwise it keeps its level. The press is also refused when OBS shows other scenes than the bot had at the press.
 
+## Transition crossfade
+
+The sound crosses over 10 s, and the picture is triggered 5 s in. The crossfade is a straight line in amplitude, so the two sources add up to one: at time t of the fade time T the outgoing fader is at its own level + 20·log10(1 − t/T) dB, the incoming one at the target + 20·log10(t/T) dB.
+
+| Time | Outgoing | Incoming |
+|---|---|---|
+| 0 s | its level | -80 dB |
+| 2.5 s | 2.5 dB under its level | 12 dB under the target |
+| 5 s | 6 dB under | 6 dB under |
+| 7.5 s | 12 dB under | 2.5 dB under |
+| 10 s | -80 dB, then -inf | the target |
+
+Each fader gets about one write every 100 ms, never two at once, with the value for the moment it is sent: a slow or dropped write does not stretch the fade. An incoming source already above its curve waits until the curve passes it; one at or above the target is left alone. After a write OBS does not answer, that fader gets only its final write.
+
+If the bot stops or loses OBS in the middle of a fade, the faders stay where they are, and connecting again moves none: halfway both sources are about 6 dB down and both audible, nearer either end one is close to full level and the other low. Set the two faders in OBS.
+
 ## RTMP All
 
 The `RTMP All` scene carries the audio meters and audio path of the media sources. The bot keeps the items of the program and preview sources switched on there and all others off. After a scene change it reads the item list, sets every item (also one added since it connected, and every item of a source), then reads the list back once and corrects a difference. A program or preview scene that could not be read is read again, 3 times, 2 s apart; until it is read, nothing is switched off. With Studio Mode off there is no preview, and only the program items are on. A failed request does not stop the others; the sync is tried again 3 times, 2 s apart, and then logged with the source's name. A source in Program that could still not be switched on is also named in the status box, to be switched on by hand in OBS; the line goes away when a later sync succeeds. There is no polling: a change made by hand in `RTMP All` is corrected at the next scene change.

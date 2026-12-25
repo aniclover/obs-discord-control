@@ -245,7 +245,7 @@ test('mute mid-fade silences the outgoing source and stops its fade, even after 
   m.transitionTargetDB = -12
   wireTransitions(fake)
   const { failure } = await m.transition()
-  await waitFor(() => fake.inputs['RTMP 1'].volumeDb <= -20 && fake.inputs['RTMP 1'].volumeDb > -100, { message: 'program fade in progress' })
+  await waitFor(() => fake.inputs['RTMP 1'].volumeDb <= -8 && fake.inputs['RTMP 1'].volumeDb > -100, { message: 'program fade in progress' })
   await m.setMute(true)
   const mutedAt = fake.log.length
   assert.equal(fake.inputs['RTMP 1'].volumeDb, -100, 'outgoing source is silenced on mute')
