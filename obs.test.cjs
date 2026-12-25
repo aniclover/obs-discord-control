@@ -203,7 +203,7 @@ async function studio(t, { onUpdate = null, swapOnTrigger = true, requestTimeout
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const fake = new FakeObs()
   fake.inputs['RTMP 2'].volumeDb = -100
-  const m = new ObsManager({ get: () => undefined }, onUpdate && (() => onUpdate(m)), { client: fake, autoConnect: false, requestTimeoutMs })
+  const m = new ObsManager({ get: () => undefined }, onUpdate && (() => onUpdate(m)), { client: fake, autoConnect: false, requestTimeoutMs, now: () => Date.now() })
   m.isConnected = true
   const show = (program, preview) => {
     fake.program = program

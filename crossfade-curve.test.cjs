@@ -14,7 +14,7 @@ async function studio(t, { program = -6, preview = -100, target = -6, answerMs =
   const fake = new FakeObs()
   fake.inputs['RTMP 1'].volumeDb = program
   fake.inputs['RTMP 2'].volumeDb = preview
-  const m = new ObsManager({ get: () => undefined }, null, { client: fake, autoConnect: false })
+  const m = new ObsManager({ get: () => undefined }, null, { client: fake, autoConnect: false, now: () => Date.now() })
   m.isConnected = true
   const writes = [] // {name, dB, at}: dB -100 is -inf
   const inFlight = {}
@@ -212,4 +212,40 @@ test('#67 an outgoing source already low only goes down, to -80 and then -inf', 
   assert.deepEqual(sent.slice(-2).map((w) => w.dB), [-80, -100])
   assert.ok(sent.at(-2).at < 7000, 'at the floor when the curve gets there, with nothing more until the end')
   assert.ok(sent.at(-1).at >= FADE_MS)
+})
+
+test('#67 a wall-clock step mid-fade does not hang or jump the fade', async (t) => {
+  t.mock.method(console, 'log', () => {})
+  const fake = new FakeObs()
+  fake.inputs['RTMP 1'].volumeDb = -6
+  fake.inputs['RTMP 2'].volumeDb = -100
+  const m = new ObsManager({ get: () => undefined }, null, { client: fake, autoConnect: false, fadeTickMs: 25 })
+  m.isConnected = true
+  m.transitionCrossfadeDurationSecs = 0.25
+  m.transitionVisualDelaySecs = 0.1
+  fake.on('obsEvent', (type, data) => { if (type === 'InputVolumeChanged') fake.emit(type, data) })
+  fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene A' })
+  fake.emit('CurrentPreviewSceneChanged', { sceneName: 'Scene B' })
+  await new Promise((r) => setTimeout(r, 30))
+  m.transitionTargetDB = -6
+
+  let offset = 0
+  const realDateNow = Date.now
+  t.mock.method(Date, 'now', () => realDateNow() + offset)
+
+  const t0 = performance.now()
+  const { failure } = await m.transition()
+  await new Promise((r) => setTimeout(r, 60))
+  // Step wall clock backwards by 1 hour: the fade must not hang.
+  offset = -3_600_000
+  await new Promise((r) => setTimeout(r, 60))
+  // Step wall clock forwards by 1 hour: the fade must not jump straight to the end.
+  offset = 3_600_000
+  assert.ok(fake.inputs['RTMP 1'].volumeDb > -80, 'outgoing still mid-fade after forward wall-clock step')
+  const notice = await failure
+  const took = performance.now() - t0
+  assert.equal(notice, null)
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -100)
+  assert.equal(fake.inputs['RTMP 2'].volumeDb, -6)
+  assert.ok(took >= 220 && took < 1500, `fade finished in ${Math.round(took)} ms`)
 })

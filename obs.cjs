@@ -190,6 +190,7 @@ module.exports.ObsManager = class {
   #closed = false
   #requestTimeoutMs = REQUEST_TIMEOUT_MS
   #fadeTickMs = FADE_TICK_MS
+  #now = () => Math.floor(performance.now())
   #pendingRequests = new Set() // reject functions, called when the connection closes
   #connection = new AbortController() // aborted and replaced when the connection closes
   // Per side: notRead from the start of a source read until the latest one succeeds. The source list is empty
@@ -1786,7 +1787,7 @@ module.exports.ObsManager = class {
     this.#botAwaitingEnd = true
     this.#botTransitions++
 
-    // Crossfade audio in NUDGE_DB increments to the target over the fade time. Refused volume writes end up
+    // Crossfade audio along a straight line in amplitude over the fade time. Refused volume writes end up
     // in `refused`, by source name; `written` holds the sources a write was sent for. Every request of the
     // transition goes through `noted`, which counts the unanswered ones.
     this.#press = press
@@ -2302,8 +2303,8 @@ module.exports.ObsManager = class {
         () => this.#setLevel(previewSource, MUTE_DB, running, {transition: true}))
       previewStalled = lift === 'unanswered'
     }
-    // One clock for both, so that their gains add up to one.
-    const clock = {startedAt: Date.now(), durationMs: fadeMs}
+    // One monotonic clock for both, so that their gains add up to one even if wall time steps.
+    const clock = {startedAt: this.#now(), durationMs: fadeMs}
     const fadePreview = async () => {
       if (!previewFades) return
       const stalled = previewStalled || await this.#fadeSource(previewSource,
@@ -2333,12 +2334,12 @@ module.exports.ObsManager = class {
   // the last level sent, `startDB` at first. A write waits for OBS to answer the one before, so two never overlap.
   // Returns true when it gave up on an unanswered write with the end still to go.
   async #fadeSource(source, {startDB, rising, valueAt}, {startedAt, durationMs}, run) {
-    const elapsed = () => Date.now() - startedAt
+    const elapsed = () => Math.max(0, this.#now() - startedAt)
     const now = () => valueAt(durationMs > 0 ? Math.min(elapsed() / durationMs, 1) : 1)
     let sentDB = startDB
     for (;;) {
       run.signal.throwIfAborted()
-      const tickStart = Date.now()
+      const tickStart = this.#now()
       const last = elapsed() >= durationMs
       if (rising ? now() > sentDB : now() < sentDB) {
         const outcome = await this.#transitionWrite(source, run,
@@ -2347,8 +2348,8 @@ module.exports.ObsManager = class {
       }
       if (last) return false
       // The end is not slept past: its write goes out on time.
-      const waitMs = Math.min(this.#fadeTickMs - (Date.now() - tickStart), durationMs - elapsed())
-      if (waitMs > 0) await sleep(waitMs, run.signal)
+      const waitMs = Math.min(this.#fadeTickMs - Math.max(0, this.#now() - tickStart), durationMs - elapsed())
+      if (waitMs > 0) await sleep(Math.ceil(waitMs), run.signal)
     }
   }
 
@@ -2427,13 +2428,14 @@ module.exports.ObsManager = class {
   /**
    * @param nconf
    * @param {Function} priorityUpdateFunc
-   * @param {{reconnectIntervalMs?: number, requestTimeoutMs?: number, rtmpRetryMs?: number, fadeTickMs?: number, client?: object, autoConnect?: boolean}} [options] test seams; defaults match production
+   * @param {{reconnectIntervalMs?: number, requestTimeoutMs?: number, rtmpRetryMs?: number, fadeTickMs?: number, now?: () => number, client?: object, autoConnect?: boolean}} [options] test seams; defaults match production
    */
   constructor(nconf, priorityUpdateFunc, options = {}) {
     this.#reconnectIntervalMs = options.reconnectIntervalMs ?? RECONNECT_INTERVAL_MS
     this.#requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
     this.#rtmpRetryMs = options.rtmpRetryMs ?? RTMP_RETRY_MS
     this.#fadeTickMs = options.fadeTickMs ?? FADE_TICK_MS
+    if (options.now) this.#now = options.now
     // options.client / options.autoConnect exist so tests can inject a fake OBS client
     if (options.client) this.obs = options.client
     this.#blurStateFile = nconf.get('blur_state_file') || 'blur-state.json'

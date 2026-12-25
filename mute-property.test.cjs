@@ -85,7 +85,7 @@ async function studio(t) {
       return fault.run(send, raise ? data.inputName : null)
     }
     s.client = client
-    s.m = new ObsManager({ get: (k) => conf[k] }, null, { client, autoConnect: true, reconnectIntervalMs: 20 })
+    s.m = new ObsManager({ get: (k) => conf[k] }, null, { client, autoConnect: true, reconnectIntervalMs: 20, now: () => Date.now() })
     s.m.coverConfigured = true
     s.m.transitionCrossfadeDurationSecs = 2
     s.m.transitionVisualDelaySecs = 1

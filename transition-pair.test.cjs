@@ -14,7 +14,7 @@ async function studio(t) {
   fake.scenes['Scene C'] = [SRC('REC 1')] // a local file
   // A scene that shows RTMP 2 through a nested scene: its own item list does not name the source.
   fake.scenes['Scene N'] = [{ sourceName: 'Scene B', sourceType: 'OBS_SOURCE_TYPE_SCENE', inputKind: null, sceneItemId: 1, sceneItemEnabled: true }]
-  const m = new ObsManager({ get: () => undefined }, null, { client: fake, autoConnect: false })
+  const m = new ObsManager({ get: () => undefined }, null, { client: fake, autoConnect: false, now: () => Date.now() })
   m.isConnected = true
   const call = fake.call.bind(fake)
   const sent = [] // requests sent, in order

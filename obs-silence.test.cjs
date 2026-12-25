@@ -101,6 +101,7 @@ test('mute_preview sends the fader to -inf; unmute brings it to the target', asy
 
 test('a slow OBS never overlaps two fade ticks or takes a fader past the target', async () => {
   const { m, calls } = manager({ sourceName: 'REC 1', dB: -10, muted: false }, { sourceName: 'REC 2', dB: -100, muted: false })
+  m.transitionCrossfadeDurationSecs = 0.5
   const inFlight = new Map()
   const maxInFlight = new Map()
   m.obs.call = async (name, args) => {
@@ -113,12 +114,13 @@ test('a slow OBS never overlaps two fade ticks or takes a fader past the target'
     const current = (inFlight.get(args.inputName) ?? 0) + 1
     inFlight.set(args.inputName, current)
     maxInFlight.set(args.inputName, Math.max(maxInFlight.get(args.inputName) ?? 0, current))
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    // Slower than the 100 ms fade tick, so the next tick is overdue while a write is still in flight.
+    await new Promise((resolve) => setTimeout(resolve, 140))
     inFlight.set(args.inputName, current - 1)
   }
   m.transitionTargetDB = -12.5
   await m.transition()
-  await wait(600)
+  await wait(1100)
 
   assert.strictEqual(maxInFlight.get('REC 2'), 1)
   assert.strictEqual(maxInFlight.get('REC 1'), 1)

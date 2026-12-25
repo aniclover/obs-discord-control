@@ -11,7 +11,7 @@ const { waitFor } = require('./test/helpers.cjs')
 function setup(t, cfg = {}, { fake = new FakeObs() } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mute-test-'))
   const conf = { blur_state_file: path.join(dir, 'blur.json'), ...cfg }
-  const m = new ObsManager({ get: k => conf[k] }, null, { client: fake, autoConnect: false })
+  const m = new ObsManager({ get: k => conf[k] }, null, { client: fake, autoConnect: false, now: () => Date.now() })
   m.isConnected = true
   m.programSceneName = 'Scene A'
   m.previewSceneName = 'Scene B'
@@ -118,7 +118,7 @@ test('an old saved automatic mute is cleared on restart, also when the watch is 
   fake.inputs['RTMP 1'].volumeDb = -100
   fake.inputs['RTMP 2'].volumeDb = -100
 
-  const m2 = new ObsManager({ get: k => a.conf[k] }, null, { client: fake, autoConnect: false })
+  const m2 = new ObsManager({ get: k => a.conf[k] }, null, { client: fake, autoConnect: false, now: () => Date.now() })
   t.after(() => m2.close())
   m2.isConnected = true
   m2.programSceneName = 'Scene A'
@@ -139,7 +139,7 @@ test('restart with a saved manual mute on holds against cover:false until auto',
   await a.m.setMute(true)
   assert.equal(a.m.muteOn, true)
 
-  const m2 = new ObsManager({ get: k => a.conf[k] }, null, { client: fake, autoConnect: false })
+  const m2 = new ObsManager({ get: k => a.conf[k] }, null, { client: fake, autoConnect: false, now: () => Date.now() })
   t.after(() => m2.close())
   m2.isConnected = true
   m2.programSceneName = 'Scene A'
