@@ -17,9 +17,9 @@ After the program or preview scene changes, every media source the bot handles (
 - A pass with a refused request is tried again 3 times, 2 s apart. What OBS refused is named in the status box until a later pass succeeds.
 - Connecting or reconnecting moves no fader.
 
-`/obs mute_preview muted:True` sets every media source of the preview scene to -inf, except those also in Program, and says so. The blue 🔇 button after 🔊 in the preview row does the same and tells only the presser what it did not silence. During a transition both are refused. Neither changes the Transition Target Volume. The preview row is play/pause, reload, softer, louder, mute; the picture button (🖼️) is on the Blur/Mute row.
+`/obs mute_preview muted:True` sets every media source of the preview scene to -inf, except those also in Program, and says so. The blue 🔇 button after 🔊 in the preview row does the same and tells only the presser what it did not silence. During a transition both are refused, and so is `muted:False`. Neither changes the Transition Target Volume. The preview row is play/pause, reload, softer, louder, mute; the picture button (🖼️) is on the Blur/Mute row.
 
-Transition is refused while Preview and Program show the same scene: there is nothing to transition to. A source that the incoming scene shows too is never faded down: first in both scenes, it goes up from its level to the Transition Target Volume, and stays where it is if that is lower; otherwise it keeps its level. The press is also refused when OBS shows other scenes than the bot had at the press.
+Transition is refused while Preview and Program show the same scene: there is nothing to transition to. From a scene without a media source, the Transition fades the incoming source up. A source that the incoming scene shows too is never faded down: first in both scenes, it goes up from its level to the Transition Target Volume, and stays where it is if that is lower; otherwise it keeps its level. The press is also refused when OBS shows other scenes than the bot had at the press.
 
 ## RTMP All
 
