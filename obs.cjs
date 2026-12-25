@@ -280,9 +280,9 @@ module.exports.ObsManager = class {
   #botAwaitingEnd = false // the bot's own transition, from the press
   #obsTransitioning = false // OBS reported a transition that has started and not ended
   #botTransitions = 0
-  // The latest bot transition: {from, to, names, known, any}. A mute stays on through the program changes it makes,
-  // also one OBS tells of late. names: the sources of both scenes, `known` until one of them is edited.
-  // any: OBS had left the pair when the transition was stopped, and has not said yet what is on program.
+  // The latest bot transition: {from, to, names, known, carry, any}. A mute stays on through the program changes
+  // it makes, also one OBS tells of late (`carry`, and `any` when OBS had left the pair at a stop without telling
+  // yet). `names`: the sources of both scenes, `known` until one of them is edited.
   #pair = null
 
   /**
@@ -360,7 +360,7 @@ module.exports.ObsManager = class {
     const transition = this.#press && this.#press.programScene !== this.#press.previewScene
       ? {from: this.#press.programScene, to: this.#press.previewScene} : undefined
     const state = {on: this.muteOn, scene: this.muteScene, source: this.muteSource, sources, transition,
-      incoming: this.#pair?.to, strays: Object.fromEntries(this.#strays)}
+      incoming: this.#pair?.carry ? this.#pair.to : undefined, strays: Object.fromEntries(this.#strays)}
     saveStateFile(this.#muteStateFile, state, 'mute')
   }
 
@@ -1386,9 +1386,10 @@ module.exports.ObsManager = class {
 
   /** The program has changed. A mute that is on goes along with a change that the bot's transition made or met. */
   #carryMute(scene) {
-    const during = this.#transitionRunning || this.#botAwaitingEnd
-    const late = !!this.#pair && (this.#pair.any || scene === this.#pair.to)
+    const during = !!this.#pair && (this.#transitionRunning || this.#botAwaitingEnd)
+    const late = !!this.#pair && (this.#pair.any || (this.#pair.carry && scene === this.#pair.to))
     if (!during && scene !== this.#pair?.to) this.#pair = null
+    else if (!during && this.#pair) { this.#pair.carry = false; this.#pair.any = false }
     if (!(during || late) || !this.muteOn || this.muteSource !== 'manual') return
     this.muteScene = scene
     this.#saveMuteState()
@@ -1428,7 +1429,13 @@ module.exports.ObsManager = class {
     }
     await sleep(durationMs)
     if (transition !== this.#botTransitions || !this.#botAwaitingEnd) return
+    const idle = !this.#obsTransitioning
     this.#clearTransition()
+    if (idle && this.#pair) {
+      this.#pair.carry = false
+      this.#pair.any = false
+      if (this.muteOn) this.#saveMuteState()
+    }
     this.#releaseLeftHold()
     await this.#followProgram()
   }
@@ -1463,6 +1470,11 @@ module.exports.ObsManager = class {
         this.#onProgramScene(scene)
         update = this.#updateProgramScene(scene).then(() => this.#priorityUpdate(),
           (err) => console.log('Program scene update failed: '+err))
+      }
+      if (this.#pair) {
+        this.#pair.carry = false
+        this.#pair.any = false
+        if (this.muteOn) this.#saveMuteState()
       }
     } catch (err) {
       console.log('Blur transition check failed: '+err)
@@ -1856,7 +1868,7 @@ module.exports.ObsManager = class {
       else if (scene !== press.programScene) stopFades('the program scene changed before the switch.', {byScene: true})
     }
     this.#transitionNames = new Set([...press.programSources, ...press.previewSources].map((s) => s.sourceName))
-    this.#pair = {from: press.programScene, to: press.previewScene, names: new Set(this.#transitionNames), known: true, any: false}
+    this.#pair = {from: press.programScene, to: press.previewScene, names: new Set(this.#transitionNames), known: true, carry: true, any: false}
 
     try {
       if (press.previewSource?.isLocal) {
@@ -1915,7 +1927,7 @@ module.exports.ObsManager = class {
         if (stopped && !connection.aborted) {
           const leftPair = !stopped.lower && [press.programScene, press.previewScene].includes(this.programSceneName)
           if (leftPair && this.#pair) this.#pair.any = true
-          else if (!run.triggerSent) this.#pair = null
+          else if (stopped.lower || !run.triggerSent) this.#pair = null
           const again = {pending: true, raise: {target: press.targetDB}, tries: 0, waiting: false}
           // A third scene is on program: neither side of the pair is, so the pass treats it as any scene change.
           const third = ![press.programScene, press.previewScene].includes(this.programSceneName)

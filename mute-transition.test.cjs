@@ -183,3 +183,28 @@ test('a mute carried by a Transition is still released by a later cut made in OB
   assert.equal(s.m.muteOn, false)
   assert.deepEqual(s.levels(), [OFF, OFF])
 })
+
+for (const [kind, target] of [['refused', 'Scene B'], ['unanswered', 'Scene C']]) {
+  test(`a manual cut in OBS after a ${kind} Transition still releases a manual mute`, async (t) => {
+    const s = await studio(t)
+    let fault = true
+    const orig = s.fake.call.bind(s.fake)
+    s.fake.call = (req, data) => {
+      if (fault && req === 'TriggerStudioModeTransition') {
+        if (kind === 'refused') return Promise.reject(Object.assign(new Error('refused'), { code: 500 }))
+        return new Promise(() => {})
+      }
+      return orig(req, data)
+    }
+    const { failure } = await s.run(s.m.transition())
+    assert.match(await s.run(failure), /^Transition stopped/)
+    fault = false
+    await s.adv(25000)
+    await s.mute()
+    s.muted = false
+    s.fake.startTransition(target)
+    await s.adv(2000)
+    assert.equal(s.m.muteOn, false)
+    assert.equal(s.m.muteSource, 'auto')
+  })
+}
