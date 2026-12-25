@@ -212,6 +212,10 @@ module.exports.ObsManager = class {
   // for a program source that nothing else brought up.
   #scenePass = {changes: 0, pending: false, raise: null}
   faderNotice = null // what the last pass could not do, for the status box
+  // A pass's silence that is not yet known to have missed Program: source name -> {from, sent}.
+  #lowering = new Map()
+  #restoring = new Map() // source name -> the write that undoes such a silence
+  #silenced = new Set() // names whose fader the bot took to -inf and nothing has raised since
 
   // Blur: one switch for the program picture. blurOn is the committed state; blurSource is one of BLUR_HOLDERS.
   blurOn = false
@@ -657,6 +661,8 @@ module.exports.ObsManager = class {
     try {
       if (silence) await this.#silence(name)
       else await this.#changeDB(name, dB)
+      if (silence) this.#silenced.add(name)
+      else this.#silenced.delete(name)
       answered()
       return true
     } catch (err) {
@@ -774,11 +780,14 @@ module.exports.ObsManager = class {
    * Set the base level of a source, for a press or (`transition`) a transition step. While the mute is on a held
    * source takes the level when the mute lets go. Resolves to the level the fader is at.
    */
-  #setLevel(source, dB, {transition = false} = {}) {
+  #setLevel(source, dB, {transition = false, stillLower = null} = {}) {
     const name = source.sourceName
     const connection = this.#connection.signal
-    // A silence never waits. The job below follows it up once the older one has ended.
-    if (dB <= SILENT_DB && this.#raising.has(name) && !this.#silencing.has(name)) {
+    // A newer level wins over the one a pass's silence would be undone to.
+    if (!stillLower) this.#lowering.delete(name)
+    // A silence never waits. The job below follows it up once the older one has ended. A pass's silence does: it
+    // is decided again when it is sent.
+    if (!stillLower && dB <= SILENT_DB && this.#raising.has(name) && !this.#silencing.has(name)) {
       this.#track(name, this.#writeFader(name, SILENT_DB)).catch((err) => console.log(`Could not silence ${name}: ${err}`))
     }
     return this.#queue(name, async () => {
@@ -786,12 +795,52 @@ module.exports.ObsManager = class {
       const fader = this.#faders.get(name) ?? (this.#holds(name) ? await this.#adopt(source) : null)
       // Over a transition's own levels, a person's move wins.
       if (transition && dB > SILENT_DB && (this.#transitionKept.has(name) || fader?.moved)) return fader?.at ?? source.dB
-      if (!fader) return await this.#writeFader(name, dB) ? dB : source.dB
-      if (dB <= SILENT_DB) fader.moved = false
-      fader.base = dB
-      await this.#bring(source, fader)
-      return fader.at
+      let lowering = null
+      if (stillLower) {
+        const from = fader ? fader.base : await this.#readFader(name)
+        // No await from here to the write.
+        if (from <= SILENT_DB || !stillLower()) return null
+        lowering = {from, sent: false}
+        this.#lowering.set(name, lowering)
+      }
+      try {
+        if (!fader) return await this.#writeFader(name, dB) ? dB : source.dB
+        if (dB <= SILENT_DB) fader.moved = false
+        fader.base = dB
+        await this.#bring(source, fader)
+        return fader.at
+      } finally {
+        if (lowering) {
+          lowering.sent = true
+          // While Program is being read it may turn out that the source had come into it: kept until then.
+          if (!this.#notRead.program && this.#lowering.get(name) === lowering) this.#lowering.delete(name)
+        }
+      }
     })
+  }
+
+  /** The program sources are known again: a silence that met one of them on its way in is undone. */
+  #undoLowerings() {
+    for (const [name, {from, sent}] of this.#lowering) {
+      const source = this.programSources.find((s) => s.sourceName === name)
+      if (!source) {
+        if (sent) this.#lowering.delete(name)
+        continue
+      }
+      // Queued behind the silence.
+      const restored = this.#setLevel(source, from).then((dB) => { source.dB = dB })
+      restored.catch((err) => console.log(`Could not raise ${name} back: ${err}`))
+      this.#restoring.set(name, {from, restored})
+      this.#noteSceneChange() // a pass reports a failure
+    }
+  }
+
+  /** Program sources after the first that are at -inf because the bot lowered them. For the status box. */
+  get silentInProgram() {
+    // Under mute every program source is silent, and the Mute line says so.
+    if (this.muteOn) return []
+    return this.programSources.slice(1).filter((s) => s.dB <= SILENT_DB && this.#silenced.has(s.sourceName))
+      .map((s) => s.sourceName)
   }
 
   /**
@@ -998,6 +1047,8 @@ module.exports.ObsManager = class {
     const connection = this.#connection.signal
     const program = this.programSceneName
     const superseded = () => connection.aborted || change !== pass.changes || blocked()
+    // The same answer "RTMP All" is synced by.
+    const inProgram = (name) => this.programSources.some((s) => s.sourceName === name)
     const silenceFailed = []
     const notes = []
     try {
@@ -1006,9 +1057,6 @@ module.exports.ObsManager = class {
       const {currentProgramSceneName} = await this.#call('GetCurrentProgramScene')
       // Either way an event is on its way that brings the pass back.
       if (transitionCursor < 1 || currentProgramSceneName !== program) return false
-      const inProgram = new Set((await this.#call('GetSceneItemList', {sceneName: program})).sceneItems
-        .filter((item) => item.inputKind === 'ffmpeg_source')
-        .map((item) => item.sourceName))
       const shown = [...this.programSources, ...this.previewSources]
       const names = new Set(shown.map((s) => s.sourceName))
       try {
@@ -1019,7 +1067,15 @@ module.exports.ObsManager = class {
       if (superseded()) return false
 
       const sourceOf = (name, dB) => shown.find((s) => s.sourceName === name) ?? {sourceName: name, dB}
-      const levelOf = async (name) => this.#faders.get(name)?.base ?? await this.#readFader(name)
+      // After the writes that are out: a level read before them may not last.
+      const levelOf = async (name) => {
+        await this.#writes.get(name)
+        return this.#faders.get(name)?.base ?? await this.#readFader(name)
+      }
+      for (const [name, {from, restored}] of this.#restoring) {
+        this.#restoring.delete(name)
+        await restored.catch(() => notes.push(`Could not raise ${name} back to ${from.toFixed(1)} dB. Check the level.`))
+      }
 
       // First up, then the rest down: the stream is not left without the incoming source.
       const incoming = this.programSources[0]?.sourceName
@@ -1036,15 +1092,16 @@ module.exports.ObsManager = class {
         }
       }
       for (const name of names) {
-        if (inProgram.has(name)) continue
+        if (inProgram(name)) continue
         try {
           const held = this.#faders.get(name)
           const dB = await this.#readFader(name)
           // Under mute the fader is at -inf while the level it comes back to is not.
-          if (dB <= SILENT_DB && !(held?.base > SILENT_DB)) continue
+          if (dB <= SILENT_DB && !(held?.base > SILENT_DB) && !this.#raising.has(name)) continue
           if (superseded()) return false
           const source = sourceOf(name, dB)
-          source.dB = await this.#setLevel(source, SILENT_DB)
+          const at = await this.#setLevel(source, SILENT_DB, {stillLower: () => !superseded() && !inProgram(name)})
+          if (at !== null) source.dB = at
         } catch (err) {
           if (err?.code === OBS_RESOURCE_NOT_FOUND) continue
           console.log(`Could not silence ${name}: ${err}`)
@@ -2119,6 +2176,7 @@ module.exports.ObsManager = class {
     this.obs.on('InputVolumeMeters', ({inputs}) => { this.#onMeters(inputs) })
     this.obs.on('InputVolumeChanged', (data) => {
       this.#noteDuringRead(data.inputName, {dB: data.inputVolumeDb})
+      if (data.inputVolumeDb > SILENT_DB) this.#silenced.delete(data.inputName)
       // A held fader that moved with nothing of ours on the way: look at it now, not at the next retry.
       const fader = this.#faders.get(data.inputName)
       if (fader && !sameLevel(data.inputVolumeDb, fader.at) && !sameLevel(data.inputVolumeDb, fader.sent)) {
@@ -2364,6 +2422,7 @@ module.exports.ObsManager = class {
     this.programSceneIndex = this.#findSceneIndex(name)
 
     if (await this.#readSources('program', name)) {
+      this.#undoLowerings()
       this.#requestRtmpSync()
       try {
         await this.#applyMuteAuto()
@@ -2619,6 +2678,9 @@ module.exports.ObsManager = class {
     this.#followsScenes = false
     this.#scenePass = {changes: 0, pending: false, raise: null}
     this.faderNotice = null
+    this.#lowering.clear()
+    this.#restoring.clear()
+    this.#silenced.clear()
     this.#ttStatus = null
     this.#ttReading = false
     // Nothing held is known to be silent until it has been read on the next connection.

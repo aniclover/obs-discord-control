@@ -341,3 +341,130 @@ test('#62 /obs mute_preview changes nothing while the program scene is not read'
   await s.idle()
   assert.equal(await mutePreview(s, true), 'Nothing changed: the program scene has not been read from OBS.')
 })
+
+/** Hold the first request that matches, until release(). */
+function holdFirst(s, matches) {
+  let release, seen = false
+  const gate = new Promise((resolve) => { release = resolve })
+  s.setHook(async (req, data, call) => {
+    if (seen || !matches(req, data)) return call(req, data)
+    seen = true
+    await gate
+    return call(req, data)
+  })
+  return { release, held: () => seen }
+}
+
+const volumeWrite = (name) => (req, data) => req === 'SetInputVolume' && data.inputName === name
+
+/** REC 1 is in preview at -3 dB, with a write of -6 dB to it that OBS has not answered. */
+async function writeOutstanding(s) {
+  s.show('preview', 'Scene C')
+  await s.idle()
+  s.fake.inputs['REC 1'].volumeDb = -3
+  s.fake.emit('InputVolumeChanged', { inputName: 'REC 1', inputVolumeDb: -3 })
+  const hold = holdFirst(s, volumeWrite('REC 1'))
+  const pressed = s.m.setPreviewSourceVolume(-6)
+  await waitFor(hold.held)
+  return { ...hold, pressed }
+}
+
+test('#62 a queued lowering is not sent once the source has come into Program', async (t) => {
+  const s = await studio(t)
+  const write = await writeOutstanding(s)
+  const from = s.fake.log.length
+  s.show('preview', 'Scene B')
+  await s.idle()
+  s.show('program', 'Scene C')
+  await s.idle()
+  write.release()
+  await write.pressed
+  await s.idle()
+  assert.deepEqual(s.writes(from).filter((w) => w.inputName === 'REC 1' && w.inputVolumeMul === 0), [])
+  assert.deepEqual(s.levelsNow(), all(OFF, OFF, -6, OFF))
+})
+
+test('#62 a queued lowering is not sent while a transition runs', async (t) => {
+  const s = await studio(t)
+  const write = await writeOutstanding(s)
+  const from = s.fake.log.length
+  s.show('preview', 'Scene B')
+  await s.idle()
+  s.fake.emit('SceneTransitionStarted', {})
+  write.release()
+  await write.pressed
+  await s.idle()
+  assert.deepEqual(s.writes(from).filter((w) => w.inputName === 'REC 1' && w.inputVolumeMul === 0), [])
+  s.fake.emit('SceneTransitionEnded', {})
+  await s.idle()
+  assert.equal(s.fake.inputs['REC 1'].volumeDb, OFF, 'lowered once the transition has ended')
+})
+
+test('#62 a queued lowering is not sent while the program scene is not known', async (t) => {
+  const s = await studio(t)
+  const write = await writeOutstanding(s)
+  s.show('preview', 'Scene B')
+  await s.idle()
+  const from = s.fake.log.length
+  s.setHook((req, data, call) => req === 'GetSceneItemList' && data.sceneName === 'Pair'
+    ? Promise.reject(Object.assign(new Error('500 synthetic'), { code: 500 })) : call(req, data))
+  s.show('program', 'Pair')
+  await s.idle()
+  write.release()
+  await write.pressed
+  await s.idle()
+  assert.deepEqual(s.writes(from).filter((w) => w.inputName === 'REC 1' && w.inputVolumeMul === 0), [])
+})
+
+test('#62 a silence on its way when the source comes into Program is undone', async (t) => {
+  const s = await studio(t)
+  s.show('preview', 'Scene C')
+  await s.idle()
+  s.fake.inputs['REC 1'].volumeDb = -3
+  const silence = holdFirst(s, volumeWrite('REC 1'))
+  s.show('preview', 'Scene B')
+  await waitFor(silence.held)
+  s.show('program', 'Scene C')
+  await s.idle()
+  silence.release()
+  await s.idle()
+  assert.deepEqual(s.levelsNow(), all(OFF, OFF, -3, OFF))
+})
+
+test('#62 one read of Program serves the RTMP All sync and the fader pass', async (t) => {
+  const s = await studio(t)
+  const from = s.fake.log.length
+  s.show('program', 'Scene C')
+  await s.idle()
+  assert.equal(s.fake.log.slice(from).filter(([r, d]) => r === 'GetSceneItemList' && d.sceneName === 'Scene C').length, 1)
+})
+
+const SILENT_LINE = /is in Program at -inf: the bot lowered it/
+
+test('#62 a second program source that the bot lowered is named in the status box, until it is raised', async (t) => {
+  const s = await studio(t)
+  s.fake.inputs['REC 2'].volumeDb = -3
+  s.show('preview', 'Scene B')
+  await s.idle()
+  s.show('preview', 'Scene A')
+  await s.idle()
+  assert.equal(s.fake.inputs['REC 2'].volumeDb, OFF)
+  assert.doesNotMatch(s.box(), SILENT_LINE, 'not in Program')
+  s.show('program', 'Pair')
+  await s.idle()
+  s.commands.priorityUpdate()
+  await waitFor(() => /`REC 2` is in Program at -inf/.test(s.box()), { message: 'the line' })
+  assert.doesNotMatch(s.box(), /`REC 1` is in Program/)
+  s.fake.inputs['REC 2'].volumeDb = -5
+  s.fake.emit('InputVolumeChanged', { inputName: 'REC 2', inputVolumeDb: -5 })
+  await waitFor(() => !SILENT_LINE.test(s.box()), { message: 'the line is gone' })
+})
+
+test('#62 a second program source that a person left at -inf is not named', async (t) => {
+  const s = await studio(t)
+  s.show('program', 'Pair')
+  await s.idle()
+  s.commands.priorityUpdate()
+  await sleep(1200)
+  assert.doesNotMatch(s.box(), SILENT_LINE)
+})

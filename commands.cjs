@@ -386,7 +386,7 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`${this.#previewPeakLine()}\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.obs.faderNotice ? `\n⚠️ ${this.obs.faderNotice}` : ''}${this.#rtmpLine()}${this.#lastPressLine()}${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`${this.#previewPeakLine()}\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.obs.faderNotice ? `\n⚠️ ${this.obs.faderNotice}` : ''}${this.#silentLine()}${this.#rtmpLine()}${this.#lastPressLine()}${timetableLine}` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
@@ -404,6 +404,11 @@ module.exports.CommandManager = class {
   }
 
   // A preview level line says what a transition will do: once the target has moved on, it says that too.
+  #silentLine() {
+    return (this.obs.silentInProgram ?? []).map((name) =>
+      `\n⚠️ \`${name}\` is in Program at -inf: the bot lowered it while it was off air. Raise its fader in OBS to hear it`).join('')
+  }
+
   #rtmpLine() {
     return (this.obs.rtmpNotOn ?? []).map((name) =>
       `\n⚠️ \`${name}\` is in Program but could not be switched on in "RTMP All": switch it on by hand in OBS`).join('')
