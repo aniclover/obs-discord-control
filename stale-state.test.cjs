@@ -12,7 +12,7 @@ const { FakeObs, SRC, INPUT } = require('./fake-obs.cjs')
 const SILENT_DB = -100
 
 function makeManager(fake, extra = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rev-neon-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stale-state-'))
   const conf = {
     blur_state_file: path.join(dir, 'blur.json'),
     mute_state_file: path.join(dir, 'mute.json'),
