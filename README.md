@@ -9,6 +9,12 @@ Copy `config.yaml.template` to `config.yaml` and fill it in. `config.yaml` holds
 
 The "Preview dB" menu, `/obs preview_volume` and the preview volume buttons set the level of the preview source. A source whose fader is at -inf stays there, so nothing is heard early: only the transition target changes, and the transition fades it up to that level. Each press is shown in the status box's `Last press` line. A menu pick is also answered privately; a volume button only when it could not do what was asked, or while mute is on.
 
+The status box also shows the preview source's peak before the fader, held over the last 10 seconds, and what that peak becomes at the transition target:
+
+`Preview peak: -7.5 dB, at the target of -12.5 dB: -20.0 dB`
+
+Pick the "Preview dB" that brings the last number to about -20. The fader is not touched to measure this. Without a number the line says why: `no sound yet (is it playing?)`, `OBS sends no level for this source` (OBS meters only active sources), `waiting for the level from OBS`, `no preview source` or `OBS is not connected`. The number follows a new target at once, and new sound at the next status refresh.
+
 When another source at -inf comes into preview, the target goes back to `obs.defaultTargetDb` (0 dB without it, see `config.yaml.template`).
 
 ## Timetable row
@@ -44,7 +50,7 @@ OBS_HUB_WS_ADDRESS=ws://<obs-host>:4455 OBS_HUB_WS_PASSWORD=... node hub-check.c
 
 OBS must be in Studio Mode with a media source in both program and preview, and program and preview must be different scenes: with the same scene on both sides the check refuses (`FAIL  precondition: ...`, exit `1`) before changing anything. The check plays media, moves faders and clears OBS mute. It records every fader, mute, media state, `Blur` filter state and "RTMP All" scene item before touching it and restores them all on every exit — normal end, a failed step, Ctrl-C (`SIGINT`), `SIGTERM`, or a lost obs-websocket connection (it reconnects once) — one source at a time, keeping going when one restore fails. It uses temporary blur and mute state files, so the bot's own `blur-state.json` and `mute-state.json` are never overwritten. It never starts a stream and needs no Discord token.
 
-Meters: it reads the `InputVolumeMeters` event and takes index 1 of each channel's `[magnitude, peak, inputPeak]` — the peak after the fader, which is what monitoring follows. Index 2 is measured before the fader. A meter counts as a level above -70 dBFS; below that is silence. A -80 dB fader measured about -62 dBFS in the mix (#4), so that leak fails the silence steps.
+Meters: it reads the `InputVolumeMeters` event and takes index 1 of each channel's `[magnitude, peak, inputPeak]` — the peak after the fader, which is what monitoring follows. Index 2 is measured before the fader, and only the preview-peak step uses it. A meter counts as a level above -70 dBFS; below that is silence. A -80 dB fader measured about -62 dBFS in the mix (#4), so that leak fails the silence steps.
 
 It prints one `PASS`/`FAIL` line per step and exits `1` if any step fails:
 
@@ -55,12 +61,13 @@ It prints one `PASS`/`FAIL` line per step and exits `1` if any step fails:
 5. a full transition (the `transition` button) swaps program and preview;
 6. the outgoing source's fader is -inf (obs-websocket reports -100 dB) and its OBS mute is off;
 7. the new program source is heard and `Master` carries no other media source;
-8. silencing the new program source takes `Master` to -inf;
-9. the original program and preview scenes are restored by name after OBS's transition-ended event and transition cursor reaches 1.0 (the restore never triggers a studio transition); if the wait runs out, the step fails and names the scenes to set by hand;
-10. the `Blur` filters the manager switched off are restored to the step 1 state;
-11. every fader and mute the check touched is restored;
-12. media playback is restored;
-13. the "RTMP All" scene items are restored to the step 1 snapshot.
+8. the old program source, now in preview at -inf, reports an input peak before the fader above -70 dBFS. The step name says whether it is a `live source` or a `recording` (run the check once with each in program to cover both);
+9. silencing the new program source takes `Master` to -inf;
+10. the original program and preview scenes are restored by name after OBS's transition-ended event and transition cursor reaches 1.0 (the restore never triggers a studio transition); if the wait runs out, the step fails and names the scenes to set by hand;
+11. the `Blur` filters the manager switched off are restored to the step 1 state;
+12. every fader and mute the check touched is restored;
+13. media playback is restored;
+14. the "RTMP All" scene items are restored to the step 1 snapshot.
 
 A restore that fails is printed as `FAIL` and the run exits `1`. The restore reads OBS back after writing: every `Blur` filter, "RTMP All" item and fader still changed is named in the `FAIL` detail and again under `still changed in OBS`. The scene restore waits for any running transition (its transition-ended event, then the cursor; a scene override does not follow the selected transition's cursor), sets the program only when it differs, waits for that transition, then sets the preview and reads both back; if a wait runs out it prints the program and preview to set by hand. If the connection dropped while a transition was running and its end event was missed, the restore gives the cursor 20 s and then decides from the cursor instead of failing the scenes as still running. Ctrl-C and `SIGTERM` print `stopping and restoring OBS, please wait`, then restore before exiting. The restore code is shared with the blur and cover checks (`hub-check-restore.cjs`).
 

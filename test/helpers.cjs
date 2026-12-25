@@ -2,11 +2,11 @@ const { mock } = require('node:test')
 
 /** Polls `predicate` until it returns truthy, or throws after `timeout` ms. */
 async function waitFor(predicate, { timeout = 4000, interval = 10, message = 'condition' } = {}) {
-  const deadline = Date.now() + timeout
+  const deadline = performance.now() + timeout
   for (;;) {
     const value = await predicate()
     if (value) return value
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${message}`)
+    if (performance.now() > deadline) throw new Error(`Timed out waiting for ${message}`)
     await new Promise((resolve) => setTimeout(resolve, interval))
   }
 }

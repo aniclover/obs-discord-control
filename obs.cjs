@@ -1,4 +1,4 @@
-const OBSWebSocket = require('obs-websocket-js').default
+const {default: OBSWebSocket, EventSubscription} = require('obs-websocket-js')
 const fs = require('fs')
 const path = require('path')
 
@@ -13,6 +13,14 @@ const FADER_RETRY_MS = 2000
 const LATE_WRITE_MS = 10000
 
 const MIN_PRIORITY_UPDATE_INTERVAL_MS = 1000;
+
+// Outside: InputVolumeMeters is high-volume (every 50 ms), so it is not part of All and has to be named at Identify,
+// which every connect sends. It lists active inputs only, each channel as linear [magnitude, peak, inputPeak];
+// inputPeak is measured before the fader and mute.
+const EVENT_SUBSCRIPTIONS = EventSubscription.All | EventSubscription.InputVolumeMeters
+const PEAK_HOLD_MS = 10000
+// A source no event has listed for this long has no level.
+const METER_GRACE_MS = 1000
 
 // Who holds the blur, and with it what the picture should be. 'auto': the copyright watch. 'button': on until the
 // button turns it off. 'off': off for this warning. 'command-on' and 'command-off' (/obs blur): warnings are
@@ -184,6 +192,8 @@ module.exports.ObsManager = class {
   #eventsDuringRead = new Set() // one Map per read in flight: input name -> newest {dB?, muted?} from events
   #mediaStates = new Map() // input name -> what OBS last answered to GetMediaInputStatus
   #mediaReads = new Map() // input name -> reads started, to tell an overtaken one
+  // The preview source's meter: {name, since, listedAt?, peaks: [{at, mul}], falling in level}
+  #meter = null
 
   // Blur: one switch for the program picture. blurOn is the committed state; blurSource is one of BLUR_HOLDERS.
   blurOn = false
@@ -1156,6 +1166,46 @@ module.exports.ObsManager = class {
     return {dB, moved, reading: !source}
   }
 
+  #meterFor(name) {
+    if (this.#meter?.name !== name) this.#meter = {name, since: Date.now(), peaks: []}
+    return this.#meter
+  }
+
+  // Runs some twenty times a second: nothing but the preview source's number is kept, and nothing is redrawn.
+  #onMeters(inputs) {
+    const name = this.previewSources[0]?.sourceName
+    if (!name) return
+    const meter = this.#meterFor(name)
+    const input = inputs.find((i) => i.inputName === name)
+    if (!input) return
+    const now = Date.now()
+    meter.listedAt = now
+    let mul = 0
+    for (const channel of input.inputLevelsMul) if (channel[2] > mul) mul = channel[2]
+    const {peaks} = meter
+    while (peaks.length > 0 && now - peaks[0].at > PEAK_HOLD_MS) peaks.shift()
+    if (mul === 0) return
+    // An earlier peak that is no higher can never be the highest again.
+    while (peaks.length > 0 && peaks.at(-1).mul <= mul) peaks.pop()
+    peaks.push({at: now, mul})
+  }
+
+  /**
+   * The preview source's highest peak before the fader over the last 10 s: {state: 'level', dB}, or why there is no
+   * number: 'disconnected', 'no-source', 'waiting', 'silent' or 'no-level'.
+   */
+  get previewPeak() {
+    if (!this.isConnected) return {state: 'disconnected'}
+    const name = this.previewSources[0]?.sourceName
+    if (!name) return {state: this.#notRead.preview ? 'waiting' : 'no-source'}
+    const meter = this.#meterFor(name)
+    const now = Date.now()
+    const highest = meter.peaks.find((peak) => now - peak.at <= PEAK_HOLD_MS)
+    if (highest) return {state: 'level', dB: 20 * Math.log10(highest.mul)}
+    if (now - (meter.listedAt ?? meter.since) > METER_GRACE_MS) return {state: 'no-level'}
+    return {state: meter.listedAt === undefined ? 'waiting' : 'silent'}
+  }
+
   async mutePreviewSource() {
     if (!this.isConnected || this.previewSources.length < 1) return null;
 
@@ -1893,6 +1943,7 @@ module.exports.ObsManager = class {
       await this.#updatePreviewScene(data.sceneName).catch((err) => console.log('Preview scene update failed: '+err))
       this.#priorityUpdate()
     })
+    this.obs.on('InputVolumeMeters', ({inputs}) => { this.#onMeters(inputs) })
     this.obs.on('InputVolumeChanged', (data) => {
       this.#noteDuringRead(data.inputName, {dB: data.inputVolumeDb})
       // A held fader that moved with nothing of ours on the way: look at it now, not at the next retry.
@@ -1995,7 +2046,7 @@ module.exports.ObsManager = class {
 
     let parsedAddress = this.obsAddress
 
-    this.obs.connect( parsedAddress, this.obsPassword )
+    this.obs.connect( parsedAddress, this.obsPassword, {eventSubscriptions: EVENT_SUBSCRIPTIONS} )
       .then( () => {
         const connection = this.#connection.signal
         this.#onOBSConnected().catch((err) => {
@@ -2270,6 +2321,7 @@ module.exports.ObsManager = class {
     this.#connection.abort()
     this.#connection = new AbortController()
     this.#mediaStates.clear()
+    this.#meter = null
     this.#ttStatus = null
     this.#ttReading = false
     // Nothing held is known to be silent until it has been read on the next connection.

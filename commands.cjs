@@ -214,6 +214,15 @@ function describePreviewLevel({failed, targetDB, dB, moved, reading, noSource}, 
   return `Preview dB: ${text}${muted ? `. ${MUTED_PRESS}` : ''}`
 }
 
+// Why the box has no preview peak.
+const NO_PEAK = {
+  disconnected: 'OBS is not connected',
+  'no-source': 'no preview source',
+  waiting: 'waiting for the level from OBS',
+  silent: 'no sound yet (is it playing?)',
+  'no-level': 'OBS sends no level for this source'
+}
+
 // An OBS request can fail where nobody waits for the outcome: log it, do not crash.
 const logFailure = (err) => console.log('OBS request failed: '+err)
 
@@ -295,12 +304,23 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.#lastPressLine()}${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`${this.#previewPeakLine()}\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.#lastPressLine()}${timetableLine}` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
   }
   
+  // The preview's peak before the fader, and what it is at the target: how the operator picks a "Preview dB".
+  #previewPeakLine() {
+    const peak = this.obs.previewPeak
+    if (!peak) return ''
+    if (peak.state !== 'level') return `\nPreview peak: ${NO_PEAK[peak.state]}`
+    // Added up from the rounded number, so the line adds up as read.
+    const before = Math.round(peak.dB * 10) / 10
+    const target = this.obs.transitionTargetDB
+    return `\nPreview peak: ${before.toFixed(1)} dB, at the target of ${target.toFixed(1)} dB: ${(before + target).toFixed(1)} dB`
+  }
+
   // A preview level line says what a transition will do: once the target has moved on, it says that too.
   #lastPressLine() {
     if (!this.#lastPress) return ''

@@ -139,6 +139,8 @@ function stateClient({
         }
         return {}
       }
+      case 'GetInputSettings':
+        return { inputSettings: {} }
       case 'SetInputMute':
         state.audio[args.inputName].muted = args.inputMuted
         return {}
@@ -294,8 +296,8 @@ function checkManager(client, { failAt = null, onMeterWindow = null, meterEmit =
           const masterPeak = Math.max(mediaPeak('REC 1'), mediaPeak('REC 2'))
           obs.emit('InputVolumeMeters', {
             inputs: [
-              { inputName: 'REC 1', inputLevelsMul: [[0, mediaPeak('REC 1'), mediaPeak('REC 1')]] },
-              { inputName: 'REC 2', inputLevelsMul: [[0, mediaPeak('REC 2'), mediaPeak('REC 2')]] },
+              { inputName: 'REC 1', inputLevelsMul: [[0, mediaPeak('REC 1'), 0.5]] },
+              { inputName: 'REC 2', inputLevelsMul: [[0, mediaPeak('REC 2'), 0.5]] },
               { inputName: 'Master', inputLevelsMul: [[0, masterPeak, masterPeak]] }
             ]
           })
