@@ -13,9 +13,13 @@ function manager(program, preview, { latencyMs = 0 } = {}) {
     if (m.rejectVolumeBelow !== undefined && name === 'SetInputVolume' && args.inputVolumeDb < m.rejectVolumeBelow) {
       throw new Error('obs-websocket: inputVolumeDb out of range')
     }
+    // OBS takes the incoming scene and, as Studio Mode does, puts the old one in preview
+    if (name === 'TriggerStudioModeTransition') [m.programSceneName, m.previewSceneName] = [m.previewSceneName, m.programSceneName]
     return pair(m, name)
   }
   m.isConnected = true
+  m.programSceneName = 'Scene A'
+  m.previewSceneName = 'Scene B'
   m.programSources = program ? [program] : []
   m.previewSources = preview ? [preview] : []
   m.transitionCrossfadeDurationSecs = 0.3
@@ -25,7 +29,8 @@ function manager(program, preview, { latencyMs = 0 } = {}) {
 }
 // What a stubbed client answers to the scene-name reads: the pair the manager already has.
 const pair = (m, name) => ({ GetCurrentProgramScene: { currentProgramSceneName: m.programSceneName },
-  GetCurrentPreviewScene: { currentPreviewSceneName: m.previewSceneName } })[name]
+  GetCurrentPreviewScene: { currentPreviewSceneName: m.previewSceneName },
+  GetSceneList: { currentProgramSceneName: m.programSceneName, currentPreviewSceneName: m.previewSceneName } })[name]
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const writes = (calls, inputName) => calls.filter((c) => c.name === 'SetInputVolume' && c.inputName === inputName)
 const dbBelow = (calls) => calls.filter((c) => c.name === 'SetInputVolume' && c.inputVolumeDb < -100)

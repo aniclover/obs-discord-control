@@ -349,6 +349,9 @@ describe('#23 media and timetable presses', () => {
       const held = hold('GetSceneItemTransform')
       await press('transition')
       await waitFor(() => fake.requestsOf('TriggerStudioModeTransition').length === 1 && held.length === 1, { message: 'held read' })
+      // This fake's Transition leaves the preview where it was: choose another scene, as Studio Mode's swap would.
+      await fake.obs.call('SetCurrentPreviewScene', { sceneName: 'Scene A' })
+      fake.emitEvent('CurrentPreviewSceneChanged', { sceneName: 'Scene A' })
       await waitFor(async () => !(await obs.transition()).ignored, { message: 'transition over, the read still held' })
       const release = setInterval(() => held.forEach((r) => r()), 20)
       try {

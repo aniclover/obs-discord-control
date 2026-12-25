@@ -596,6 +596,10 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       await waitFor(() => fake.requestsOf('TriggerHotkeyByKeySequence').length === 1)
       await new Promise((r) => setTimeout(r, 50)) // let the running flag clear
       assert.equal(fake.requestsOf('TriggerStudioModeTransition').length, 1)
+      // This fake's Transition leaves the preview where it was: choose another scene, as Studio Mode's swap would.
+      await fake.obs.call('SetCurrentPreviewScene', { sceneName: 'Scene A' })
+      fake.emitEvent('CurrentPreviewSceneChanged', { sceneName: 'Scene A' })
+      await waitFor(() => manager.previewSceneName === 'Scene A' && manager.previewSources.length === 1, { message: 'the new preview' })
       assert.equal((await manager.transition()).ignored, false)
       await waitFor(() => fake.requestsOf('TriggerStudioModeTransition').length === 2)
       await new Promise((r) => setTimeout(r, 100))
