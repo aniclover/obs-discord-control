@@ -250,6 +250,18 @@ const NO_PEAK = {
   'no-level': 'OBS sends no level for this source'
 }
 
+// The preview peak to aim for (it should land at about -18 to -21 dB), and below which no menu value is enough.
+const PEAK_AIM_DB = -19.5
+const PEAK_LOWEST_DB = -21
+
+/** The "Preview dB" menu entry that brings a peak before the fader nearest to the aim; on a tie the lower one. */
+function suggestPreviewDB(peakDB) {
+  const off = (option) => Math.abs(peakDB + Number(option.value) - PEAK_AIM_DB)
+  return dbOptions.reduce((best, option) =>
+    off(option) < off(best) || (off(option) === off(best) && Number(option.value) < Number(best.value)) ? option : best)
+}
+module.exports.suggestPreviewDB = suggestPreviewDB
+
 // An OBS request can fail where nobody waits for the outcome: log it, do not crash.
 const logFailure = (err) => console.log('OBS request failed: '+err)
 
@@ -421,15 +433,22 @@ module.exports.CommandManager = class {
     )
   }
   
-  // The preview's peak before the fader, and what it is at the target: how the operator picks a "Preview dB".
+  // The preview's peak before the fader, and the "Preview dB" to pick for it.
   #previewPeakLine() {
     const peak = this.obs.previewPeak
     if (!peak) return ''
     if (peak.state !== 'level') return `\nPreview peak: ${NO_PEAK[peak.state]}`
-    // Added up from the rounded number, so the line adds up as read.
-    const before = Math.round(peak.dB * 10) / 10
+    // The suggestion is made from the number as shown.
+    const shown = Math.round(peak.dB * 10) / 10
+    const line = `\nPreview peak: ${shown.toFixed(1)} dB`
+    // Recorded files play at the configured default.
+    if (peak.isLocal) return line
+    if (shown < PEAK_LOWEST_DB) return `${line}. Too quiet: 0 dB is the highest, ask the DJ for more level`
+    const {label, value} = suggestPreviewDB(shown)
+    // Compared as the box shows them: a target read from a fader is not exactly the menu's number.
     const target = this.obs.transitionTargetDB
-    return `\nPreview peak: ${before.toFixed(1)} dB, at the target of ${target.toFixed(1)} dB: ${(before + target).toFixed(1)} dB`
+    const right = Number.isFinite(target) && Math.round(target * 10) / 10 === Number(value)
+    return right ? `${line}. Preview dB is right (${label})` : `${line}. Suggested Preview dB: ${label}`
   }
 
   // A preview level line says what a transition will do: once the target has moved on, it says that too.
