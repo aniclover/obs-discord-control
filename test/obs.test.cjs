@@ -322,7 +322,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
 
     it('mutePreviewSource puts the preview fader at -inf (never OBS mute)', async () => {
       await startConnected()
-      assert.deepEqual(await manager.mutePreviewSource(), { sourceName: 'RTMP 2' })
+      assert.deepEqual(await manager.mutePreviewSource(), { silenced: ['RTMP 2'], shared: [], failed: [] })
       assert.deepEqual(fake.requestsOf('SetInputVolume').map((r) => r.requestData), [{ inputName: 'RTMP 2', inputVolumeMul: 0 }])
       assert.equal(fake.requestsOf('SetInputMute').length, 0)
       assert.equal(fake.obs.inputs['RTMP 2'].volumeDb, -100)

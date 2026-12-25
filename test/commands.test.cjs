@@ -40,7 +40,7 @@ function stubObs() {
     muteOn: false,
     muteSource: 'auto',
     programMuteResult: { on: true },
-    muteResult: { sourceName: 'RTMP 2' },
+    muteResult: { silenced: ['RTMP 2'], shared: [], failed: [] },
     unmuteResult: { sourceName: 'RTMP 2', movedTo: -12.5, currentDB: -12.5, muteCleared: false },
     scenesToReturn: [{ sceneName: 'Scene A' }, { sceneName: 'Scene B' }],
     async fetchSceneList() {
@@ -469,7 +469,7 @@ describe('CommandManager with discord.js stubbed', () => {
       manager.interact(cmd)
       await settle()
       assert.deepEqual(obs.calls, [['mutePreviewSource']])
-      assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Preview source RTMP 2 set to -inf'])
+      assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Preview set to -inf: RTMP 2'])
     })
 
     it('mute_preview false brings the preview source to the target and says where it went', async () => {
@@ -609,7 +609,8 @@ describe('CommandManager with discord.js stubbed', () => {
         manager.interact(buttonInteraction('downScene'))
         manager.interact(buttonInteraction('blur'))
         await waitFor(() => fakeObs.requestsOf('SetCurrentPreviewScene').length === 1
-          && fakeObs.requestsOf('SetInputVolume').length === 1
+          // The nudge; then RTMP 2, leaving the preview, and REC 1 going to -inf (#62).
+          && fakeObs.requestsOf('SetInputVolume').length === 3
           && fakeObs.requestsOf('SetSourceFilterEnabled').length >= 3, { message: 'requests' })
 
         assert.deepEqual(fakeObs.requestsOf('SetInputVolume')[0].requestData, { inputName: 'RTMP 2', inputVolumeDb: -12.5 })

@@ -101,8 +101,8 @@ test('#61 one scene change reads the item list at the start and reads it back on
   s.show('preview', 'Scene C')
   await s.idle()
   const since = s.fake.log.slice(from)
-  assert.equal(since.filter(([r, d]) => r === 'GetSceneItemList' && d.sceneName === 'RTMP All').length, 2)
-  assert.deepEqual(since.filter(([r]) => r === 'GetInputVolume').map(([, d]) => d.inputName), ['REC 1'])
+  // The fader pass of #62, the sync and its read-back.
+  assert.equal(since.filter(([r, d]) => r === 'GetSceneItemList' && d.sceneName === 'RTMP All').length, 3)
   assert.equal(s.writes(from).length, 3, 'one per item')
   const count = s.fake.log.length
   await sleep(500)
@@ -118,7 +118,7 @@ test('#61 when the item list cannot be read, nothing is switched, and it is trie
   s.show('preview', 'Scene C')
   await s.idle()
   assert.deepEqual(s.writes(from), [])
-  assert.equal(reads, 4)
+  assert.equal(reads, 5, 'the fader pass of #62 once, the sync four times')
   assert.ok(s.logs.some((l) => /RTMP All: gave up/.test(l)), s.logs.join('\n'))
 })
 
@@ -452,6 +452,9 @@ test('#61 today: a hidden media item in preview keeps its source on in "RTMP All
   await s.idle()
   assert.deepEqual(s.states(), { 'RTMP 1': true, 'RTMP 2': true, 'REC 1': true })
   assert.equal(s.m.previewSources[0].sourceName, 'REC 1')
+  // Somebody has brought it up: the fader pass of #62 had set it to -inf.
+  s.fake.inputs['REC 1'].volumeDb = -20
+  s.fake.emit('InputVolumeChanged', { inputName: 'REC 1', inputVolumeDb: -20 })
   const from = s.fake.log.length
   await s.m.setPreviewSourceVolume(-12.5)
   assert.deepEqual(s.fake.log.slice(from).filter(([r]) => r === 'SetInputVolume').map(([, d]) => d),

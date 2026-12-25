@@ -386,7 +386,7 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`${this.#previewPeakLine()}\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.#rtmpLine()}${this.#lastPressLine()}${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`${this.#previewPeakLine()}\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.obs.faderNotice ? `\n⚠️ ${this.obs.faderNotice}` : ''}${this.#rtmpLine()}${this.#lastPressLine()}${timetableLine}` },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
@@ -710,19 +710,26 @@ module.exports.CommandManager = class {
             break;
           case "mute_preview": {
             const muted = interaction.options.getBoolean('muted')
-            if (muted) {
-              const result = await this.obs.mutePreviewSource()
-              interaction.reply(result ? `Preview source ${result.sourceName} set to -inf${this.#mutedNote()}` : 'No preview source')
+            const result = muted ? await this.obs.mutePreviewSource() : await this.obs.unmutePreviewSource()
+            const leftAlone = (names) => `Left alone, also in Program: ${names.join(', ')}`
+            if (!result) {
+              interaction.reply('No preview source')
+            } else if (result.refused) {
+              interaction.reply(`Nothing changed: ${result.refused}.`)
+            } else if (result.shared === true) {
+              interaction.reply(`Nothing changed. ${leftAlone([result.sourceName])}`)
+            } else if (muted) {
+              const said = [
+                result.silenced.length > 0 ? `Preview set to -inf: ${result.silenced.join(', ')}` : 'Nothing changed',
+                result.failed.length > 0 ? `Could not set: ${result.failed.join(', ')}` : null,
+                result.shared.length > 0 ? leftAlone(result.shared) : null
+              ].filter(Boolean).join('. ')
+              interaction.reply(said + (result.silenced.length > 0 ? this.#mutedNote() : ''))
             } else {
-              const result = await this.obs.unmutePreviewSource()
-              if (!result) {
-                interaction.reply('No preview source')
-              } else {
-                const mute = result.muteCleared ? ' (OBS mute cleared)' : ''
-                interaction.reply((result.movedTo === null
-                  ? `Preview source ${result.sourceName} already at ${result.currentDB.toFixed(1)} dB${mute}`
-                  : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`) + this.#mutedNote())
-              }
+              const mute = result.muteCleared ? ' (OBS mute cleared)' : ''
+              interaction.reply((result.movedTo === null
+                ? `Preview source ${result.sourceName} already at ${result.currentDB.toFixed(1)} dB${mute}`
+                : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`) + this.#mutedNote())
             }
             break
           };

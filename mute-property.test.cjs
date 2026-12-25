@@ -241,17 +241,20 @@ for (const [label, leave] of Object.entries(LEAVING)) {
       assert.equal(s.db('RTMP 1'), INF)
     } else {
       assert.equal(s.m.muteOn, false)
-      assert.equal(s.db('RTMP 1'), -6)
+      // A source that left Program by a change in OBS stays silent (#62). A stopped transition (#30) and a
+      // restart move it back.
+      const leftInObs = label === 'a cut made in OBS' || label === 'a cut to a scene with no media source'
+      assert.equal(s.db('RTMP 1'), leftInObs ? INF : -6)
     }
   })
 }
 
-test('a manual mute released by a cut gives the source its level back', async (t) => {
+test('a manual mute released by a cut leaves the source that left Program silent', async (t) => {
   const s = await muted(t)
   s.cut('Scene B')
   await s.adv(1000)
   assert.equal(s.m.muteOn, false)
-  assert.equal(s.db('RTMP 1'), -6)
+  assert.equal(s.db('RTMP 1'), INF)
 })
 
 // --- Round 3, point 2: a silence never waits for an older write. ---

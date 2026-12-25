@@ -368,7 +368,8 @@ async function main({
       previewSource: manager.previewSources[0].sourceName
     }
     const names = [...new Set([originals.programSource, originals.previewSource])]
-    levels = await snapshotLevels(conn, names)
+    // A scene change lowers every "RTMP All" source that is not in Program (#62): their faders are restored too.
+    levels = await snapshotLevels(conn, [...new Set([...names, ...sources])])
     media = await snapshotMedia(conn, names)
 
     // The pass value asks for a program source that is audible, which needs its media playing and a fader

@@ -55,8 +55,8 @@ test('/mute_preview false reports the level it set and a cleared OBS mute', asyn
 })
 
 test('/mute_preview true reports the -inf fader it set, or that there is no preview source', async () => {
-  const withSource = manager(fakeObs({ mutePreviewSource: async () => ({ sourceName: 'REC 2' }) }))
-  assert.strictEqual(await replyToMutePreview(withSource, true), 'Preview source REC 2 set to -inf')
+  const withSource = manager(fakeObs({ mutePreviewSource: async () => ({ silenced: ['REC 2'], shared: [], failed: [] }) }))
+  assert.strictEqual(await replyToMutePreview(withSource, true), 'Preview set to -inf: REC 2')
 
   const withoutSource = manager(fakeObs({ mutePreviewSource: async () => null }))
   assert.strictEqual(await replyToMutePreview(withoutSource, true), 'No preview source')

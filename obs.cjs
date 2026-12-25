@@ -206,6 +206,12 @@ module.exports.ObsManager = class {
   #rtmp = {changes: 0, running: false, pause: null}
   #rtmpNotOn = [] // sources that the last sync to give up could not switch on
   #rtmpRetryMs = RTMP_RETRY_MS
+  // Set once the connect setup is over: from then a scene change moves faders. A connect is not a scene change.
+  #followsScenes = false
+  // The fader pass a scene change asks for. changes tells an older pass from a newer one; raise holds the target
+  // for a program source that nothing else brought up.
+  #scenePass = {changes: 0, pending: false, raise: null}
+  faderNotice = null // what the last pass could not do, for the status box
 
   // Blur: one switch for the program picture. blurOn is the committed state; blurSource is one of BLUR_HOLDERS.
   blurOn = false
@@ -957,10 +963,115 @@ module.exports.ObsManager = class {
     for (const source of sources) this.#readMedia(source.sourceName)
   }
 
+  // ---- Faders after a scene change ----
+  // Every media source the bot handles (program, preview, "RTMP All") that is not in Program goes to -inf.
+
+  /** `raise`: the program changed without the bot's crossfade, so nothing else brings the incoming source up. */
+  #noteSceneChange({raise = false} = {}) {
+    if (!this.#followsScenes) return
+    const pass = this.#scenePass
+    pass.changes++
+    pass.pending = true
+    // The target from before the change: the preview it brings sets another.
+    if (raise) pass.raise = {target: this.transitionTargetDB}
+  }
+
+  #dropScenePass() {
+    this.#scenePass.pending = false
+    this.#scenePass.raise = null
+  }
+
+  /**
+   * Run the pass if one is due. Resolves to false while it is due and cannot run yet: the program is not known, or a
+   * transition is under way. A newer scene change ends it before its next write.
+   */
+  async #runScenePass() {
+    const pass = this.#scenePass
+    if (!pass.pending) return true
+    const blocked = () => !this.isConnected || this.#closed || this.#notRead.program || this.#reading.program > 0 ||
+      this.#transitionRunning || this.#transitionPending()
+    // Before the preview is read, a source lowered here would set the target from -inf. Under mute the pass must
+    // come before the mute ends, and the target comes from the levels the mute holds.
+    if (blocked() || (this.#reading.preview > 0 && !this.muteOn)) return false
+
+    const change = pass.changes
+    const connection = this.#connection.signal
+    const program = this.programSceneName
+    const superseded = () => connection.aborted || change !== pass.changes || blocked()
+    const silenceFailed = []
+    const notes = []
+    try {
+      // Outside: OBS states no order between its scene and transition events, so ask before lowering.
+      const {transitionCursor} = await this.#call('GetCurrentSceneTransitionCursor')
+      const {currentProgramSceneName} = await this.#call('GetCurrentProgramScene')
+      // Either way an event is on its way that brings the pass back.
+      if (transitionCursor < 1 || currentProgramSceneName !== program) return false
+      const inProgram = new Set((await this.#call('GetSceneItemList', {sceneName: program})).sceneItems
+        .filter((item) => item.inputKind === 'ffmpeg_source')
+        .map((item) => item.sourceName))
+      const shown = [...this.programSources, ...this.previewSources]
+      const names = new Set(shown.map((s) => s.sourceName))
+      try {
+        for (const item of await this.#listRtmpAllItems()) names.add(item.sourceName)
+      } catch (err) {
+        if (err?.code !== OBS_RESOURCE_NOT_FOUND) notes.push('Could not read "RTMP All": check the levels of the other sources.')
+      }
+      if (superseded()) return false
+
+      const sourceOf = (name, dB) => shown.find((s) => s.sourceName === name) ?? {sourceName: name, dB}
+      const levelOf = async (name) => this.#faders.get(name)?.base ?? await this.#readFader(name)
+
+      // First up, then the rest down: the stream is not left without the incoming source.
+      const incoming = this.programSources[0]?.sourceName
+      const target = pass.raise?.target
+      if (incoming && target > SILENT_DB) {
+        try {
+          if (await levelOf(incoming) <= SILENT_DB && !superseded()) {
+            const source = sourceOf(incoming)
+            source.dB = await this.#setLevel(source, target)
+          }
+        } catch (err) {
+          console.log(`Could not raise ${incoming}: ${err}`)
+          notes.push(`Could not raise ${incoming} to ${target} dB. Check the level.`)
+        }
+      }
+      for (const name of names) {
+        if (inProgram.has(name)) continue
+        try {
+          const held = this.#faders.get(name)
+          const dB = await this.#readFader(name)
+          // Under mute the fader is at -inf while the level it comes back to is not.
+          if (dB <= SILENT_DB && !(held?.base > SILENT_DB)) continue
+          if (superseded()) return false
+          const source = sourceOf(name, dB)
+          source.dB = await this.#setLevel(source, SILENT_DB)
+        } catch (err) {
+          if (err?.code === OBS_RESOURCE_NOT_FOUND) continue
+          console.log(`Could not silence ${name}: ${err}`)
+          silenceFailed.push(name)
+        }
+      }
+    } catch (err) {
+      console.log('Could not check the faders after the scene change: '+err)
+      notes.push('Could not check the faders after the scene change. Check the levels.')
+    }
+    if (superseded()) return false
+    this.#dropScenePass()
+    if (silenceFailed.length > 0) notes.unshift(`Could not set to -inf: ${silenceFailed.join(', ')}. Check the level.`)
+    const notice = notes.join(' ') || null
+    if (notice !== this.faderNotice) {
+      this.faderNotice = notice
+      this.#priorityUpdate()
+    }
+    return true
+  }
+
   /** The watch never mutes: auto mute is off; a manual hold is left alone. */
   async #applyMuteAuto() {
     if (this.#awaitingReconcile || this.#awaitingMuteLoad) return
-    if (this.muteSource !== 'auto' || !this.muteOn || this.#autoMuteMustWait()) {
+    // The pass comes before the mute ends: a source that has left Program is then not brought back up.
+    const passed = await this.#runScenePass()
+    if (!passed || this.muteSource !== 'auto' || !this.muteOn || this.#autoMuteMustWait()) {
       await this.#settleFaders()
       return
     }
@@ -1022,6 +1133,7 @@ module.exports.ObsManager = class {
     if (scene !== this.programSceneName) {
       this.programSceneName = scene
       this.#programMoves++
+      this.#noteSceneChange({raise: !this.#transitionRunning})
     }
     this.#releaseLeftHold()
   }
@@ -1229,18 +1341,49 @@ module.exports.ObsManager = class {
     return {state: meter.listedAt === undefined ? 'waiting' : 'silent'}
   }
 
-  async mutePreviewSource() {
-    if (!this.isConnected || this.previewSources.length < 1) return null;
+  #inProgram(name) {
+    return this.programSources.some((source) => source.sourceName === name)
+  }
 
-    const source = this.previewSources[0]
-    source.dB = await this.#setLevel(source, SILENT_DB)
-    return { sourceName: source.sourceName }
+  /** Why the preview faders cannot be moved without risking one in Program, or null. */
+  #previewBlocked() {
+    const side = ['program', 'preview'].find((s) => this.#notRead[s] || this.#reading[s] > 0)
+    return side ? `the ${side} scene has not been read from OBS` : null
+  }
+
+  /** Every media source of the preview scene to -inf, except those also in Program. */
+  async mutePreviewSource() {
+    if (!this.isConnected) return null;
+    const refused = this.#previewBlocked()
+    if (refused) return {refused}
+    if (this.previewSources.length < 1) return null
+
+    const result = {silenced: [], shared: [], failed: []}
+    const sources = new Map(this.previewSources.map((s) => [s.sourceName, s]))
+    for (const [name, source] of sources) {
+      if (this.#inProgram(name)) {
+        result.shared.push(name)
+        continue
+      }
+      try {
+        source.dB = await this.#setLevel(source, SILENT_DB)
+        result.silenced.push(name)
+      } catch (err) {
+        console.log(`Could not silence ${name}: ${err}`)
+        result.failed.push(name)
+      }
+    }
+    return result
   }
 
   async unmutePreviewSource() {
-    if (!this.isConnected || this.previewSources.length < 1) return null;
+    if (!this.isConnected) return null;
+    const refused = this.#previewBlocked()
+    if (refused) return {refused}
+    if (this.previewSources.length < 1) return null
 
     const source = this.previewSources[0]
+    if (this.#inProgram(source.sourceName)) return {sourceName: source.sourceName, shared: true}
     let muteCleared = false
     if (source.muted) {
       await this.#setMute(source.sourceName, false)
@@ -1439,7 +1582,9 @@ module.exports.ObsManager = class {
           this.#press = null
           if (this.#faders.size > 0) this.#saveMuteState()
         }
-        await this.#settleFaders()
+        // A stopped transition leaves the levels as it says (#30), whatever scene changes came while it ran.
+        if (stopped) this.#dropScenePass()
+        await this.#applyMuteAuto().catch((err) => console.log('Mute scene check failed: '+err))
       }
       this.#giveUpOnTransitionEnd().catch((err) => console.log('Blur transition check failed: '+err))
       return notice
@@ -1964,7 +2109,11 @@ module.exports.ObsManager = class {
     this.obs.on('SceneTransitionStarted', () => { this.#obsTransitioning = true })
     this.obs.on('SceneTransitionEnded', () => { this.#onTransitionEnded() })
     this.obs.on('CurrentPreviewSceneChanged', async (data) => {
-      await this.#updatePreviewScene(data.sceneName).catch((err) => console.log('Preview scene update failed: '+err))
+      if (data.sceneName !== this.previewSceneName) this.#noteSceneChange()
+      await this.#updatePreviewScene(data.sceneName).catch(async (err) => {
+        console.log('Preview scene update failed: '+err)
+        await this.#applyMuteAuto().catch((e) => console.log('Mute scene check failed: '+e))
+      })
       this.#priorityUpdate()
     })
     this.obs.on('InputVolumeMeters', ({inputs}) => { this.#onMeters(inputs) })
@@ -2239,8 +2388,8 @@ module.exports.ObsManager = class {
       const dB = this.#baseOf(this.previewSources[0])
       this.transitionTargetDB = dB <= SILENT_DB ? this.#defaultTargetDB : dB;
     }
-    // Muted: what is now in preview is held too.
-    await this.#settleFaders()
+    // Muted: what is now in preview is held too. A fader pass that is due runs first.
+    await this.#applyMuteAuto()
     this.#requestRtmpSync()
   }
 
@@ -2433,6 +2582,7 @@ module.exports.ObsManager = class {
       this.#awaitingReconcile = false
       this.#awaitingMuteLoad = false
     }
+    this.#followsScenes = true
     this.#priorityUpdate();
     this.refreshTimetable();
   }
@@ -2466,6 +2616,9 @@ module.exports.ObsManager = class {
     this.#rtmpNotOn = []
     this.#managesRtmpAll = false
     this.#noPreview = false
+    this.#followsScenes = false
+    this.#scenePass = {changes: 0, pending: false, raise: null}
+    this.faderNotice = null
     this.#ttStatus = null
     this.#ttReading = false
     // Nothing held is known to be silent until it has been read on the next connection.

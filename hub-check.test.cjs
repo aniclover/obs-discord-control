@@ -233,7 +233,8 @@ function checkClient(options = {}) {
     ],
     audio: {
       'REC 1': { volumeDb: -10, volumeMul: 10 ** (-10 / 20), muted: false },
-      'REC 2': { volumeDb: -30, volumeMul: 10 ** (-30 / 20), muted: true }
+      'REC 2': { volumeDb: -30, volumeMul: 10 ** (-30 / 20), muted: true },
+      'REC 3': { volumeDb: -100, volumeMul: 0, muted: false }
     },
     media: {
       'REC 1': 'OBS_MEDIA_STATE_PLAYING',
@@ -544,7 +545,8 @@ test('main() calls restoreState with its snapshots after a step throws, and exit
   for (let i = 0; i < 50 && exitCode === undefined; i++) await new Promise((r) => setTimeout(r, 10))
   assert.strictEqual(restores.length, 1)
   assert.strictEqual(restores[0].manager, manager)
-  assert.deepStrictEqual([...restores[0].levels.keys()].sort(), ['REC 1', 'REC 2'])
+  // Every "RTMP All" fader too: a scene change lowers those that are not in Program (#62).
+  assert.deepStrictEqual([...restores[0].levels.keys()].sort(), ['REC 1', 'REC 2', 'REC 3'])
   assert.strictEqual(restores[0].originals.programSource, 'REC 1')
   assert.deepStrictEqual(restores[0].sceneItems,
     initialItems.map(({ sceneItemId, sourceName, sceneItemEnabled }) => ({ sceneItemId, sourceName, sceneItemEnabled })))
