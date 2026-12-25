@@ -141,8 +141,8 @@ describe('#23 media and timetable presses', () => {
 
   it('each button says so when there is nothing to act on', async () => {
     await start()
-    obs.previewSources = []
-    obs.programSources = []
+    // Not a plain assignment: a read of the scenes still under way would fill them again.
+    for (const list of ['previewSources', 'programSources']) Object.defineProperty(obs, list, { get: () => [], set() {} })
     for (const [customId, { name }] of Object.entries(MEDIA_BUTTONS)) {
       const notice = await noticeOf(await press(customId))
       assert.ok(notice.startsWith(name) && /no (preview|program) media source/.test(notice), notice)

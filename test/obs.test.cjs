@@ -228,7 +228,8 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       await manager.prevPreviewScene()
       await waitFor(() => manager.previewSceneName === 'Scene B', { message: 'preview -> Scene B' })
       assert.equal(manager.previewSceneIndex, 2)
-      assert.equal(manager.previewSources[0].sourceName, 'RTMP 2')
+      // The sources are read after the name.
+      await waitFor(() => manager.previewSources[0]?.sourceName === 'RTMP 2', { message: 'sources of Scene B' })
     })
 
     it('does not run past either end of the scene list', async () => {

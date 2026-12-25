@@ -54,14 +54,13 @@ async function run(seed) {
       const name = data.inputName
       const dB = data.inputVolumeMul === 0 ? OFF : data.inputVolumeDb
       const down = dB < fake.inputs[name].volumeDb
-      // A Transition takes the outgoing program source down, unless the incoming scene shows it too. First in
-      // both scenes it goes to the target, which may be downwards.
+      // A Transition takes the outgoing program source down, unless the incoming scene shows it too.
       const fade = pair && !inScene(pair.to).includes(name) && inScene(pair.from)[0] === name
-      const toTarget = pair && inScene(pair.from)[0] === name && inScene(pair.to)[0] === name && dB >= TARGET
-      // A stopped Transition puts back the level of the press (#30), also of a source that both scenes show.
-      const putBack = pair && dB >= pair.levels[name]
-      if (down && inScene(fake.program).includes(name) && !fade && !toTarget && !putBack) {
-        lowered.push(`${name} to ${dB} with ${fake.program} on program after ${story.join(', ')}`)
+      if (down && inScene(fake.program).includes(name) && !fade) {
+        const line = `${name} to ${dB} with ${fake.program} on program after ${story.join(', ')}`
+        // Allowed only if this Transition turns out to be stopped (#30): back to the level of the press.
+        if (pair && Math.abs(dB - pair.levels[name]) < 0.1) pair.putBack.push(line)
+        else lowered.push(line)
       }
     }
     if (request === 'TriggerStudioModeTransition') {
@@ -111,9 +110,10 @@ async function run(seed) {
       } else {
         m.transitionTargetDB = TARGET
         story.push('transition')
-        pair = { from: fake.program, to: fake.preview, levels: Object.fromEntries(names.map((name) => [name, fake.inputs[name].volumeDb])) }
+        pair = { from: fake.program, to: fake.preview, putBack: [], levels: Object.fromEntries(names.map((name) => [name, fake.inputs[name].volumeDb])) }
         const result = await m.transition()
-        if (result && !result.ignored) await result.failure
+        const notice = result?.ignored ? null : await result?.failure
+        if (!/^Transition stopped/.test(notice)) lowered.push(...pair.putBack)
         pair = null
       }
       await sleep(rand() * 60)
@@ -208,12 +208,13 @@ async function busyRun(seed) {
       if (dB < level && inScene(fake.program).includes(name)) {
         const fading = pair && !pair.left
         const out = fading && !inScene(pair.to).includes(name) && inScene(pair.from)[0] === name
-        const toTarget = fading && inScene(pair.from)[0] === name && inScene(pair.to)[0] === name && dB >= TARGET
-        const putBack = pair && dB >= pair.levels[name] // #30
         const overHand = fading && inScene(pair.to)[0] === name && pair.handed.has(name)
         const asked = nudging > 0 && dB >= level - 0.51
-        if (!out && !toTarget && !putBack && !overHand && !asked) {
-          lowered.push(`${name} ${level} to ${dB} with ${fake.program} on program after ${story.join(', ')}`)
+        if (!out && !overHand && !asked) {
+          const line = `${name} ${level} to ${dB} with ${fake.program} on program after ${story.join(', ')}`
+          // Allowed only if this Transition turns out to be stopped (#30): back to exactly the level of the press.
+          if (pair && Math.abs(dB - pair.levels[name]) < 0.1) pair.putBack.push(line)
+          else lowered.push(line)
         }
       }
     }
@@ -279,8 +280,9 @@ async function busyRun(seed) {
         m.transitionTargetDB = TARGET
         m.transitionVisualDelaySecs = 0.02 + rand() * 0.08
         story.push('transition')
-        pair = { from: fake.program, to: fake.preview, handed: new Set(), levels: Object.fromEntries(names.map((name) => [name, fake.inputs[name].volumeDb])) }
+        const own = pair = { from: fake.program, to: fake.preview, handed: new Set(), putBack: [], levels: Object.fromEntries(names.map((name) => [name, fake.inputs[name].volumeDb])) }
         later(m.transition().then((result) => result && !result.ignored ? result.failure : null)
+          .then((notice) => { if (!/^Transition stopped/.test(notice)) lowered.push(...own.putBack) })
           .finally(() => { pair = null; running = false }))
       }
       await sleep(rand() * 40)

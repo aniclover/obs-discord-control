@@ -24,6 +24,7 @@ async function studio(t) {
   fake.inputs['REC 2'] = INPUT(OFF)
   fake.scenes['RTMP All'].push({ ...SRC('REC 2'), sceneItemId: 4 })
   Object.assign(fake.scenes, {
+    Break: [{ sourceName: 'Header', inputKind: 'image_source', sceneItemId: 1, sceneItemEnabled: true }],
     'A again': [SRC('RTMP 1')],
     'Scene C': [SRC('REC 1')],
     Pair: [SRC('REC 1'), { ...SRC('REC 2'), sceneItemId: 2 }],
@@ -631,4 +632,97 @@ test('a stopped Transition does not write over a level set by hand while the new
   read()
   await s.idle()
   assert.equal(s.level('REC 1'), -11)
+})
+
+/** The bot's Transition, where OBS cuts and its events come before the answer. */
+const cutOnTrigger = (s, then = () => {}) => s.setHook(async (req, data, call) => {
+  if (req !== 'TriggerStudioModeTransition') return call(req, data)
+  s.fake.emit('SceneTransitionStarted', {})
+  s.show('program', s.fake.preview)
+  s.fake.emit('SceneTransitionEnded', {})
+  then()
+  return {}
+})
+
+test('Transition from a program scene without a media source brings the incoming source up', async (t) => {
+  const s = await studio(t)
+  s.show('program', 'Break')
+  await s.idle()
+  s.m.transitionTargetDB = TARGET
+  cutOnTrigger(s)
+  const { failure } = await s.m.transition()
+  assert.equal(await failure, null)
+  await s.idle()
+  assert.equal(s.level('RTMP 2'), TARGET)
+})
+
+test('a stopped transition whose connection closes: the reconnect moves no fader', async (t) => {
+  const s = await studio(t)
+  let hang = false
+  s.setHook((req, data, call) => hang && req === 'SetInputVolume' ? new Promise(() => {}) : call(req, data))
+  s.m.transitionVisualDelaySecs = 0.1
+  const { failure } = await s.m.transition()
+  await sleep(50)
+  hang = true
+  s.show('program', 'Scene C')
+  await sleep(150)
+  s.fake.emit('ConnectionClosed')
+  assert.match(await failure, /connection to OBS closed/)
+  s.setHook(null)
+  const from = s.fake.log.length
+  await s.m.connectNow()
+  await s.idle()
+  assert.deepEqual(s.fake.log.slice(from).filter(([r]) => r === 'SetInputVolume'), [])
+})
+
+test('a third scene that shows the outgoing source, before the switch: the fade ends at once, nothing is triggered', async (t) => {
+  const s = await studio(t)
+  s.m.transitionVisualDelaySecs = 0.4
+  const { failure } = await s.m.transition()
+  await sleep(100)
+  const level = s.level('RTMP 1')
+  const from = s.fake.log.length
+  s.show('program', 'C with A')
+  s.show('program', 'Scene A') // and back: the press is over all the same
+  assert.match(await failure, /^Transition stopped: the program scene changed before the switch\./)
+  await s.idle()
+  assert.ok(s.written('RTMP 1', from).every((dB) => dB > level - 2), String(s.written('RTMP 1', from)))
+  assert.equal(s.level('RTMP 1'), -6)
+  assert.equal(s.fake.log.some(([r]) => r === 'TriggerStudioModeTransition'), false)
+})
+
+for (const [what, seen] of [['before the trigger is answered', true], ['by interrupting the switch, which the bot never heard of', false]]) {
+  test(`the old scene put back ${what}: its source is not faded down`, async (t) => {
+    const s = await studio(t)
+    s.setHook(async (req, data, call) => {
+      if (req !== 'TriggerStudioModeTransition') return call(req, data)
+      if (seen) {
+        s.show('program', 'Scene B')
+        s.show('program', 'Scene A')
+      } else setTimeout(() => s.show('program', 'Scene A'), 20)
+      return {}
+    })
+    const { failure } = await s.m.transition()
+    await sleep(100)
+    const from = s.fake.log.length
+    assert.match(await failure, /^Transition stopped: the program is not on the incoming scene\./)
+    await s.idle()
+    assert.deepEqual(s.written('RTMP 1', from).filter((dB) => dB < -6), [])
+    assert.equal(s.level('RTMP 1'), -6)
+  })
+}
+
+test('nudges not sent because their source has come into Program leave the level kept under mute alone', async (t) => {
+  const s = await studio(t)
+  move(s, 'RTMP 2', -12)
+  await s.m.setMute(true)
+  await s.idle()
+  const presses = [s.m.nudgePreviewSofter(), s.m.nudgePreviewSofter(), s.m.nudgePreviewSofter()]
+  s.show('program', 'Scene B')
+  const moved = (await Promise.all(presses)).filter((r) => r.moved).length
+  await s.idle()
+  assert.ok(moved < 3, String(moved))
+  await s.m.setMute(false)
+  await s.idle()
+  assert.equal(s.level('RTMP 2'), -12 - 0.5 * moved)
 })

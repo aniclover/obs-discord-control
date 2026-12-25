@@ -1304,8 +1304,8 @@ module.exports.ObsManager = class {
       this.programSceneName = scene
       this.#programMoves++
       this.#noteSceneChange({raise: !this.#transitionRunning})
-      if (this.#transitionRunning) this.#press?.onProgram?.(scene)
     }
+    if (this.#transitionRunning) this.#press?.onProgram?.(scene)
     this.#releaseLeftHold()
   }
 
@@ -1774,7 +1774,11 @@ module.exports.ObsManager = class {
     // Delay by the visual delay before triggering OBS transition
     const trigger = sleep(press.visualDelayMs, run.signal)
       .then(() => this.#triggerPair(press, run, connection, stopFades))
-      .then((said) => { note = said })
+      .then((said) => {
+        note = said
+        // OBS has the incoming scene, or the trigger for it: the old one on program ends the fades from here.
+        incomingSeen = true
+      })
 
     // However the fade ends, the next press is allowed again. Only the trigger step stops a transition: a stop is
     // acted on without waiting for the fades, which may have writes still out; the deadline bounds that wait.
@@ -1808,8 +1812,9 @@ module.exports.ObsManager = class {
           this.#press = null
           if (this.#faders.size > 0) this.#saveMuteState()
         }
-        // A stopped transition leaves the levels as it says (#30), whatever scene changes came while it ran.
-        if (stopped) {
+        // A stopped transition leaves the levels as it says (#30), whatever scene changes came while it ran. With the
+        // press's connection closed there is nothing left to do: a reconnect moves no fader.
+        if (stopped && !connection.aborted) {
           const again = {pending: true, raise: {target: press.targetDB}, tries: 0, waiting: false}
           // Stopped by what came on program, and program has changed again since: the pass puts the levels right.
           if (stopped.byScene && movesAtStop !== this.#programMoves) Object.assign(this.#scenePass, again, {raiseOnly: false})
@@ -2170,7 +2175,8 @@ module.exports.ObsManager = class {
   }
 
   async #crossfadeTransitionToTarget({ programSource, previewSource, previewSources, previewNested, targetDB, fadeMs, playUnanswered }, run) {
-    if (!this.isConnected || !programSource || !previewSource) return;
+    // Without a media source on program there is only the incoming one to fade.
+    if (!this.isConnected || !previewSource) return;
 
     // OBS mute silences nothing on the stream (#4) and only hides the meter: clear one someone set.
     if (previewSource.muted) {
@@ -2183,20 +2189,20 @@ module.exports.ObsManager = class {
     // lifting it otherwise would put it on the stream without a fade. The levels are the base levels: under mute
     // the fade goes on unheard, and is where it should be when the mute lets go.
     const previewDB = this.#baseOf(previewSource)
-    const programDB = this.#baseOf(programSource)
+    const programDB = programSource ? this.#baseOf(programSource) : SILENT_DB
     const previewAtFloor = isAtFadeFloor({dB: previewDB})
     const liftPreview = previewAtFloor && targetDB > MUTE_DB
     // The fade goes up from the floor, also after a refused lift.
     const previewStartDB = liftPreview ? MUTE_DB : previewDB
     // A source the incoming scene shows too stays on the air: it is never faded down.
-    const stays = previewSources.some((s) => s.sourceName === programSource.sourceName) || previewNested.has(programSource.sourceName)
+    const stays = !programSource || previewSources.some((s) => s.sourceName === programSource.sourceName) || previewNested.has(programSource.sourceName)
     // The preview only moves up: one already at or above the target is left alone, as before #4.
     const previewFades = (!previewAtFloor || liftPreview) && previewStartDB < targetDB
     // The program only moves down: one already at or below the floor gets the -inf write and no fade.
     const programFades = !stays && programDB > MUTE_DB
     const previewSteps = previewFades ? fadeSteps(previewStartDB, targetDB) : 0
     const programSteps = programFades ? fadeSteps(programDB, MUTE_DB) : 0
-    console.log(`Crossfade: ${previewSteps} nudges of ${previewSource.sourceName}, ${programSteps} of ${programSource.sourceName}`)
+    console.log(`Crossfade: ${previewSteps} nudges of ${previewSource.sourceName}, ${programSteps} of ${programSource?.sourceName ?? 'no program source'}`)
     if (!previewFades) {
       console.log(`Crossfade: source ${previewSource.sourceName} is at or above ${targetDB}`)
     }

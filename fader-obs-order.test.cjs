@@ -1,7 +1,7 @@
 // #62, random runs against a fake that keeps OBS's order. GetCurrentProgramScene names the new scene from the start
 // of a transition; the events come at its end: SceneTransitionEnded, the preview if OBS swaps the scenes, the
 // program. A request reaches OBS after a delay, so a write can take effect after the scene has changed, and answers
-// and events reach the bot in one stream.
+// and events reach the bot in one stream. Half of the Transitions go on while the next changes come.
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -38,10 +38,14 @@ async function run(seed) {
     'Scene C': [SRC('REC 1')],
     Pair: [SRC('REC 1'), { ...SRC('REC 2'), sceneItemId: 2 }],
     Both: [SRC('RTMP 2'), { ...SRC('RTMP 1'), sceneItemId: 2 }],
+    Break: [{ sourceName: 'Header', inputKind: 'image_source', sceneItemId: 1, sceneItemEnabled: true }],
+    Nesting: [SRC('REC 1'), { sourceName: 'Scene B', sourceType: 'OBS_SOURCE_TYPE_SCENE', isGroup: false, inputKind: null, sceneItemId: 2, sceneItemEnabled: true }],
   })
-  const scenes = ['Scene A', 'Scene B', 'Scene C', 'Pair', 'Both']
+  const scenes = ['Scene A', 'Scene B', 'Scene C', 'Pair', 'Both', 'Break', 'Nesting']
   const names = Object.keys(fake.inputs)
   const inScene = (scene) => fake.scenes[scene].filter((i) => i.inputKind === 'ffmpeg_source').map((i) => i.sourceName)
+  /** Also what a scene shows through another one. */
+  const shows = (scene) => scene === 'Nesting' ? ['REC 1', 'RTMP 2'] : inScene(scene)
   const story = []
   const lowered = []
   let calm = false
@@ -60,9 +64,11 @@ async function run(seed) {
   let moving = null // the running transition of OBS
   const hands = new Map() // source name -> hand moves the bot has not been told of yet
   let settled = 0 // when the program last changed on the bot's side of the stream
+  let changes = 0
   const change = (to, ms) => {
     if (to === fake.program) return
     const own = moving = {}
+    const newest = ++changes
     const from = fake.program
     event('SceneTransitionStarted')
     fake.program = to
@@ -76,7 +82,7 @@ async function run(seed) {
         event('CurrentPreviewSceneChanged', { sceneName: from })
       }
       event('CurrentProgramSceneChanged', { sceneName: to })
-      deliver(() => { if (!moving) settled = performance.now() })
+      deliver(() => { if (newest === changes) settled = performance.now() })
     }, ms)
   }
 
@@ -88,19 +94,20 @@ async function run(seed) {
       const dB = data.inputVolumeMul === 0 ? OFF : data.inputVolumeDb
       // The bot knows the program, and a level set by hand, once the event is in. The outgoing source of the bot's own pair goes down.
       const known = performance.now() > settled && !hands.get(name)
-      const fade = pair && !inScene(pair.to).includes(name) && inScene(pair.from)[0] === name &&
-        (fake.program === pair.to || !pair.left)
-      // A stopped Transition takes a source back to where it was at the press.
-      const putBack = pair && Math.abs(dB - pair.levels[name]) < 0.1
-      if (known && !fade && !putBack && dB < fake.inputs[name].volumeDb && inScene(fake.program).includes(name)) {
-        lowered.push(`${name} to ${dB} with ${fake.program} on program after ${story.join(', ')}`)
+      const fade = pair && !shows(pair.to).includes(name) && inScene(pair.from)[0] === name &&
+        (fake.program === pair.to || (fake.program === pair.from && !pair.left))
+      if (known && !fade && dB < fake.inputs[name].volumeDb && shows(fake.program).includes(name)) {
+        const line = `${name} to ${dB} with ${fake.program} on program after ${story.join(', ')}`
+        // Allowed only if this Transition turns out to be stopped (#30): back to the level of the press.
+        if (pair && Math.abs(dB - pair.levels[name]) < 0.1) pair.putBack.push(line)
+        else lowered.push(line)
       }
     }
     await sleep(rand() * 6)
     let answer, error
     if (!calm && rand() < 0.03) error = Object.assign(new Error('500 synthetic'), { code: 500 })
     else if (request === 'TriggerStudioModeTransition') {
-      if (pair) pair.left = true
+      if (pair && fake.preview !== fake.program) pair.left = true
       change(fake.preview, 20)
       answer = {}
     } else if (request === 'GetCurrentSceneTransitionCursor') answer = { transitionCursor: moving ? 0.5 : 1 }
@@ -129,7 +136,8 @@ async function run(seed) {
     await m.connectNow()
     calm = false
     m.transitionCrossfadeDurationSecs = 0.1
-    m.transitionVisualDelaySecs = 0.02
+    m.transitionVisualDelaySecs = rand() < 0.5 ? 0.02 : 0.06
+    let running = null
     for (let step = 0; step < STEPS; step++) {
       const x = rand()
       if (x < 0.35) preview(pick(scenes))
@@ -138,6 +146,7 @@ async function run(seed) {
         story.push(`${ms ? 'fade' : 'cut'} ${to}`)
         change(to, ms)
       } else if (x < 0.75) {
+        if (pair) continue // the fade owns the levels
         const [name, dB] = [pick(names), -Math.round(rand() * 40)]
         story.push(`hand ${name} ${dB}`)
         fake.inputs[name].volumeDb = dB
@@ -145,17 +154,26 @@ async function run(seed) {
         event('InputVolumeChanged', { inputName: name, inputVolumeDb: dB })
         deliver(() => hands.set(name, hands.get(name) - 1))
       } else {
+        if (running) {
+          await running
+          continue
+        }
         m.transitionTargetDB = TARGET
         story.push('transition')
-        pair = { from: fake.program, to: fake.preview,
+        const own = pair = { from: fake.program, to: fake.preview, putBack: [],
           levels: Object.fromEntries(names.map((name) => [name, fake.inputs[name].volumeDb])) }
         const result = await m.transition()
-        if (result && !result.ignored) await result.failure
-        pair = null
+        running = (async () => {
+          const notice = result?.ignored ? null : await result?.failure
+          if (!/^Transition stopped/.test(notice)) lowered.push(...own.putBack)
+          pair = running = null
+        })()
+        if (rand() < 0.5) await running
       }
       await sleep(rand() * 60)
     }
     // The last changes with nothing refused.
+    await running
     calm = true
     await sleep(250)
     const next = pick(scenes.filter((scene) => scene !== fake.program))
@@ -168,12 +186,13 @@ async function run(seed) {
       count = fake.log.length
       await sleep(150)
     }
-    const program = inScene(fake.program)
-    const wrong = names.filter((name) => program.includes(name)
-      ? name === program[0] && fake.inputs[name].volumeDb <= OFF
+    const look = () => names.filter((name) => shows(fake.program).includes(name)
+      ? name === inScene(fake.program)[0] && fake.inputs[name].volumeDb <= OFF
       : fake.inputs[name].volumeDb > OFF)
       .map((name) => `${name} at ${fake.inputs[name].volumeDb} with ${fake.program} on program after ${story.join(', ')}`)
-    return { lowered, wrong }
+    // On a loaded machine 150 ms without a request is not yet the end.
+    for (let i = 0; i < 20 && look().length > 0; i++) await sleep(150)
+    return { lowered, wrong: look() }
   } finally {
     m.close()
     fs.rmSync(dir, { recursive: true, force: true })
