@@ -359,10 +359,9 @@ test('mute joins', async (t) => {
       await m.reconcileMute()
 
       const switched = phase !== 'refused'
-      const released = phase === 'before' || phase === 'during'
       // A refused manual mute on did not happen. Writes are only sent, so only refused, when there is one to send.
       const failed = on && write === 'refused' && fault?.count > 0
-      const muted = on && !failed && !released
+      const muted = on && !failed
       const program = switched ? 2 : 1
       const own = switched ? TARGET : -6
       const other = INF

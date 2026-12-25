@@ -226,7 +226,6 @@ const LEAVING = {
     await s.boot()
   },
   'a transition OBS does not answer': async (s) => { unanswered(s); await transition(s) },
-  'a transition overtaken by a third scene': async (s) => { await transition(s); await s.adv(500); s.cut('Scene C') },
   'a transition OBS refuses': async (s) => { s.refuse((req) => req === 'TriggerStudioModeTransition'); await transition(s) },
 }
 for (const [label, leave] of Object.entries(LEAVING)) {
@@ -241,14 +240,24 @@ for (const [label, leave] of Object.entries(LEAVING)) {
       assert.equal(s.db('RTMP 1'), INF)
     } else {
       assert.equal(s.m.muteOn, false)
-      // A source that left Program by a change in OBS stays silent (#62), also when that change stopped a
-      // transition. A restart moves it back.
-      const leftInObs = label === 'a cut made in OBS' || label === 'a cut to a scene with no media source' ||
-        label === 'a transition overtaken by a third scene'
+      // A source that left Program by a change in OBS stays silent. A restart moves it back.
+      const leftInObs = label === 'a cut made in OBS' || label === 'a cut to a scene with no media source'
       assert.equal(s.db('RTMP 1'), leftInObs ? INF : -6)
     }
   })
 }
+
+test('muted, then a transition overtaken by a third scene: the manual mute stays on', async (t) => {
+  const s = await muted(t)
+  await transition(s)
+  await s.adv(500)
+  s.cut('Scene C')
+  await s.adv(12000)
+  assert.deepEqual([s.m.muteOn, s.m.muteUnconfirmed, s.db('RTMP 1'), s.db('RTMP 2'), s.db('REC 1')], [true, false, INF, INF, INF])
+  await done(s, s.m.toggleMute())
+  assert.deepEqual([s.m.muteOn, s.db('RTMP 1'), s.db('RTMP 2'), s.db('REC 1')], [false, INF, INF, -20])
+  clean(s)
+})
 
 test('a manual mute released by a cut leaves the source that left Program silent', async (t) => {
   const s = await muted(t)
@@ -313,7 +322,7 @@ test('a muted transition does not fade up a fader a person moved', async (t) => 
   s.move('RTMP 2', -20)
   await s.adv(10000)
   assert.equal(s.db('RTMP 2'), -20)
-  assert.equal(s.m.muteOn, false)
+  assert.equal(s.m.muteOn, true)
   clean(s)
 })
 

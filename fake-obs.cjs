@@ -102,6 +102,10 @@ class FakeObs extends EventEmitter {
     this.log = []
     this.delayMs = 0
     this.mediaDelayMs = 0
+    // null: a transition is over at once and only the program changes. {ms, swap, programFirst}: as OBS in Studio Mode,
+    // see startTransition. Its events go to ObsManager too.
+    this.studioTransition = null
+    this.moving = false
     this.failIf = null // (req, data) => true makes that call throw a non-"missing" OBS error
   }
   async call(req, data = {}) {
@@ -133,7 +137,7 @@ class FakeObs extends EventEmitter {
         outputWidth: this.video.baseWidth, outputHeight: this.video.baseHeight,
         fpsNumerator: 60, fpsDenominator: 1
       }
-      case 'GetCurrentSceneTransitionCursor': return { transitionCursor: 1 }
+      case 'GetCurrentSceneTransitionCursor': return { transitionCursor: this.moving ? 0.5 : 1 }
       case 'GetCurrentProgramScene': return { currentProgramSceneName: this.program }
       case 'GetCurrentPreviewScene':
         if (!this.studioMode) throw Object.assign(new Error('506 studio mode is not active'), { code: 506 })
@@ -145,6 +149,10 @@ class FakeObs extends EventEmitter {
         this.#event('CurrentPreviewSceneChanged', { sceneName: this.preview })
         return {}
       case 'TriggerStudioModeTransition':
+        if (this.studioTransition) {
+          this.startTransition(this.preview)
+          return {}
+        }
         this.program = this.preview
         this.#event('CurrentProgramSceneChanged', { sceneName: this.program })
         return {}
@@ -238,6 +246,33 @@ class FakeObs extends EventEmitter {
       }
       default: return {}
     }
+  }
+  /**
+   * Outside: OBS names the new program scene from the start of a transition. Its events come at the end: the preview
+   * if OBS swaps the scenes, the end of the transition, the program (with `programFirst` that one comes at the start).
+   * It ignores a second transition while one runs.
+   */
+  startTransition(to) {
+    if (this.moving) return
+    const { ms, swap = true, programFirst = false } = this.studioTransition
+    const from = this.program
+    const event = (type, data) => {
+      this.#event(type, data)
+      this.emit(type, data)
+    }
+    this.moving = true
+    event('SceneTransitionStarted', {})
+    this.program = to
+    if (programFirst) event('CurrentProgramSceneChanged', { sceneName: to })
+    setTimeout(() => {
+      this.moving = false
+      if (swap && this.preview === to && from !== to) {
+        this.preview = from
+        event('CurrentPreviewSceneChanged', { sceneName: from })
+      }
+      event('SceneTransitionEnded', {})
+      if (!programFirst) event('CurrentProgramSceneChanged', { sceneName: to })
+    }, ms)
   }
   #filterKind(sourceName, filterName) {
     return this.filterKinds[sourceName]?.[filterName] ??

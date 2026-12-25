@@ -159,6 +159,7 @@ test('#67 a transition stopped at 3 s puts the levels back', async (t) => {
 
 test('#67 a press under mute stays silent and ends at the right levels', async (t) => {
   const s = await studio(t, { program: -6, target: -12 })
+  s.fake.studioTransition = { ms: 300 }
   await s.m.setMute(true)
   const from = s.writes.length
   await s.press()

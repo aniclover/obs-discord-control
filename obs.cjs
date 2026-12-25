@@ -280,6 +280,10 @@ module.exports.ObsManager = class {
   #botAwaitingEnd = false // the bot's own transition, from the press
   #obsTransitioning = false // OBS reported a transition that has started and not ended
   #botTransitions = 0
+  // The latest bot transition: {from, to, names, known, any}. A mute stays on through the program changes it makes,
+  // also one OBS tells of late. names: the sources of both scenes, `known` until one of them is edited.
+  // any: OBS had left the pair when the transition was stopped, and has not said yet what is on program.
+  #pair = null
 
   /**
    * Every request to OBS goes through here, so none stays pending: it is rejected when the connection closes
@@ -356,7 +360,7 @@ module.exports.ObsManager = class {
     const transition = this.#press && this.#press.programScene !== this.#press.previewScene
       ? {from: this.#press.programScene, to: this.#press.previewScene} : undefined
     const state = {on: this.muteOn, scene: this.muteScene, source: this.muteSource, sources, transition,
-      strays: Object.fromEntries(this.#strays)}
+      incoming: this.#pair?.to, strays: Object.fromEntries(this.#strays)}
     saveStateFile(this.#muteStateFile, state, 'mute')
   }
 
@@ -632,14 +636,25 @@ module.exports.ObsManager = class {
   get muteUnconfirmed() {
     // Off: a fader already back at its base may still be watched for a late silence; that is not unconfirmed.
     if (!this.muteOn) return [...this.#faders.values()].some((f) => f.unread || f.sent !== undefined || !sameLevel(f.at, f.base))
-    if (!this.isConnected || this.#notRead.program || this.#notRead.preview) return true
+    if (!this.isConnected) return true
     const names = new Set([...this.programSources, ...this.previewSources].map((s) => s.sourceName))
+    for (const side of ['program', 'preview']) {
+      if (!this.#notRead[side]) continue
+      if (!this.#readingPair(side)) return true
+      for (const name of this.#pair.names) names.add(name)
+    }
     if (this.#transitionRunning) for (const name of this.#transitionNames) names.add(name)
     for (const name of this.#faders.keys()) names.add(name)
     return [...names].some((name) => {
       const fader = this.#faders.get(name)
       return !fader || fader.unread || fader.sent !== undefined || this.#raising.has(name) || !sameLevel(fader.at, SILENT_DB)
     })
+  }
+
+  /** The side is being read, and shows a scene of the latest transition: its sources are known without the answer. */
+  #readingPair(side) {
+    const scene = this[`${side}SceneName`]
+    return !!this.#pair?.known && this.#reading[side] > 0 && (scene === this.#pair.from || scene === this.#pair.to)
   }
 
   /** Later jobs on the source wait for `work` too. */
@@ -972,6 +987,7 @@ module.exports.ObsManager = class {
       map.delete(from)
     }
     if (this.#transitionNames.delete(from)) this.#transitionNames.add(to)
+    if (this.#pair?.names.delete(from)) this.#pair.names.add(to)
     if (this.#transitionKept.delete(from)) this.#transitionKept.add(to)
     for (const source of [...this.programSources, ...this.previewSources]) {
       if (source.sourceName !== from) continue
@@ -1325,10 +1341,12 @@ module.exports.ObsManager = class {
     const move = this.#programMoves
     const saved = this.#loadMuteState()
     this.#takeUpFaders(saved)
-    const manual = saved.source === 'manual' && saved.scene === this.programSceneName
+    // On the scene it was made on, or the one the bot's transition was bringing in.
+    const manual = saved.source === 'manual' && [saved.scene, saved.incoming].includes(this.programSceneName)
+    this.#pair = null
     this.muteSource = manual ? 'manual' : 'auto'
     this.muteOn = !!saved.on
-    this.muteScene = saved.scene
+    this.muteScene = manual ? this.programSceneName : saved.scene
     this.#awaitingMuteLoad = false
     this.#unloaded = false
     try {
@@ -1360,12 +1378,26 @@ module.exports.ObsManager = class {
       this.programSceneName = scene
       this.#programMoves++
       this.#noteSceneChange({raise: !this.#transitionRunning})
+      this.#carryMute(scene)
     }
     if (this.#transitionRunning) this.#press?.onProgram?.(scene)
     this.#releaseLeftHold()
   }
 
-  /** A manual mute belongs to the scene it was made on. Released once the program has settled elsewhere. */
+  /** The program has changed. A mute that is on goes along with a change that the bot's transition made or met. */
+  #carryMute(scene) {
+    const during = this.#transitionRunning || this.#botAwaitingEnd
+    const late = !!this.#pair && (this.#pair.any || scene === this.#pair.to)
+    if (!during && scene !== this.#pair?.to) this.#pair = null
+    if (!(during || late) || !this.muteOn || this.muteSource !== 'manual') return
+    this.muteScene = scene
+    this.#saveMuteState()
+  }
+
+  /**
+   * A manual mute belongs to the scene it was made on, or that the bot's transition has taken it to. Released once
+   * the program has settled elsewhere.
+   */
   #releaseLeftHold() {
     if (this.#transitionPending()) return
     if (this.muteSource === 'manual' && this.muteScene !== this.programSceneName) {
@@ -1824,6 +1856,7 @@ module.exports.ObsManager = class {
       else if (scene !== press.programScene) stopFades('the program scene changed before the switch.', {byScene: true})
     }
     this.#transitionNames = new Set([...press.programSources, ...press.previewSources].map((s) => s.sourceName))
+    this.#pair = {from: press.programScene, to: press.previewScene, names: new Set(this.#transitionNames), known: true, any: false}
 
     try {
       if (press.previewSource?.isLocal) {
@@ -1880,6 +1913,9 @@ module.exports.ObsManager = class {
         // A stopped transition leaves the levels as it says (#30), whatever scene changes came while it ran. With the
         // press's connection closed there is nothing left to do: a reconnect moves no fader.
         if (stopped && !connection.aborted) {
+          const leftPair = !stopped.lower && [press.programScene, press.previewScene].includes(this.programSceneName)
+          if (leftPair && this.#pair) this.#pair.any = true
+          else if (!run.triggerSent) this.#pair = null
           const again = {pending: true, raise: {target: press.targetDB}, tries: 0, waiting: false}
           // A third scene is on program: neither side of the pair is, so the pass treats it as any scene change.
           const third = ![press.programScene, press.previewScene].includes(this.programSceneName)
@@ -2527,6 +2563,7 @@ module.exports.ObsManager = class {
     })
     // A source added to the program or preview scene is known from now, so the mute holds it.
     this.obs.on('SceneItemCreated', async ({sceneName}) => {
+      if (this.#pair) this.#pair.known = false
       try {
         if (sceneName === this.programSceneName || this.#nestedScenes.program.has(sceneName)) await this.#updateProgramScene(this.programSceneName)
         if (sceneName === this.previewSceneName || this.#nestedScenes.preview.has(sceneName)) await this.#rereadSide('preview')
