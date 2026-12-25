@@ -136,8 +136,8 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.deepEqual(rows.map((row) => componentIds({ components: [row] })), [
         ['upScene', 'downScene', 'ttRetract', 'ttAdvance'],
         ['selectPreviewDB'],
-        ['prevPlayPause', 'prevReload', 'prevRetransform', 'prevSofter', 'prevLouder'],
-        ['blur', 'mute'],
+        ['prevPlayPause', 'prevReload', 'prevSofter', 'prevLouder', 'prevMute'],
+        ['blur', 'mute', 'prevRetransform'],
         ['progPlayPause', 'progReload', 'transition', 'progSofter', 'progLouder'],
       ])
       const embed = channel.lastMessage.of('edit')[0].args[0].embeds[0]
@@ -247,6 +247,7 @@ describe('CommandManager with discord.js stubbed', () => {
       prevRetransform: 'retransformPreviewSource',
       prevSofter: 'nudgePreviewSofter',
       prevLouder: 'nudgePreviewLouder',
+      prevMute: 'mutePreviewSource',
       progPlayPause: 'playPauseProgramSource',
       progReload: 'reloadProgramSource',
       transition: 'transition',

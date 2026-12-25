@@ -16,7 +16,7 @@ After the program or preview scene changes, every media source the bot handles (
 - A write OBS refuses is named in the status box until a later pass succeeds.
 - Connecting or reconnecting moves no fader.
 
-`/obs mute_preview muted:True` sets every media source of the preview scene to -inf, except those also in Program, and says so. It does not change the Transition Target Volume.
+`/obs mute_preview muted:True` sets every media source of the preview scene to -inf, except those also in Program, and says so. The blue 🔇 button after 🔊 in the preview row does the same and tells only the presser what it did not silence. Neither changes the Transition Target Volume. The preview row is play/pause, reload, softer, louder, mute; the picture button (🖼️) is on the Blur/Mute row.
 
 ## RTMP All
 

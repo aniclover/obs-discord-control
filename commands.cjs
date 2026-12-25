@@ -111,16 +111,16 @@ const previewButtonActionRow = new ActionRowBuilder()
       .setEmoji('🔃')
       .setStyle('Primary'),
     new ButtonBuilder()
-      .setCustomId('prevRetransform')
-      .setEmoji('🖼️')
-      .setStyle('Primary'),
-    new ButtonBuilder()
       .setCustomId('prevSofter')
       .setEmoji('🔈')
       .setStyle('Primary'),
     new ButtonBuilder()
       .setCustomId('prevLouder')
       .setEmoji('🔊')
+      .setStyle('Primary'),
+    new ButtonBuilder()
+      .setCustomId('prevMute')
+      .setEmoji('🔇')
       .setStyle('Primary')
   )
 
@@ -179,7 +179,11 @@ const blurMuteButtonActionRow = new ActionRowBuilder()
     new ButtonBuilder()
       .setCustomId('mute')
       .setLabel('Mute')
-      .setStyle('Secondary')
+      .setStyle('Secondary'),
+    new ButtonBuilder()
+      .setCustomId('prevRetransform')
+      .setEmoji('🖼️')
+      .setStyle('Primary')
   )
 
 
@@ -201,6 +205,19 @@ const PREVIEW_FAILED = {
   'no-source': 'nothing changed, there is no preview media source.',
   refused: 'nothing changed, OBS refused the volume write.',
   unanswered: 'OBS did not answer. The change may have worked; check the status box.'
+}
+
+const leftAlone = (names) => `Left alone, also in Program: ${names.join(', ')}`
+
+/** What silencing the preview did, from ObsManager's answer: the button and /obs mute_preview. */
+function describePreviewMute(result) {
+  if (!result) return 'No preview source'
+  if (result.refused) return `Nothing changed: ${result.refused}.`
+  return [
+    result.silenced.length > 0 ? `Preview set to -inf: ${result.silenced.join(', ')}` : 'Nothing changed',
+    result.failed.length > 0 ? `Could not set: ${result.failed.join(', ')}` : null,
+    result.shared.length > 0 ? leftAlone(result.shared) : null
+  ].filter(Boolean).join('. ')
 }
 
 /** What a preview level press did, from ObsManager's answer: the menu, /obs preview_volume and the nudge buttons. */
@@ -598,6 +615,9 @@ module.exports.CommandManager = class {
       case "prevSofter":
         failure = this.#nudgePreview(interaction, this.obs.nudgePreviewSofter());
         break;
+      case "prevMute":
+        failure = this.#mutePreview();
+        break;
       case "prevPlayPause":
         failure = this.#named(interaction, this.obs.playPausePreviewSource());
         break;
@@ -638,6 +658,13 @@ module.exports.CommandManager = class {
 
     await this.#notify(interaction, notice)
     if (failure) await this.#notify(interaction, await failure)
+  }
+
+  // The presser is only told what was not silenced.
+  async #mutePreview() {
+    const result = await this.obs.mutePreviewSource()
+    if (result && !result.refused && result.failed.length === 0 && result.shared.length === 0) return null
+    return `Preview mute (🔇): ${describePreviewMute(result)}`
   }
 
   // Not awaited before the click is acknowledged: OBS may take longer than Discord waits.
@@ -716,7 +743,6 @@ module.exports.CommandManager = class {
           case "mute_preview": {
             const muted = interaction.options.getBoolean('muted')
             const result = muted ? await this.obs.mutePreviewSource() : await this.obs.unmutePreviewSource()
-            const leftAlone = (names) => `Left alone, also in Program: ${names.join(', ')}`
             if (!result) {
               interaction.reply('No preview source')
             } else if (result.refused) {
@@ -724,12 +750,7 @@ module.exports.CommandManager = class {
             } else if (result.shared === true) {
               interaction.reply(`Nothing changed. ${leftAlone([result.sourceName])}`)
             } else if (muted) {
-              const said = [
-                result.silenced.length > 0 ? `Preview set to -inf: ${result.silenced.join(', ')}` : 'Nothing changed',
-                result.failed.length > 0 ? `Could not set: ${result.failed.join(', ')}` : null,
-                result.shared.length > 0 ? leftAlone(result.shared) : null
-              ].filter(Boolean).join('. ')
-              interaction.reply(said + (result.silenced.length > 0 ? this.#mutedNote() : ''))
+              interaction.reply(describePreviewMute(result) + (result.silenced.length > 0 ? this.#mutedNote() : ''))
             } else {
               const mute = result.muteCleared ? ' (OBS mute cleared)' : ''
               interaction.reply((result.movedTo === null

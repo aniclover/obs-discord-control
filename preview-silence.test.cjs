@@ -7,7 +7,7 @@ const path = require('node:path')
 const { ObsManager } = require('./obs.cjs')
 const { CommandManager } = require('./commands.cjs')
 const { FakeObs, SRC, INPUT } = require('./fake-obs.cjs')
-const { FakeChannel, slashInteraction } = require('./test/fakes/discord.cjs')
+const { FakeChannel, slashInteraction, buttonInteraction } = require('./test/fakes/discord.cjs')
 const { waitFor } = require('./test/helpers.cjs')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -69,7 +69,7 @@ async function studio(t, { connect = true, levels = {} } = {}) {
   commands.ready(channel)
   await waitFor(() => channel.lastMessage?.of('edit').length >= 1)
   const box = () => channel.lastMessage.of('edit').at(-1).args[0].embeds[0].data.fields.find((f) => f.name === 'OBS Hub').value
-  return { m, fake, commands, idle, show, writes, raised, levelsNow, box, setHook: (h) => { hook = h } }
+  return { m, fake, commands, channel, idle, show, writes, raised, levelsNow, box, setHook: (h) => { hook = h } }
 }
 
 /** The bot's own transition, short, with OBS swapping the scenes as Studio Mode does. */
@@ -467,4 +467,31 @@ test('#62 a second program source that a person left at -inf is not named', asyn
   s.commands.priorityUpdate()
   await sleep(1200)
   assert.doesNotMatch(s.box(), SILENT_LINE)
+})
+
+test('#62 the preview mute button silences preview, says nothing when all went well, and keeps the target', async (t) => {
+  const s = await studio(t)
+  s.show('preview', 'Pair')
+  await s.idle()
+  s.fake.inputs['REC 1'].volumeDb = -4
+  s.fake.inputs['REC 2'].volumeDb = -3
+  s.m.transitionTargetDB = TARGET
+  const press = buttonInteraction('prevMute')
+  s.commands.interact(press)
+  await s.idle()
+  assert.deepEqual(s.levelsNow(), all(-6, OFF, OFF, OFF))
+  assert.equal(s.m.transitionTargetDB, TARGET)
+  assert.equal(press.of('followUp').length, 0)
+})
+
+test('#62 the preview mute button leaves a source in Program alone and tells the presser', async (t) => {
+  const s = await studio(t)
+  s.show('preview', 'Shared')
+  await s.idle()
+  const press = buttonInteraction('prevMute')
+  s.commands.interact(press)
+  await waitFor(() => press.of('followUp').length === 1)
+  assert.equal(s.fake.inputs['RTMP 1'].volumeDb, -6)
+  assert.match(press.of('followUp')[0].args[0].content, /Left alone, also in Program: RTMP 1/)
+  assert.equal(press.of('followUp')[0].args[0].ephemeral, true)
 })
