@@ -64,6 +64,7 @@ const commands = [
 
 const STATUSBOX_UPDATE_INTERVAL_MS = 10000;
 const STATUSBOX_TTL_MS = 24*60*60*1000;
+const STATUSBOX_EDIT_TIMEOUT_MS = 15000;
 
 const statusEmbed = new EmbedBuilder()
   .setColor('#0099ff')
@@ -255,19 +256,23 @@ module.exports.CommandManager = class {
         return;
       }
   
-      // One edit at a time: the client sends queued edits one by one, so a run of presses would leave the box behind.
+      // Every edit of the box goes through here, one at a time: the client sends queued edits one by one, so the box
+      // would fall minutes behind.
       if (this.#editing) {
         this.#editAgain = true;
         return;
       }
       this.#editing = true;
+      const message = this.message;
       try {
         // await this.message.edit(msgTemplateFn(this.#timestamp(), this.obs))
         this.#updateEmbed();
-        await this.message.edit({embeds: [statusEmbed]})
+        // No answer in time: the next edit goes, with the state of that moment.
+        if (await this.#editBox(message)) this.#editAgain = true
       } catch(err) {
         console.log("Error when updating status: "+err)
-        this.#replaceStatusBox();
+        // A box that has been replaced since needs no other.
+        if (message === this.message) this.#replaceStatusBox();
       } finally {
         this.#editing = false;
       }
@@ -278,6 +283,17 @@ module.exports.CommandManager = class {
     }
   }
   
+  /** Resolves to true if Discord has not answered in time; what it answers later changes nothing. Rejects if it fails. */
+  async #editBox(message) {
+    let timer
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, STATUSBOX_EDIT_TIMEOUT_MS, true) })
+    try {
+      return await Promise.race([message.edit({embeds: [statusEmbed]}).then(() => false), late])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   /** One new box however many edits of the old one failed. A box that could not be sent is tried at the next update. */
   async #replaceStatusBox() {
     if (this.#replacing) return
@@ -292,10 +308,10 @@ module.exports.CommandManager = class {
   }
 
   async #newStatusBox() {
+    this.#updateEmbed();
     this.message = await this.channel.send({embeds: [statusEmbed],
       components: [sceneButtonActionRow, previewDBSelectRow, previewButtonActionRow, blurMuteButtonActionRow, programButtonActionRow]});
-    this.#updateEmbed();
-    await this.message.edit({embeds: [statusEmbed]})
+    await this.#updateStatusTick()
   }
 
   #updateEmbed() {
