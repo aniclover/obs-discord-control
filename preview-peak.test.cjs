@@ -1,4 +1,4 @@
-// #60: the status box shows the preview source's peak before the fader, and what it is at the transition target.
+// #60: the status box shows the preview source's peak before the fader. #65: and the "Preview dB" to pick for it.
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -6,7 +6,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { EventSubscription } = require('obs-websocket-js')
 const { ObsManager } = require('./obs.cjs')
-const { CommandManager } = require('./commands.cjs')
+const { CommandManager, suggestPreviewDB } = require('./commands.cjs')
 const { FakeObs, SRC } = require('./fake-obs.cjs')
 const { FakeObsServer } = require('./test/fakes/obs-server.cjs')
 const { FakeChannel, selectInteraction, slashInteraction, buttonInteraction } = require('./test/fakes/discord.cjs')
@@ -69,15 +69,18 @@ async function studio(t) {
   return { m, fake, commands, channel, show, shown, line, hear, tick: (ms) => t.mock.timers.tick(ms), updates: () => updates }
 }
 
-const level = (peak, target, sum) => `Preview peak: ${peak} dB, at the target of ${target} dB: ${sum} dB`
+const level = (peak, tail = '') => `Preview peak: ${peak} dB${tail}`
+const suggest = (value) => `. Suggested Preview dB: ${value} dB`
+const right = (value) => `. Preview dB is right (${value} dB)`
+const TOO_QUIET = '. Too quiet: 0 dB is the highest, ask the DJ for more level'
 const NO_SOUND = 'Preview peak: no sound yet (is it playing?)'
 const NO_LEVEL = 'Preview peak: OBS sends no level for this source'
 const WAITING = 'Preview peak: waiting for the level from OBS'
 
-test('#60 a source at -inf shows its input peak, and the sum with the target', async (t) => {
+test('#60 a source at -inf shows its input peak', async (t) => {
   const s = await studio(t)
   s.hear({ 'RTMP 2': -7.5, 'RTMP 1': -1 })
-  assert.equal(await s.line(), level('-7.5', '-12.5', '-20.0'))
+  assert.equal(await s.line(), level('-7.5', right('-12.5')))
 })
 
 test('#60 the highest peak of all channels over the last 10 seconds is held', async (t) => {
@@ -85,24 +88,24 @@ test('#60 the highest peak of all channels over the last 10 seconds is held', as
   s.hear({ 'RTMP 2': [-30, -6] })
   s.tick(5000)
   s.hear({ 'RTMP 2': [-9, -40] })
-  assert.equal(await s.line(), level('-6.0', '-12.5', '-18.5'))
+  assert.equal(await s.line(), level('-6.0', right('-12.5')))
   s.tick(4000)
   s.hear({ 'RTMP 2': -20 })
-  assert.equal(await s.line(), level('-6.0', '-12.5', '-18.5'))
+  assert.equal(await s.line(), level('-6.0', right('-12.5')))
   s.tick(3000) // the -6 is 12 s old, the -9 is 7 s old
   s.hear({ 'RTMP 2': -20 })
-  assert.equal(await s.line(), level('-9.0', '-12.5', '-21.5'))
+  assert.equal(await s.line(), level('-9.0', suggest('-10')))
 })
 
-test('#60 the number changes at once when the target changes', async (t) => {
+test('#65 the line follows a new target at once', async (t) => {
   const s = await studio(t)
   s.hear({ 'RTMP 2': -7.5 })
-  s.commands.interact(selectInteraction('selectPreviewDB', ['-20']))
-  await waitFor(() => s.shown() === level('-7.5', '-20.0', '-27.5'), { message: 'after a pick' })
+  s.commands.interact(selectInteraction('selectPreviewDB', ['-12.5']))
+  await waitFor(() => s.shown() === level('-7.5', right('-12.5')), { message: 'after a pick' })
   s.commands.interact(buttonInteraction('prevLouder'))
-  await waitFor(() => s.shown() === level('-7.5', '-19.5', '-27.0'), { message: 'after a nudge' })
-  s.commands.interact(slashInteraction('target_volume', { db: -10 }))
-  await waitFor(() => s.shown() === level('-7.5', '-10.0', '-17.5'), { message: 'after /obs target_volume' })
+  await waitFor(() => s.shown() === level('-7.5', suggest('-12.5')), { message: 'after a nudge' })
+  s.commands.interact(slashInteraction('target_volume', { db: -12.5 }))
+  await waitFor(() => s.shown() === level('-7.5', right('-12.5')), { message: 'after /obs target_volume' })
 })
 
 test('#60 another source in preview starts again', async (t) => {
@@ -112,11 +115,81 @@ test('#60 another source in preview starts again', async (t) => {
   s.m.transitionTargetDB = -12.5
   assert.equal(await s.line(), WAITING)
   s.hear({ 'RTMP 2': -3, 'REC 1': -15 })
-  assert.equal(await s.line(), level('-15.0', '-12.5', '-27.5'))
+  assert.equal(await s.line(), level('-15.0'))
   await s.show('Scene B')
   s.m.transitionTargetDB = -12.5
   s.hear({ 'RTMP 2': -25 })
-  assert.equal(await s.line(), level('-25.0', '-12.5', '-37.5'), 'the -3 of before is gone')
+  assert.equal(await s.line(), level('-25.0', TOO_QUIET), 'the -3 of before is gone')
+})
+
+test('#65 the menu value that brings the peak nearest to -19.5 dB is suggested', async (t) => {
+  for (const [peak, shownPeak, tail] of [
+    [-1, '-1.0', suggest('-17.5')],
+    [-3, '-3.0', suggest('-17.5')],
+    [-10, '-10.0', suggest('-10')],
+    [-17, '-17.0', suggest('-2.5')],
+    [-21, '-21.0', suggest('0')],
+    [-21.1, '-21.1', TOO_QUIET],
+    [-25, '-25.0', TOO_QUIET]
+  ]) {
+    await t.test(`a peak of ${peak} dB`, async (t) => {
+      const s = await studio(t)
+      s.hear({ 'RTMP 2': peak })
+      assert.equal(await s.line(), level(shownPeak, tail))
+    })
+  }
+})
+
+test('#65 from -18.25 to +10.5 dB every suggestion lands between -20.75 and -18.25 dB', () => {
+  for (let hundredths = -1825; hundredths <= 1050; hundredths += 5) {
+    const peak = hundredths / 100
+    const landed = peak + Number(suggestPreviewDB(peak).value)
+    assert.ok(landed <= -18.25 && landed >= -20.75, `${peak} dB lands at ${landed} dB`)
+  }
+})
+
+test('#65 on a tie the lower value is taken', () => {
+  assert.equal(suggestPreviewDB(-8.25).value, '-12.5') // -10 and -12.5 are both 1.25 dB from -19.5
+})
+
+test('#65 a target that is not a menu value gets a suggestion; one that reads as it does not', async (t) => {
+  const s = await studio(t)
+  s.hear({ 'RTMP 2': -3 })
+  s.m.transitionTargetDB = -12
+  assert.equal(await s.line(), level('-3.0', suggest('-17.5')))
+  s.m.transitionTargetDB = -17.499998 // a fader as OBS reports it
+  assert.equal(await s.line(), level('-3.0', right('-17.5')))
+})
+
+test('#65 a recorded file gets no suggestion', async (t) => {
+  const s = await studio(t)
+  await s.show('Scene C')
+  for (const peak of [-25, -1]) {
+    s.hear({ 'REC 1': peak })
+    assert.equal(await s.line(), level(peak.toFixed(1)))
+  }
+})
+
+test('#65 no suggestion comes from the peak of the preview source before', async (t) => {
+  const s = await studio(t)
+  s.hear({ 'RTMP 2': -3 })
+  s.fake.scenes['Scene D'] = [SRC('RTMP 1')]
+  await s.show('Scene D')
+  assert.equal(await s.line(), WAITING)
+  s.hear({ 'RTMP 2': -3, 'RTMP 1': -10 })
+  assert.equal(await s.line(), level('-10.0', suggest('-10')))
+})
+
+test('#65 the suggestion moves no fader and not the target', async (t) => {
+  const s = await studio(t)
+  const volumes = () => Object.values(s.fake.inputs).map((i) => i.volumeDb)
+  const before = volumes()
+  const requests = s.fake.log.length
+  s.hear({ 'RTMP 2': -1 })
+  assert.equal(await s.line(), level('-1.0', suggest('-17.5')))
+  assert.equal(s.m.transitionTargetDB, -12.5)
+  assert.deepEqual(volumes(), before)
+  assert.equal(s.fake.log.length, requests)
 })
 
 test('#60 no events, silence and no source each have their own text', async (t) => {
@@ -143,7 +216,7 @@ test('#60 a source OBS stops listing keeps its peak for 10 seconds, then has no 
   const s = await studio(t)
   s.hear({ 'RTMP 2': -7.5 })
   s.tick(5000)
-  assert.equal(await s.line(), level('-7.5', '-12.5', '-20.0'))
+  assert.equal(await s.line(), level('-7.5', right('-12.5')))
   s.tick(6000)
   assert.equal(await s.line(), NO_LEVEL)
 })

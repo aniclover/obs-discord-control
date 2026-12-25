@@ -31,11 +31,11 @@ The "Preview dB" menu, `/obs preview_volume` and the preview volume buttons set 
 
 The bot replaces the status box every 50 minutes, because Discord takes half a minute to edit an older message. The new box is sent without a notification sound; the old one keeps working for 2 more minutes and is then deleted (or loses its buttons). One edit of the box is out at a time, for 15 s at most; a new box also comes when Discord says the old one is gone, or after 3 failed edits in a row.
 
-The status box also shows the preview source's peak before the fader, held over the last 10 seconds, and what that peak becomes at the transition target:
+The status box also shows the preview source's peak before the fader, held over the last 10 seconds, and names the "Preview dB" to pick for it:
 
-`Preview peak: -7.5 dB, at the target of -12.5 dB: -20.0 dB`
+`Preview peak: -3.0 dB. Suggested Preview dB: -17.5 dB`
 
-Pick the "Preview dB" that brings the last number to about -20. The fader is not touched to measure this. Without a number the line says why: `no sound yet (is it playing?)`, `OBS sends no level for this source` (OBS meters only active sources), `waiting for the level from OBS`, `no preview source` or `OBS is not connected`. The number follows a new target at once, and new sound at the next status refresh.
+The suggestion is the menu value that brings the peak nearest to -19.5 dB (the lower one on a tie), so that it lands at about -18 to -21 dB. When the transition target already is that value, the line says `Preview dB is right (-17.5 dB)`. Below a peak of -21 dB no value is enough, and the line says `Too quiet: 0 dB is the highest, ask the DJ for more level`. A recorded file gets the peak only. The suggestion is text: it moves no fader and not the target. The fader is not touched to measure the peak either. Without a number the line says why: `no sound yet (is it playing?)`, `OBS sends no level for this source` (OBS meters only active sources), `waiting for the level from OBS`, `no preview source` or `OBS is not connected`. The suggestion follows a new target at once, and the number new sound at the next status refresh.
 
 When another source at -inf comes into preview, the target goes back to `obs.defaultTargetDb` (0 dB without it, see `config.yaml.template`).
 
