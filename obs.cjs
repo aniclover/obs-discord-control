@@ -194,7 +194,8 @@ module.exports.ObsManager = class {
   // meanwhile, but an empty list alone says nothing: a scene may have no media source.
   #notRead = {program: false, preview: false}
   #reads = {program: 0, preview: 0} // reads started, to tell an overtaken one
-  #reading = {program: 0, preview: 0} // reads in flight
+  #reading = {program: 0, preview: 0} // reads in flight, without those a newer one has overtaken
+  #readingSources = {program: null, preview: null} // the newest read of the sources, while it is in flight
   #eventsDuringRead = new Set() // one Map per read in flight: input name -> newest {dB?, muted?} from events
   #mediaStates = new Map() // input name -> what OBS last answered to GetMediaInputStatus
   #mediaReads = new Map() // input name -> reads started, to tell an overtaken one
@@ -1085,6 +1086,9 @@ module.exports.ObsManager = class {
     pass.tries = 0
     pass.waiting = false
     pass.gaveUp = false
+    // The run under way is for the scene before: it writes nothing more, and may be waiting for an answer that does
+    // not come. The new scene does not wait for it.
+    this.#passing = null
     // The target from before the change: the preview it brings sets another.
     if (raise) pass.raise = {target: this.transitionTargetDB}
   }
@@ -1167,6 +1171,11 @@ module.exports.ObsManager = class {
         return this.#faders.get(name)?.base ?? await this.#readFader(name)
       }
       for (const [name, record] of this.#restoring) {
+        // Off Program by now: nothing to undo, and no newer scene waits for its answer.
+        if (!inProgram(name)) {
+          this.#restoring.delete(name)
+          continue
+        }
         try {
           if (record.restored) await record.restored
           // Refused before: again, if the source is still on air and silent.
@@ -1275,7 +1284,8 @@ module.exports.ObsManager = class {
     if (this.#awaitingReconcile || this.#awaitingMuteLoad) return
     // The pass comes before the mute ends: a source that has left Program is then not brought back up.
     const passed = await this.#runScenePass()
-    if (!passed || this.muteSource !== 'auto' || !this.muteOn || this.#autoMuteMustWait()) {
+    // Passed for a scene that has changed again since: the newest pass decides when mute goes off.
+    if (!passed || this.#scenePass.pending || this.muteSource !== 'auto' || !this.muteOn || this.#autoMuteMustWait()) {
       await this.#settleFaders()
       return
     }
@@ -2600,7 +2610,9 @@ module.exports.ObsManager = class {
     const connection = this.#connection.signal
     this.#markNotRead(side)
     if (side === 'preview') this.#noPreview = false
-    this.#reading[side]++
+    // An overtaken read changes nothing any more: nobody waits for its answer.
+    if (!this.#readingSources[side]) this.#reading[side]++
+    this.#readingSources[side] = read
     const events = new Map()
     this.#eventsDuringRead.add(events)
     try {
@@ -2623,11 +2635,15 @@ module.exports.ObsManager = class {
       for (const source of sources) this.#readMedia(source.sourceName)
       return true
     } catch (err) {
+      if (read !== this.#reads[side]) return false
       this.#retryRead(side, connection)
       throw err
     } finally {
       this.#eventsDuringRead.delete(events)
-      this.#reading[side]--
+      if (this.#readingSources[side] === read) {
+        this.#readingSources[side] = null
+        this.#reading[side]--
+      }
     }
   }
 
@@ -2662,11 +2678,12 @@ module.exports.ObsManager = class {
       } else {
         this.#retryRead(side, connection)
       }
-      throw err
+      if (read === this.#reads[side] || connection.aborted) throw err
     } finally {
       this.#reading[side]--
     }
-    if (read !== this.#reads[side] || connection.aborted) return
+    if (connection.aborted) return
+    if (read !== this.#reads[side]) return this.#afterOvertaken()
     await apply(scene)
   }
 

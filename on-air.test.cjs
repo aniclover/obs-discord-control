@@ -694,19 +694,23 @@ test('a third scene that shows the outgoing source, before the switch: the fade 
 for (const [what, seen] of [['before the trigger is answered', true], ['by interrupting the switch, which the bot never heard of', false]]) {
   test(`the old scene put back ${what}: its source is not faded down`, async (t) => {
     const s = await studio(t)
+    let from
+    const back = () => {
+      s.show('program', 'Scene A')
+      from = s.fake.log.length
+    }
     s.setHook(async (req, data, call) => {
       if (req !== 'TriggerStudioModeTransition') return call(req, data)
       if (seen) {
         s.show('program', 'Scene B')
-        s.show('program', 'Scene A')
-      } else setTimeout(() => s.show('program', 'Scene A'), 20)
+        back()
+      } else setTimeout(back, 20)
       return {}
     })
     const { failure } = await s.m.transition()
-    await sleep(100)
-    const from = s.fake.log.length
     assert.match(await failure, /^Transition stopped: the program is not on the incoming scene\./)
     await s.idle()
+    assert.ok(from > 0)
     assert.deepEqual(s.written('RTMP 1', from).filter((dB) => dB < -6), [])
     assert.equal(s.level('RTMP 1'), -6)
   })
@@ -787,4 +791,132 @@ test('a third scene: the outgoing source goes to -inf also when "RTMP All" does 
   await failure
   await s.idle()
   assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2')], [OFF, OFF])
+})
+
+// One answer that OBS never gives, or gives too late, just before the next cut.
+const lost = {
+  'the transition cursor': (r) => r === 'GetCurrentSceneTransitionCursor',
+  'the silence of the old source': (r, d) => r === 'SetInputVolume' && d.inputName === 'RTMP 1',
+  'the raise of the new source': (r, d) => r === 'SetInputVolume' && d.inputName === 'REC 1',
+  'a read of the program scene': (r, d) => r === 'GetSceneItemList' && d.sceneName === 'Scene C',
+}
+for (const [what, match] of Object.entries(lost)) {
+  test(`${what} is not answered: the next cut is brought up without waiting for it`, async (t) => {
+    const s = await studio(t)
+    let hung = false
+    s.setHook((req, data, call) => {
+      if (hung || !match(req, data)) return call(req, data)
+      hung = true
+      return new Promise(() => {})
+    })
+    s.show('program', 'Scene C')
+    await sleep(100)
+    assert.equal(hung, true)
+    s.show('program', 'Scene B')
+    await sleep(300)
+    assert.equal(s.level('RTMP 2'), TARGET)
+  })
+}
+
+test('a program read that a newer one has overtaken is refused late: the pass still runs', async (t) => {
+  const s = await studio(t)
+  let refuse
+  s.setHook((req, data, call) => req === 'GetSceneItemList' && data.sceneName === 'Scene C' && !refuse
+    ? new Promise((resolve, reject) => { refuse = () => reject(refusal()) }) : call(req, data))
+  s.show('program', 'Scene C')
+  await sleep(20)
+  s.show('program', 'Scene B')
+  await sleep(60)
+  refuse()
+  await s.idle()
+  assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2')], [OFF, TARGET])
+})
+
+for (const [how, end] of Object.entries({ answered: (go) => go(), refused: (go, fail) => fail(refusal()) })) {
+  test(`the retry of a failed program read is overtaken, then ${how}: the pass still runs`, async (t) => {
+    const s = await studio(t)
+    let finish
+    s.setHook((req, data, call) => {
+      if (req === 'GetSceneItemList' && data.sceneName === 'Scene C') return Promise.reject(refusal())
+      if (req === 'GetCurrentProgramScene' && !finish) {
+        return new Promise((resolve, reject) => { finish = () => end(() => resolve({ currentProgramSceneName: 'Scene C' }), reject) })
+      }
+      return call(req, data)
+    })
+    s.show('program', 'Scene C')
+    await sleep(100)
+    s.show('program', 'Scene B')
+    await sleep(60)
+    finish()
+    await s.idle()
+    assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2')], [OFF, TARGET])
+  })
+}
+
+test('preview louder queued behind a preview mute leaves the source at -inf, so a cut brings it up', async (t) => {
+  const s = await studio(t)
+  await s.m.unmutePreviewSource()
+  await s.idle()
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let held = false
+  s.setHook(async (req, data, call) => {
+    if (!held && req === 'SetInputVolume') {
+      held = true
+      await gate
+    }
+    return call(req, data)
+  })
+  const presses = [s.m.nudgePreviewSofter(), s.m.mutePreviewSource(), s.m.nudgePreviewLouder()]
+  release()
+  const louder = (await Promise.all(presses))[2]
+  assert.deepEqual([louder.moved, louder.stays], [false, undefined])
+  await s.idle()
+  assert.equal(s.level('RTMP 2'), OFF)
+  s.show('program', 'Scene B')
+  await s.idle()
+  assert.equal(s.level('RTMP 2'), louder.targetDB)
+})
+
+test('an undo still waiting for the scene before does not hold up the next cut', async (t) => {
+  const s = await studio(t)
+  s.show('preview', 'Scene C')
+  await s.idle()
+  s.fake.inputs['REC 1'].volumeDb = -3
+  const silence = holdFirst(s, volume('REC 1')) // never answered here: the undo waits behind it
+  s.show('preview', 'Scene B')
+  while (!silence.held()) await sleep(5)
+  s.show('program', 'Scene C')
+  await sleep(100)
+  s.show('program', 'Scene B')
+  await sleep(300)
+  assert.equal(s.level('RTMP 2'), s.m.transitionTargetDB) // the preview changes have set the default
+  silence.release()
+})
+
+test('a pass let go by a newer scene change does not turn the stream mute off', async (t) => {
+  const s = await studio(t)
+  await s.m.setMute(true)
+  await s.idle()
+  let answer
+  let cursors = 0
+  s.setHook(async (req, data, call) => {
+    // The first pass after the cut answers only once the second is waiting for its own retry.
+    if (req !== 'GetCurrentSceneTransitionCursor') return call(req, data)
+    if (++cursors === 1) await new Promise((resolve) => { answer = resolve })
+    else if (cursors === 2) return Promise.reject(refusal())
+    return call(req, data)
+  })
+  s.show('program', 'Scene C')
+  while (!answer) await sleep(5)
+  s.show('program', 'Scene B')
+  await sleep(20)
+  answer()
+  await sleep(10)
+  assert.equal(s.m.muteOn, true)
+  assert.equal(s.level('RTMP 1'), OFF)
+  await sleep(200)
+  await s.idle()
+  assert.equal(s.m.muteOn, false)
+  assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2'), s.level('REC 1')], [OFF, TARGET, OFF])
 })
