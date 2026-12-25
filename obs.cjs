@@ -1062,6 +1062,7 @@ module.exports.ObsManager = class {
     const unread = () => new Error('the program media sources could not be read')
     if (this.programSources.length > 0) return
     if (!this.programSceneName || this.programSceneName === 'unknown') throw unread()
+    const read = this.#reads.program
     let sources
     try {
       sources = await this.#fetchSources(this.programSceneName)
@@ -1069,6 +1070,8 @@ module.exports.ObsManager = class {
       console.log('Mute: could not read the program source: '+err)
       throw unread()
     }
+    // A scene event's own read is newer than this one, and knows the levels heard meanwhile.
+    if (read !== this.#reads.program || this.programSources.length > 0) return
     if (sources.length === 0) throw new Error('the program scene has no media source to mute')
     this.programSources = sources
     for (const source of sources) this.#readMedia(source.sourceName)
