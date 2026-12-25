@@ -812,8 +812,10 @@ module.exports.ObsManager = class {
     const name = source.sourceName
     if (typeof still !== 'function') throw new TypeError(`A level write for ${name} states no guard`)
     const connection = this.#connection.signal
-    // A newer level wins over the one a pass's silence would be undone to.
-    if (!own) {
+    // A newer level wins over the one a pass's silence would be undone to. Only one that is sent: not before the
+    // guard has said yes.
+    const claim = () => {
+      if (own) return
       this.#touch(name)
       this.#lowering.delete(name)
       this.#restoring.delete(name)
@@ -821,6 +823,7 @@ module.exports.ObsManager = class {
     // A silence never waits. The job below follows it up once the older one has ended. A pass's silence does: it
     // is decided again when it is sent.
     if (!lowers && dB <= SILENT_DB && this.#raising.has(name) && !this.#silencing.has(name) && still()) {
+      claim()
       this.#track(name, this.#writeFader(name, SILENT_DB)).catch((err) => console.log(`Could not silence ${name}: ${err}`))
     }
     return this.#queue(name, async () => {
@@ -833,6 +836,7 @@ module.exports.ObsManager = class {
       // Over a transition's own levels, a person's move wins.
       if (transition && level > SILENT_DB && (this.#transitionKept.has(name) || fader?.moved)) return fader?.at ?? source.dB
       if (!still()) return null
+      claim()
       let lowering = null
       if (lowers) {
         if (from <= SILENT_DB) return null
@@ -1014,6 +1018,7 @@ module.exports.ObsManager = class {
       // An explicit press takes back a fader a person moved.
       for (const fader of this.#faders.values()) fader.moved = false
     }
+    if (!on) this.#leaveOffAirSilent()
     this.#saveMuteState() // before the first write
     this.#muteSwitches++
     // Only what is on the program, or what a running transition brings in, can make a mute fail. Any other held
@@ -1079,6 +1084,7 @@ module.exports.ObsManager = class {
     pass.raiseOnly = false
     pass.tries = 0
     pass.waiting = false
+    pass.gaveUp = false
     // The target from before the change: the preview it brings sets another.
     if (raise) pass.raise = {target: this.transitionTargetDB}
   }
@@ -1121,8 +1127,9 @@ module.exports.ObsManager = class {
 
   async #scenePassOnce() {
     const pass = this.#scenePass
-    // After a failed try the next one waits its turn, whoever asks.
-    if (!pass.pending || pass.waiting) return true
+    if (!pass.pending) return true
+    // After a failed try the next one waits its turn, whoever asks. Not done: mute does not go off by itself yet.
+    if (pass.waiting) return false
     const blocked = () => !this.isConnected || this.#closed || this.#notRead.program || this.#reading.program > 0 ||
       this.#transitionRunning || this.#transitionPending()
     // Before the preview is read, a source lowered here would set the target from -inf. Under mute the pass must
@@ -1228,14 +1235,39 @@ module.exports.ObsManager = class {
           return this.#applyMuteAuto()
         }
       }).catch((err) => console.log('Mute scene check failed: '+err))
-    } else this.#dropScenePass()
+    } else {
+      pass.gaveUp = notes.length > 0 || silenceFailed.length > 0
+      this.#dropScenePass()
+    }
     if (silenceFailed.length > 0) notes.unshift(`Could not set to -inf: ${silenceFailed.join(', ')}. Check the level.`)
     const notice = notes.join(' ') || null
     if (notice !== this.faderNotice) {
       this.faderNotice = notice
       this.#priorityUpdate()
     }
-    return true
+    return !pass.waiting
+  }
+
+  /**
+   * Mute goes off while the pass of a scene change is unfinished, or has given up: what it has not silenced yet is
+   * not raised. A level kept for a source that is not in Program is dropped, and the source stays at -inf.
+   */
+  #leaveOffAirSilent() {
+    const pass = this.#scenePass
+    const undone = pass.gaveUp || (pass.pending && !pass.raiseOnly)
+    // A transition owns its levels: the incoming source is not in Program yet.
+    if (!undone || this.#transitionRunning || this.#transitionPending()) return
+    const kept = [...this.#faders].filter(([, fader]) => fader.base > SILENT_DB)
+    if (this.#notRead.program || this.#reading.program > 0) {
+      if (kept.length === 0) return
+      this.faderNotice = `Mute went off before the program scene was read. Check the level of ${kept.map(([name]) => name).join(', ')}.`
+      return
+    }
+    for (const [name, fader] of kept) {
+      if (this.#inProgram(name)) continue
+      fader.base = SILENT_DB
+      fader.moved = false
+    }
   }
 
   /** The watch never mutes: auto mute is off; a manual hold is left alone. */
@@ -2159,7 +2191,7 @@ module.exports.ObsManager = class {
     }
     const noSource = !source && !this.#notRead.preview
     const written = moved && sent !== false
-    return {dB: written ? sent : targetDB, moved: written, targetDB, reading: !source && !noSource, noSource, ...(audible && !written && {stays: 'program'})}
+    return {dB: written ? sent : targetDB, moved: written, targetDB, reading: !source && !noSource, noSource, ...(audible && !written && !this.#offAir(source.sourceName) && {stays: 'program'})}
   }
 
   async #togglePlayPause(sourceName) {
@@ -2327,13 +2359,13 @@ module.exports.ObsManager = class {
     return this.muteOn ? MUTED_PRESS : null
   }
 
-  // Resolves to the level set, or false: not sent, the source has come into Program.
+  // Resolves to the level set, or false: not sent, the source has come into Program or is at the floor by now.
   async #changeDeltaPreviewDB(deltaDB) {
     if (this.previewSources.length < 1) return;
     const source = this.previewSources[0];
     let level
     const at = await this.#setLevel(source, (from) => (level = Math.max(from + deltaDB, SILENT_DB)),
-      () => this.#offAir(source.sourceName))
+      () => this.#offAir(source.sourceName) && !isAtFadeFloor({dB: this.#baseOf(source)}))
     return at === null ? false : level
   }
 

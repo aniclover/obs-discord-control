@@ -236,3 +236,140 @@ test('a refused preview nudge leaves the level the bot holds where OBS has it', 
   assert.equal(m.previewSources[0].dB, -12)
   m.close()
 })
+
+// ---- A pass not yet done, a book kept before its guard, a floor not asked for again ----
+
+/** "Scene A" (RTMP 1 at -6 dB) on program under the stream mute, then a cut in OBS to "Scene B" with `refuse` on. */
+async function mutedCut(refuse) {
+  const fake = new FakeObs()
+  fake.inputs['RTMP 1'] = INPUT(-6)
+  fake.inputs['RTMP 2'] = INPUT(SILENT_DB)
+  const { m } = makeManager(fake)
+  await m.connectNow()
+  m.transitionTargetDB = -12.5
+  await m.setMute(true, 'manual')
+  const raised = []
+  const call = fake.call.bind(fake)
+  fake.call = (req, data) => {
+    if (req === 'SetInputVolume' && data.inputName === 'RTMP 1' && data.inputVolumeMul !== 0) raised.push(data.inputVolumeDb)
+    return call(req, data)
+  }
+  fake.failIf = refuse
+  fake.program = 'Scene B'
+  fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' })
+  return { m, fake, raised }
+}
+const once = (request) => {
+  let failed = false
+  return (req) => req === request && !failed && (failed = true)
+}
+const cursor = 'GetCurrentSceneTransitionCursor'
+
+test('stream mute stays on while a failed pass waits, and the old source is never raised', async () => {
+  const { m, fake, raised } = await mutedCut(once(cursor))
+  await wait(60)
+  assert.equal(m.muteOn, true)
+  await wait(400)
+  assert.equal(m.muteOn, false)
+  assert.deepEqual(raised, [])
+  assert.deepEqual([fake.inputs['RTMP 1'].volumeDb, fake.inputs['RTMP 2'].volumeDb], [SILENT_DB, -12.5])
+  m.close()
+})
+
+test('a pass that has given up does not keep the stream mute on, and raises nothing outside Program', async () => {
+  const { m, fake, raised } = await mutedCut((req) => req === cursor)
+  await wait(900)
+  assert.equal(m.muteOn, false)
+  assert.deepEqual(raised, [])
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, SILENT_DB)
+  assert.match(m.faderNotice, /Could not check the faders/)
+  m.close()
+})
+
+test('mute off pressed while a failed pass waits raises nothing outside Program', async () => {
+  const { m, fake, raised } = await mutedCut(once(cursor))
+  await wait(60)
+  await m.setMute(false, 'manual')
+  await wait(400)
+  assert.deepEqual(raised, [])
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, SILENT_DB)
+  m.close()
+})
+
+test('mute off pressed while Program is not read goes as before, and the status box names the source', async () => {
+  const { m, fake } = await mutedCut((req, data) => req === cursor || (req === 'GetSceneItemList' && data.sceneName === 'Scene B'))
+  await wait(60)
+  await m.setMute(false, 'manual')
+  assert.equal(fake.inputs['RTMP 1'].volumeDb, -6)
+  assert.match(m.faderNotice, /before the program scene was read\. Check the level of RTMP 1/)
+  m.close()
+})
+
+test('a level write that its guard stops leaves a running undo alone', async () => {
+  const fake = new FakeObs()
+  fake.scenes['Scene C'] = [{ ...SRC('REC 1'), sceneItemId: 1 }]
+  fake.inputs['RTMP 1'] = INPUT(-10)
+  fake.inputs['RTMP 2'] = INPUT(-12)
+  fake.inputs['REC 1'] = INPUT(-6)
+  const { m } = makeManager(fake)
+  await m.connectNow()
+  const call = fake.call.bind(fake)
+  let releaseSilence, releaseRead, holdRead = false
+  fake.call = async (req, data) => {
+    if (req === 'SetInputVolume' && data.inputName === 'REC 1' && data.inputVolumeMul === 0 && !releaseSilence) {
+      await new Promise((r) => { releaseSilence = r })
+    }
+    if (req === 'GetSceneItemList' && data.sceneName === 'Scene C' && holdRead) {
+      holdRead = false
+      await new Promise((r) => { releaseRead = r })
+    }
+    return call(req, data)
+  }
+  fake.preview = 'Scene C'
+  fake.emit('CurrentPreviewSceneChanged', { sceneName: 'Scene C' })
+  await wait(30)
+  m.transitionTargetDB = -30
+  fake.program = 'Scene C'
+  fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene C' })
+  await wait(30)
+  const nudge = m.nudgeProgramLouder()
+  holdRead = true
+  fake.emit('SceneItemCreated', { sceneName: 'Scene C' })
+  await wait(10)
+  releaseSilence()
+  await wait(30)
+  releaseRead()
+  assert.match(await nudge, /nothing was written/)
+  await wait(100)
+  assert.equal(fake.inputs['REC 1'].volumeDb, -6)
+  m.close()
+})
+
+for (const [button, press] of [['louder', 'nudgePreviewLouder'], ['softer', 'nudgePreviewSofter']]) {
+  test(`preview ${button}, queued behind a lowering, leaves a source silenced meanwhile at -inf`, async () => {
+    const fake = new FakeObs()
+    fake.scenes['Scene C'] = [{ ...SRC('RTMP 2'), sceneItemId: 1 }]
+    fake.inputs['RTMP 1'] = INPUT(-10)
+    fake.inputs['RTMP 2'] = INPUT(-12)
+    const { m } = makeManager(fake)
+    await m.connectNow()
+    const call = fake.call.bind(fake)
+    let releaseRead, reads = 0
+    fake.call = async (req, data) => {
+      // The third read of the fader is the lowering's own, inside its queued job.
+      if (req === 'GetInputVolume' && data.inputName === 'RTMP 2' && ++reads === 3) await new Promise((r) => { releaseRead = r })
+      return call(req, data)
+    }
+    fake.preview = 'Scene C'
+    fake.emit('CurrentPreviewSceneChanged', { sceneName: 'Scene C' })
+    await wait(30)
+    const nudge = m[press]()
+    await wait(10)
+    releaseRead()
+    const result = await nudge
+    await wait(50)
+    assert.deepEqual([result.moved, result.stays], [false, undefined])
+    assert.equal(fake.inputs['RTMP 2'].volumeDb, SILENT_DB)
+    m.close()
+  })
+}
