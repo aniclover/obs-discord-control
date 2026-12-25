@@ -40,7 +40,7 @@ async function studio(t, { studioTransition = { ms: 300 }, latencyMs = 10 } = {}
     for (let done = 0; done < ms; done += 10) {
       for (let i = 0; i < 4; i++) await new Promise(setImmediate)
       look()
-      t.mock.timers.tick(10)
+      t.mock.timers.tick(Math.min(10, ms - done))
     }
     for (let i = 0; i < 4; i++) await new Promise(setImmediate)
     look()
@@ -206,5 +206,29 @@ for (const [kind, target] of [['refused', 'Scene B'], ['unanswered', 'Scene C']]
     await s.adv(2000)
     assert.equal(s.m.muteOn, false)
     assert.equal(s.m.muteSource, 'auto')
+  })
+}
+
+for (const after of [2, 10, 30, 60]) {
+  test(`Mute while OBS changes the picture, the connection drops ${after} ms later: still muted after the reconnect, one press lifts it`, async (t) => {
+    const s = await studio(t, { studioTransition: { ms: 1000 }, latencyMs: 40 })
+    await s.run(s.m.transition())
+    await s.adv(5200)
+    assert.equal(s.fake.program, 'Scene B')
+    s.m.toggleMute().catch(() => {})
+    await s.adv(after)
+    s.fake.emit('ConnectionClosed')
+    // What OBS tells while the bot is away is lost.
+    const { emit } = s.fake
+    s.fake.emit = () => true
+    await s.adv(2500)
+    s.fake.emit = emit
+    await s.run(s.m.connectNow())
+    for (let i = 0; i < 60; i++) {
+      await s.adv(1000)
+      assert.deepEqual([s.m.muteOn, s.m.muteSource, ...s.levels()], [true, 'manual', OFF, OFF])
+    }
+    assert.equal(s.m.muteUnconfirmed, false)
+    await s.unmute([OFF, TARGET])
   })
 }
