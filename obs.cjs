@@ -1143,8 +1143,9 @@ module.exports.ObsManager = class {
   }
 
   /**
-   * A "Preview dB" pick. Resolves to what it did, for the operator: {failed} when nothing changed, else {dB, moved},
-   * where `moved` says the fader took the level and otherwise only the transition target did.
+   * A "Preview dB" pick. Resolves to what it did, for the operator: {failed} when nothing changed, else
+   * {dB, moved, targetDB}: `moved` says the fader took the level and otherwise only the transition target did, and
+   * targetDB is the target this press set.
    */
   async setPreviewSourceVolume(dB) {
     if (!this.isConnected) return {failed: 'disconnected'}
@@ -1163,7 +1164,7 @@ module.exports.ObsManager = class {
       }
     }
     this.transitionTargetDB = dB;
-    return {dB, moved, reading: !source}
+    return {dB, moved, targetDB: dB, reading: !source}
   }
 
   #meterFor(name) {
@@ -1697,7 +1698,7 @@ module.exports.ObsManager = class {
       return {failed: isRefusal(err) ? 'refused' : 'unanswered', targetDB}
     }
     const noSource = !source && !this.#notRead.preview
-    return {dB: moved ? level : targetDB, moved, reading: !source && !noSource, noSource}
+    return {dB: moved ? level : targetDB, moved, targetDB, reading: !source && !noSource, noSource}
   }
 
   async #togglePlayPause(sourceName) {

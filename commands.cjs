@@ -244,6 +244,8 @@ module.exports.CommandManager = class {
   #replacing = false;
   #presses = 0;
   #lastPress = null; // {n, line, target?}: the newest press shown in the box
+  #editing = false; // an edit of the box is on its way to Discord
+  #editAgain = false; // and the box has changed since
   
   async #updateStatusTick() {
     if (this.#ready && this.message && this.message.editable) {
@@ -253,6 +255,12 @@ module.exports.CommandManager = class {
         return;
       }
   
+      // One edit at a time: the client sends queued edits one by one, so a run of presses would leave the box behind.
+      if (this.#editing) {
+        this.#editAgain = true;
+        return;
+      }
+      this.#editing = true;
       try {
         // await this.message.edit(msgTemplateFn(this.#timestamp(), this.obs))
         this.#updateEmbed();
@@ -260,6 +268,12 @@ module.exports.CommandManager = class {
       } catch(err) {
         console.log("Error when updating status: "+err)
         this.#replaceStatusBox();
+      } finally {
+        this.#editing = false;
+      }
+      if (this.#editAgain) {
+        this.#editAgain = false;
+        this.#updateStatusTick();
       }
     }
   }
@@ -354,8 +368,8 @@ module.exports.CommandManager = class {
    */
   async #select(interaction) {
     const pick = interaction.customId === 'selectPreviewDB'
-    const press = pick ? this.#startPress(interaction) : null
-    const result = pick ? this.obs.setPreviewSourceVolume(parseFloat(interaction.values[0])) : null
+    const done = pick
+      ? this.#previewLevel(this.#startPress(interaction), this.obs.setPreviewSourceVolume(parseFloat(interaction.values[0]))) : null
     if (!pick) console.log("Select menu id: "+interaction.customId+" value: "+interaction.values[0])
     try {
       // await interaction.reply({content: null, ephemeral: true});
@@ -363,7 +377,7 @@ module.exports.CommandManager = class {
     } catch (err) {
       // Expect an error because content is null, so do nothing
     }
-    if (pick) await this.#notify(interaction, (await this.#previewLevel(press, result))?.text)
+    if (pick) await this.#notify(interaction, (await done)?.text)
   }
 
   /** Show in the box what a preview level press did. Resolves to {result, text}. */
@@ -371,7 +385,7 @@ module.exports.CommandManager = class {
     const result = await pending
     if (!result) return null
     const text = describePreviewLevel(result, this.obs.muteOn)
-    this.#showPress(press, text, result.failed ? undefined : this.obs.transitionTargetDB)
+    this.#showPress(press, text, result.failed ? undefined : result.targetDB)
     return {result, text}
   }
 
@@ -614,11 +628,11 @@ module.exports.CommandManager = class {
             if (db_prev > 0) {
               interaction.reply("Requested target greater than 0 dB. Ignoring...");
             } else {
-              const press = this.#startPress(interaction)
-              // The write may take longer than Discord waits for a reply.
+              // Sent before Discord is answered: it is for the source in preview now. The write may take longer than
+              // Discord waits for a reply.
+              const done = this.#previewLevel(this.#startPress(interaction), this.obs.setPreviewSourceVolume(db_prev))
               await interaction.deferReply()
-              const done = await this.#previewLevel(press, this.obs.setPreviewSourceVolume(db_prev))
-              await interaction.editReply({content: done.text})
+              await interaction.editReply({content: (await done).text})
             }
             break;
           case "mute_preview": {

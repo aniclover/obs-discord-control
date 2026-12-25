@@ -206,3 +206,91 @@ test('#59 obs.defaultTargetDb is read from a YAML config; without it, or with a 
     m.close()
   }
 })
+
+const nap = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/** The "Last press" line at a fresh redraw. */
+async function lastPressNow(s) {
+  s.commands.priorityUpdate()
+  await nap(5)
+  return s.lastPress()
+}
+
+function silentSceneC(s) {
+  s.fake.scenes['Scene C'] = [SRC('REC 1')]
+  s.fake.inputs['REC 1'].volumeDb = -100
+}
+
+test('#59 the preview changes before Discord takes the pick: the line says the target was replaced', async (t) => {
+  const s = await studio(t)
+  silentSceneC(s)
+  const interaction = selectInteraction('selectPreviewDB', ['-12.5'])
+  interaction.deferUpdate = () => nap(60)
+  s.commands.interact(interaction)
+  await s.show('preview', 'Scene C')
+  await waitFor(() => interaction.of('followUp').length === 1, { message: 'the pick is answered' })
+  assert.match(await lastPressNow(s), /fades up to -12\.5 dB .*; since replaced, the target is now 0 dB$/)
+})
+
+test('#59 the preview changes while OBS answers a nudge: the line says the target was replaced', async (t) => {
+  const s = await studio(t, { previewDB: -12 })
+  silentSceneC(s)
+  const call = s.fake.call.bind(s.fake)
+  s.fake.call = async (req, data) => {
+    if (req === 'SetInputVolume') await nap(60)
+    return call(req, data)
+  }
+  s.commands.interact(buttonInteraction('prevSofter'))
+  await s.show('preview', 'Scene C')
+  await waitFor(() => s.lastPress(), { message: 'the nudge is shown' })
+  assert.match(await lastPressNow(s), /preview now at -12\.5 dB .*; since replaced, the target is now 0 dB$/)
+})
+
+test('#59 /obs preview_volume is for the source in preview at the press, whatever Discord does', async (t) => {
+  const s = await studio(t, { previewDB: -12 })
+  s.fake.scenes['Scene C'] = [SRC('REC 1')]
+  s.fake.inputs['REC 1'].volumeDb = -6
+  const interaction = slashInteraction('preview_volume', { db: -20 })
+  interaction.deferReply = () => nap(60).then(() => { throw new Error('synthetic: unknown interaction') })
+  s.commands.interact(interaction)
+  await s.show('preview', 'Scene C')
+  await nap(80)
+  assert.deepEqual(s.writes(), [{ inputName: 'RTMP 2', inputVolumeDb: -20 }])
+})
+
+test('#59 a run of nudges does not queue box edits, and the box ends on the last one', async (t) => {
+  const s = await studio(t)
+  await nap(1100) // the redraws of the setup
+  const message = s.channel.lastMessage
+  const edit = message.edit.bind(message)
+  let out = 0
+  let most = 0
+  message.edit = async (payload) => {
+    const shown = structuredClone(payload.embeds[0].data)
+    most = Math.max(most, ++out)
+    await nap(50)
+    out--
+    return edit({ embeds: [{ data: shown }] })
+  }
+  for (let n = 0; n < 20; n++) {
+    s.commands.interact(buttonInteraction('prevSofter'))
+    await nap(5)
+  }
+  await waitFor(() => /fades up to -10 dB/.test(s.lastPress() ?? ''), { message: 'the last nudge is shown' })
+  assert.equal(most, 1)
+})
+
+test('#59 a transition leaves the default target for the next one, and still fades up to the picked level', async (t) => {
+  const s = await studio(t, { config: { 'obs:defaultTargetDb': -12.5 } })
+  s.m.transitionCrossfadeDurationSecs = 0.3
+  s.m.transitionVisualDelaySecs = 0.01
+  await s.pick(-20)
+  const { failure } = await s.m.transition()
+  await waitFor(() => s.fake.program === 'Scene B', { message: 'the switch' })
+  await s.show('program', 'Scene B')
+  await s.show('preview', 'Scene A') // OBS swaps the scenes while the audio still fades
+  assert.equal(await failure, null)
+  assert.equal(s.m.transitionTargetDB, -12.5)
+  assert.equal(s.fake.inputs['RTMP 2'].volumeDb, -20)
+  assert.equal(s.fake.inputs['RTMP 1'].volumeDb, -100)
+})
