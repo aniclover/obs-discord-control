@@ -57,7 +57,9 @@ async function run(seed) {
       // both scenes it goes to the target, which may be downwards.
       const fade = pair && !inScene(pair.to).includes(name) && inScene(pair.from)[0] === name
       const toTarget = pair && inScene(pair.from)[0] === name && inScene(pair.to)[0] === name && dB >= TARGET
-      if (down && inScene(fake.program).includes(name) && !fade && !toTarget) {
+      // A stopped Transition puts back the level of the press (#30), also of a source that both scenes show.
+      const putBack = pair && dB >= pair.levels[name]
+      if (down && inScene(fake.program).includes(name) && !fade && !toTarget && !putBack) {
         lowered.push(`${name} to ${dB} with ${fake.program} on program after ${story.join(', ')}`)
       }
     }
@@ -108,7 +110,7 @@ async function run(seed) {
       } else {
         m.transitionTargetDB = TARGET
         story.push('transition')
-        pair = { from: fake.program, to: fake.preview }
+        pair = { from: fake.program, to: fake.preview, levels: Object.fromEntries(names.map((name) => [name, fake.inputs[name].volumeDb])) }
         const result = await m.transition()
         if (result && !result.ignored) await result.failure
         pair = null
