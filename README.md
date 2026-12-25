@@ -5,6 +5,10 @@ Discord bot for controlling OBS hubs for multi-performer festivals
 
 Copy `config.yaml.template` to `config.yaml` and fill it in. `config.yaml` holds the Discord token and is never committed.
 
+## RTMP All
+
+The `RTMP All` scene carries the audio meters and audio path of the media sources. The bot keeps the items of the program and preview sources switched on there and all others off. After a scene change it reads the item list, sets every item (also one added since it connected, and every item of a source), then reads the list back once and corrects a difference. While the program or preview scene cannot be read, it switches nothing off. A failed request does not stop the others; the sync is tried again 3 times, 2 s apart, and then logged with the source's name. There is no polling: a change made by hand in `RTMP All` is corrected at the next scene change.
+
 ## Preview dB
 
 The "Preview dB" menu, `/obs preview_volume` and the preview volume buttons set the level of the preview source. A source whose fader is at -inf stays there, so nothing is heard early: only the transition target changes, and the transition fades it up to that level. Each press is shown in the status box's `Last press` line. A menu pick is also answered privately; a volume button only when it could not do what was asked, or while mute is on.

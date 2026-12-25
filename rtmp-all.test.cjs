@@ -92,22 +92,249 @@ test('#61 every item of a source is switched, not only the last', async (t) => {
   assert.deepEqual(on(s, 'REC 1'), [false, false])
 })
 
-test('#61 a scene change reads the item list once and no level of an "RTMP All" source', async (t) => {
+test('#61 one scene change reads the item list at the start and reads it back once; then nothing', async (t) => {
   const s = await studio(t)
   const from = s.fake.log.length
   s.show('preview', 'Scene C')
   await s.idle()
   const since = s.fake.log.slice(from)
-  assert.equal(since.filter(([r, d]) => r === 'GetSceneItemList' && d.sceneName === 'RTMP All').length, 1)
+  assert.equal(since.filter(([r, d]) => r === 'GetSceneItemList' && d.sceneName === 'RTMP All').length, 2)
   assert.deepEqual(since.filter(([r]) => r === 'GetInputVolume').map(([, d]) => d.inputName), ['REC 1'])
+  assert.equal(s.writes(from).length, 3, 'one per item')
+  const count = s.fake.log.length
+  await sleep(500)
+  assert.equal(s.fake.log.length, count)
 })
 
-test('#61 when the item list cannot be read, nothing is switched', async (t) => {
+test('#61 when the item list cannot be read, nothing is switched, and it is tried four times in all', async (t) => {
   const s = await studio(t)
+  let reads = 0
   s.setHook((req, data, call) => req === 'GetSceneItemList' && data.sceneName === 'RTMP All'
-    ? Promise.reject(Object.assign(new Error('500 synthetic'), { code: 500 })) : call(req, data))
+    ? (reads++, Promise.reject(Object.assign(new Error('500 synthetic'), { code: 500 }))) : call(req, data))
   const from = s.fake.log.length
   s.show('preview', 'Scene C')
   await s.idle()
   assert.deepEqual(s.writes(from), [])
+  assert.equal(reads, 4)
+  assert.ok(s.logs.some((l) => /RTMP All: gave up/.test(l)), s.logs.join('\n'))
+})
+
+test('#61 a reconnect switches no program item off, not even for a moment', async (t) => {
+  const s = await studio(t)
+  s.fake.emit('ConnectionClosed')
+  const from = s.fake.log.length
+  await s.m.connectNow()
+  await s.idle()
+  const program = s.item('RTMP 1').sceneItemId
+  assert.deepEqual(s.writes(from).filter((w) => w.sceneItemId === program && !w.sceneItemEnabled), [])
+  assert.deepEqual(s.states(), PROGRAM_A_PREVIEW_B)
+})
+
+/** Holds every "RTMP All" write until release(order) lets them through, one by one. */
+function holdWrites(s) {
+  const held = []
+  s.setHook((req, data, call) => req !== 'SetSceneItemEnabled' ? call(req, data)
+    : new Promise((resolve, reject) => held.push(() => call(req, data).then(resolve, reject))))
+  return async (order) => {
+    while (held.length > 0) {
+      await (order === 'oldest first' ? held.shift() : held.pop())()
+      await sleep(10)
+    }
+  }
+}
+
+for (const order of ['oldest first', 'newest first']) {
+  test(`#61 two overlapping runs with delayed answers, ${order}, end with the right items on`, async (t) => {
+    const s = await studio(t)
+    const release = holdWrites(s)
+    s.show('preview', 'Scene C')
+    await s.idle()
+    s.show('preview', 'Scene B')
+    await s.idle()
+    s.show('preview', 'Scene C')
+    await s.idle()
+    await release(order)
+    await s.idle()
+    await release(order)
+    assert.deepEqual(s.states(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': true })
+  })
+}
+
+test('#61 a run that is overtaken never switches off the source that has come on program', async (t) => {
+  const s = await studio(t)
+  s.item('REC 1').sceneItemEnabled = true // by hand, so a run from the old lists would write it off
+  const release = holdWrites(s)
+  s.show('preview', 'Scene B')
+  await s.idle()
+  const from = s.fake.log.length
+  s.show('program', 'Scene C')
+  await s.idle()
+  await release('oldest first')
+  await s.idle()
+  await release('oldest first')
+  const off = s.writes(from).filter((w) => !w.sceneItemEnabled).map((w) => w.sceneItemId)
+  assert.ok(!off.includes(s.item('REC 1').sceneItemId), 'REC 1 was not switched off')
+  assert.deepEqual(s.states(), { 'RTMP 1': false, 'RTMP 2': true, 'REC 1': true })
+})
+
+for (const [how, answer] of [
+  ['a refused', () => Promise.reject(Object.assign(new Error('500 synthetic'), { code: 500 }))],
+  ['a timed-out', () => new Promise(() => {})],
+]) {
+  test(`#61 ${how} request for one item: the others are set, and the item is right after the retry`, async (t) => {
+    const s = await studio(t, { requestTimeoutMs: 50, rtmpRetryMs: 500 })
+    let failed = false
+    s.setHook((req, data, call) => {
+      if (failed || !s.isWrite(req, data, 'RTMP 1')) return call(req, data)
+      failed = true
+      return answer()
+    })
+    s.item('RTMP 1').sceneItemEnabled = false
+    s.show('preview', 'Scene C')
+    await sleep(250) // the retry is still to come
+    assert.deepEqual(s.states(), { 'RTMP 1': false, 'RTMP 2': false, 'REC 1': true })
+    await sleep(600)
+    assert.deepEqual(s.states(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': true })
+  })
+}
+
+test('#61 an item that keeps failing is tried four times in all, then logged with its name', async (t) => {
+  const s = await studio(t)
+  s.setHook((req, data, call) => s.isWrite(req, data, 'REC 1')
+    ? (s.fake.log.push([req, data]), Promise.reject(Object.assign(new Error('500 synthetic'), { code: 500 })))
+    : call(req, data))
+  const from = s.fake.log.length
+  s.show('preview', 'Scene C')
+  await s.idle()
+  assert.equal(s.writes(from).filter((w) => w.sceneItemId === s.item('REC 1').sceneItemId).length, 4)
+  assert.ok(s.logs.some((l) => /RTMP All: gave up.*REC 1/.test(l)), s.logs.join('\n'))
+})
+
+test('#61 a scene change while one side is being read ends right', async (t) => {
+  const s = await studio(t)
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  s.setHook(async (req, data, call) => {
+    if (req === 'GetSceneItemList' && data.sceneName === 'Scene B') await gate
+    return call(req, data)
+  })
+  s.show('preview', 'Scene B')
+  s.show('program', 'Scene C')
+  await s.idle()
+  release()
+  await s.idle()
+  assert.deepEqual(s.states(), { 'RTMP 1': false, 'RTMP 2': true, 'REC 1': true })
+})
+
+test('#61 while one side cannot be read, the other side is switched on and nothing is switched off', async (t) => {
+  const s = await studio(t)
+  s.setHook((req, data, call) => req === 'GetSceneItemList' && data.sceneName === 'Scene B'
+    ? Promise.reject(Object.assign(new Error('500 synthetic'), { code: 500 })) : call(req, data))
+  s.show('preview', 'Scene B')
+  await s.idle()
+  s.show('program', 'Scene C')
+  await s.idle()
+  assert.deepEqual(s.states(), { 'RTMP 1': true, 'RTMP 2': true, 'REC 1': true })
+})
+
+test('#61 a lost connection during a run starts nothing on the old connection; the next one ends right', async (t) => {
+  const s = await studio(t)
+  const release = holdWrites(s)
+  s.show('preview', 'Scene C')
+  await s.idle()
+  s.fake.emit('ConnectionClosed')
+  const from = s.fake.log.length
+  s.setHook(null)
+  await release('oldest first') // the answers of the old connection arrive now
+  await sleep(100)
+  assert.equal(s.writes(from).length, 1, 'only the request that was already out')
+  await s.m.connectNow()
+  await s.idle()
+  assert.deepEqual(s.states(), { 'RTMP 1': true, 'RTMP 2': false, 'REC 1': true })
+})
+
+for (const [how, stop] of [
+  ['close()', (s) => s.m.close()],
+  ['a lost connection', (s) => s.fake.emit('ConnectionClosed')],
+]) {
+  test(`#61 ${how} cancels a pending retry, so a later restore stays`, async (t) => {
+    const s = await studio(t, { rtmpRetryMs: 200 })
+    let tries = 0
+    s.setHook((req, data, call) => {
+      if (!s.isWrite(req, data, 'REC 1')) return call(req, data)
+      tries++
+      return Promise.reject(Object.assign(new Error('500 synthetic'), { code: 500 }))
+    })
+    s.show('preview', 'Scene C')
+    await sleep(80)
+    assert.equal(tries, 1)
+    stop(s)
+    const from = s.fake.log.length
+    s.item('RTMP 2').sceneItemEnabled = true // a restore
+    await sleep(600)
+    assert.equal(s.writes(from).length, 0)
+    assert.equal(tries, 1)
+    assert.equal(s.item('RTMP 2').sceneItemEnabled, true)
+  })
+}
+
+test('#61 close() during a run sends no further request', async (t) => {
+  const s = await studio(t)
+  const release = holdWrites(s)
+  s.show('preview', 'Scene C')
+  await s.idle()
+  s.m.close()
+  const from = s.fake.log.length
+  await release('oldest first')
+  await sleep(100)
+  assert.equal(s.writes(from).length, 1, 'only the request that was already out')
+})
+
+test('#61 an item switched on by hand outside program and preview is off after the next scene change', async (t) => {
+  const s = await studio(t)
+  s.item('REC 1').sceneItemEnabled = true
+  s.show('preview', 'Scene B')
+  await s.idle()
+  assert.deepEqual(s.states(), PROGRAM_A_PREVIEW_B)
+})
+
+test('#61 an item switched on during the run is found by the read-back', async (t) => {
+  const s = await studio(t)
+  let done = false
+  s.setHook(async (req, data, call) => {
+    const answer = await call(req, data)
+    if (!done && s.isWrite(req, data, 'REC 1')) {
+      done = true
+      s.item('REC 1').sceneItemEnabled = true // another client, right after the bot's write
+    }
+    return answer
+  })
+  s.show('preview', 'Scene B')
+  await s.idle()
+  assert.deepEqual(s.states(), PROGRAM_A_PREVIEW_B)
+})
+
+test('#61 a renamed source in program keeps its item on', async (t) => {
+  const s = await studio(t)
+  for (const scene of ['RTMP All', 'Scene A']) s.fake.scenes[scene].find((i) => i.sourceName === 'RTMP 1').sourceName = 'Camera'
+  s.fake.inputs.Camera = s.fake.inputs['RTMP 1']
+  delete s.fake.inputs['RTMP 1']
+  s.fake.emit('InputNameChanged', { oldInputName: 'RTMP 1', inputName: 'Camera' })
+  s.show('preview', 'Scene C')
+  await s.idle()
+  assert.deepEqual(s.states(), { Camera: true, 'RTMP 2': false, 'REC 1': true })
+})
+
+// Point 4 of #61: what happens today, not a ruling.
+test('#61 today: a hidden media item in preview keeps its source on in "RTMP All" and takes Preview dB', async (t) => {
+  const s = await studio(t)
+  s.fake.scenes.Hidden = [{ ...SRC('REC 1'), sceneItemEnabled: false }, { ...SRC('RTMP 2'), sceneItemId: 2 }]
+  s.show('preview', 'Hidden')
+  await s.idle()
+  assert.deepEqual(s.states(), { 'RTMP 1': true, 'RTMP 2': true, 'REC 1': true })
+  assert.equal(s.m.previewSources[0].sourceName, 'REC 1')
+  const from = s.fake.log.length
+  await s.m.setPreviewSourceVolume(-12.5)
+  assert.deepEqual(s.fake.log.slice(from).filter(([r]) => r === 'SetInputVolume').map(([, d]) => d),
+    [{ inputName: 'REC 1', inputVolumeDb: -12.5 }])
 })

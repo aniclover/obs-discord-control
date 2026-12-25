@@ -22,6 +22,10 @@ const PEAK_HOLD_MS = 10000
 // A source no event has listed for this long has no level.
 const METER_GRACE_MS = 1000
 
+// A sync of "RTMP All" with a failed request is tried again this many times, this far apart.
+const RTMP_RETRIES = 3
+const RTMP_RETRY_MS = 2000
+
 // Who holds the blur, and with it what the picture should be. 'auto': the copyright watch. 'button': on until the
 // button turns it off. 'off': off for this warning. 'command-on' and 'command-off' (/obs blur): warnings are
 // ignored until /obs blur state:auto.
@@ -194,6 +198,9 @@ module.exports.ObsManager = class {
   #meter = null
   // Set by the connect setup. A manager that never ran it (the blur and cover hub checks) writes no "RTMP All" item.
   #managesRtmpAll = false
+  // One sync at a time, per connection. changes counts the requests; pause ends the wait for a retry.
+  #rtmp = {changes: 0, running: false, pause: null}
+  #rtmpRetryMs = RTMP_RETRY_MS
 
   // Blur: one switch for the program picture. blurOn is the committed state; blurSource is one of BLUR_HOLDERS.
   blurOn = false
@@ -1903,11 +1910,12 @@ module.exports.ObsManager = class {
   /**
    * @param nconf
    * @param {Function} priorityUpdateFunc
-   * @param {{reconnectIntervalMs?: number, requestTimeoutMs?: number, client?: object, autoConnect?: boolean}} [options] test seams; defaults match production
+   * @param {{reconnectIntervalMs?: number, requestTimeoutMs?: number, rtmpRetryMs?: number, client?: object, autoConnect?: boolean}} [options] test seams; defaults match production
    */
   constructor(nconf, priorityUpdateFunc, options = {}) {
     this.#reconnectIntervalMs = options.reconnectIntervalMs ?? RECONNECT_INTERVAL_MS
     this.#requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
+    this.#rtmpRetryMs = options.rtmpRetryMs ?? RTMP_RETRY_MS
     // options.client / options.autoConnect exist so tests can inject a fake OBS client
     if (options.client) this.obs = options.client
     this.#blurStateFile = nconf.get('blur_state_file') || 'blur-state.json'
@@ -1979,6 +1987,7 @@ module.exports.ObsManager = class {
         if (sceneName === this.programSceneName) await this.#updateProgramScene(sceneName)
         if (sceneName === this.previewSceneName) await this.#rereadSide('preview')
         await this.#settleFaders()
+        if (sceneName === this.programSceneName || sceneName === this.previewSceneName) this.#requestRtmpSync()
       } catch (err) {
         console.log('Could not read the edited scene: '+err)
       }
@@ -2153,7 +2162,7 @@ module.exports.ObsManager = class {
     this.programSceneIndex = this.#findSceneIndex(name)
 
     if (await this.#readSources('program', name)) {
-      this.#logFailure(this.#syncRtmpAll());
+      this.#requestRtmpSync()
       try {
         await this.#applyMuteAuto()
       } catch (err) {
@@ -2179,23 +2188,83 @@ module.exports.ObsManager = class {
     }
     // Muted: what is now in preview is held too.
     await this.#settleFaders()
-    this.#logFailure(this.#syncRtmpAll());
+    this.#requestRtmpSync()
   }
 
-  async #syncRtmpAll() {
-    // With a side not read its list is empty, which would switch its item off for a moment.
+  /** A scene's sources changed: sync "RTMP All" now, or once more after the request that is out. */
+  #requestRtmpSync() {
+    const sync = this.#rtmp
+    sync.changes++
+    sync.pause?.abort()
+    if (!sync.running) this.#runRtmpSync(sync).catch((err) => console.log('RTMP All sync failed: '+err))
+  }
+
+  async #runRtmpSync(sync) {
+    const connection = this.#connection.signal
+    const over = () => connection.aborted || this.#closed
+    sync.running = true
+    try {
+      let change, failures
+      while (!over()) {
+        if (change !== sync.changes) failures = 0
+        change = sync.changes
+        const superseded = () => over() || change !== sync.changes
+        const failed = await this.#syncRtmpAll(superseded)
+        if (superseded()) continue
+        if (failed.length === 0) return
+        if (++failures > RTMP_RETRIES) {
+          console.log(`RTMP All: gave up after ${failures} tries: ${failed.join(', ')}`)
+          return
+        }
+        sync.pause = new AbortController()
+        await sleep(this.#rtmpRetryMs, AbortSignal.any([connection, sync.pause.signal]))
+      }
+    } finally {
+      sync.running = false
+    }
+  }
+
+  /**
+   * One run: switch on the items of the program and preview sources, then the others off, then read the items back
+   * and correct a difference. Stops before the next request once superseded. Returns what failed, by name.
+   */
+  async #syncRtmpAll(superseded) {
+    if (!this.#managesRtmpAll) return []
+    // A side that is not read has an empty list: its items must not be switched off for that.
     const unread = () => this.#notRead.program || this.#notRead.preview
-    if (!this.#managesRtmpAll || unread()) return
+    const current = () => new Set([...this.programSources, ...this.previewSources].map((s) => s.sourceName))
+    const wanted = current()
+    if (unread() && wanted.size === 0) return []
 
-    const items = await this.#listRtmpAllItems()
-    // A scene may have changed while OBS answered: the read that follows it syncs again.
-    if (unread()) return
+    const failed = []
+    const write = async (items, on) => {
+      for (const {sourceName, sceneItemId} of items) {
+        if (superseded()) return
+        // Looked at again before each switch off: a source may have come on program since the run started.
+        if (!on && (unread() || current().has(sourceName))) continue
+        try {
+          await this.#call('SetSceneItemEnabled', {sceneName: RTMP_ALL_SCENE, sceneItemId, sceneItemEnabled: on})
+        } catch (err) {
+          console.log(`RTMP All: could not switch ${sourceName} ${on ? 'on' : 'off'}: ${err}`)
+          failed.push(sourceName)
+        }
+      }
+    }
+    try {
+      const items = await this.#listRtmpAllItems()
+      await write(items.filter((i) => wanted.has(i.sourceName)), true)
+      await write(items.filter((i) => !wanted.has(i.sourceName)), false)
+      if (failed.length > 0 || superseded() || unread()) return failed
 
-    const wanted = new Set([...this.programSources, ...this.previewSources].map((s) => s.sourceName))
-    const set = (item, sceneItemEnabled) =>
-      this.#call('SetSceneItemEnabled', {sceneName: RTMP_ALL_SCENE, sceneItemId: item.sceneItemId, sceneItemEnabled})
-    for (const item of items.filter((i) => wanted.has(i.sourceName))) await set(item, true)
-    for (const item of items.filter((i) => !wanted.has(i.sourceName))) await set(item, false)
+      const after = await this.#listRtmpAllItems()
+      const now = current()
+      await write(after.filter((i) => !i.sceneItemEnabled && now.has(i.sourceName)), true)
+      await write(after.filter((i) => i.sceneItemEnabled && !now.has(i.sourceName)), false)
+    } catch (err) {
+      console.log('RTMP All: could not read the items: '+err)
+      failed.push('the item list')
+    }
+    return failed
   }
 
   async #fetchSources(sceneName) {
@@ -2270,11 +2339,6 @@ module.exports.ObsManager = class {
     try {
       this.scenes = await this.fetchSceneList();
       this.#managesRtmpAll = this.scenes.some((scene) => scene.sceneName === RTMP_ALL_SCENE)
-      if (this.#managesRtmpAll) {
-        for (const item of await this.#listRtmpAllItems()) {
-          await this.#call('SetSceneItemEnabled', {sceneName: RTMP_ALL_SCENE, sceneItemId: item.sceneItemId, sceneItemEnabled: false});
-        }
-      }
       await this.#readScene('program', (name) => this.#updateProgramScene(name))
       try {
         await this.#readScene('preview', (name) => this.#updatePreviewScene(name))
@@ -2313,6 +2377,7 @@ module.exports.ObsManager = class {
     clearInterval(this.#reconnectInterval)
     clearTimeout(this.#priorityUpdateTimeout)
     clearTimeout(this.#retryTimer)
+    this.#rtmp.pause?.abort()
     this.#initOBS()
   }
 
@@ -2322,6 +2387,9 @@ module.exports.ObsManager = class {
     this.#connection = new AbortController()
     this.#mediaStates.clear()
     this.#meter = null
+    // The run on this connection ends by itself; a pending retry ends with the connection's signal.
+    this.#rtmp = {changes: 0, running: false, pause: null}
+    this.#managesRtmpAll = false
     this.#ttStatus = null
     this.#ttReading = false
     // Nothing held is known to be silent until it has been read on the next connection.

@@ -104,12 +104,12 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       assert.equal(manager.transitionTargetDB, -12)
     })
 
-    it('hides all RTMP All items on connect, then enables only those in program/preview', async () => {
+    it('has only the RTMP All items of program and preview on after connect', async () => {
       newManager()
       await connected()
       const rtmp = fake.obs.scenes['RTMP All']
       const enabled = () => Object.fromEntries(rtmp.map((i) => [i.sourceName, i.sceneItemEnabled]))
-      // Wait for the end state (the hide pass, then the program and preview syncs), not for a request count
+      // Wait for the end state (the syncs that follow the program and preview reads), not for a request count
       await waitFor(() => {
         const e = enabled()
         return e['RTMP 1'] && e['RTMP 2'] && !e['REC 1']
@@ -118,8 +118,6 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
 
       assert.deepEqual(enabled(), { 'RTMP 1': true, 'RTMP 2': true, 'REC 1': false })
       assert.ok(fake.requestsOf('SetSceneItemEnabled').every((r) => r.requestData.sceneName === 'RTMP All'))
-      // The hide pass came first: the first three writes disable every item
-      assert.deepEqual(fake.requestsOf('SetSceneItemEnabled').slice(0, 3).map((r) => r.requestData.sceneItemEnabled), [false, false, false])
     })
 
     it('turns every Blur filter off on connect and records that in the blur state file', async () => {
