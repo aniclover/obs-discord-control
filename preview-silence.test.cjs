@@ -495,3 +495,46 @@ test('#62 the preview mute button leaves a source in Program alone and tells the
   assert.match(press.of('followUp')[0].args[0].content, /Left alone, also in Program: RTMP 1/)
   assert.equal(press.of('followUp')[0].args[0].ephemeral, true)
 })
+
+test('#62 a level a person sets after the silence is not undone to the older one', async (t) => {
+  const s = await studio(t)
+  s.show('preview', 'Scene C')
+  await s.idle()
+  s.fake.inputs['REC 1'].volumeDb = -20
+  let release, seen = false
+  const gate = new Promise((resolve) => { release = resolve })
+  s.setHook(async (req, data, call) => {
+    if (seen || !volumeWrite('REC 1')(req, data)) return call(req, data)
+    seen = true
+    const answer = await call(req, data) // OBS has done it; the answer is still to come
+    await gate
+    return answer
+  })
+  s.show('preview', 'Scene B')
+  await waitFor(() => seen)
+  s.fake.inputs['REC 1'].volumeDb = -2
+  s.fake.emit('InputVolumeChanged', { inputName: 'REC 1', inputVolumeDb: -2 })
+  s.show('program', 'Scene C')
+  await s.idle()
+  release()
+  await s.idle()
+  assert.equal(s.fake.inputs['REC 1'].volumeDb, -2)
+})
+
+test('#62 Transition while the raise after a cut is unanswered never takes the source on air down', async (t) => {
+  const s = await studio(t)
+  s.show('preview', 'Shared')
+  await s.idle()
+  const raise = holdFirst(s, volumeWrite('RTMP 2'))
+  s.show('program', 'Scene B')
+  await waitFor(raise.held)
+  s.m.transitionCrossfadeDurationSecs = 0.2
+  s.m.transitionVisualDelaySecs = 0.05
+  const from = s.fake.log.length
+  const { failure } = await s.m.transition()
+  await sleep(150)
+  raise.release()
+  await failure
+  await s.idle()
+  assert.deepEqual(s.writes(from).filter((w) => w.inputName === 'RTMP 2' && !(w.inputVolumeDb >= TARGET)), [])
+})

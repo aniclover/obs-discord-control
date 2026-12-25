@@ -612,9 +612,10 @@ module.exports.ObsManager = class {
     return fader.moved ? fader.at : SILENT_DB
   }
 
-  /** The level the source should play at without mute. */
+  /** The level the source should play at without mute. A write still out counts: the source's level is older. */
   #baseOf(source) {
-    return this.#faders.get(source.sourceName)?.base ?? source.dB
+    const name = source.sourceName
+    return this.#faders.get(name)?.base ?? this.#raising.get(name) ?? (this.#silencing.has(name) ? SILENT_DB : source.dB)
   }
 
   /** True while the faders are not known to be what the flag says. */
@@ -2217,7 +2218,11 @@ module.exports.ObsManager = class {
     this.obs.on('InputVolumeMeters', ({inputs}) => { this.#onMeters(inputs) })
     this.obs.on('InputVolumeChanged', (data) => {
       this.#noteDuringRead(data.inputName, {dB: data.inputVolumeDb})
-      if (data.inputVolumeDb > SILENT_DB) this.#silenced.delete(data.inputName)
+      if (data.inputVolumeDb > SILENT_DB) {
+        this.#silenced.delete(data.inputName)
+        // Raised since the silence, by a person: that level wins over the one from before it.
+        this.#lowering.delete(data.inputName)
+      }
       // A held fader that moved with nothing of ours on the way: look at it now, not at the next retry.
       const fader = this.#faders.get(data.inputName)
       if (fader && !sameLevel(data.inputVolumeDb, fader.at) && !sameLevel(data.inputVolumeDb, fader.sent)) {
