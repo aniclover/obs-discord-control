@@ -213,7 +213,10 @@ module.exports.ObsManager = class {
   // The fader pass a scene change asks for. changes tells an older pass from a newer one; raise holds the target
   // for a program source that nothing else brought up.
   // raiseOnly: after a stopped transition, the source of a third scene is brought up and nothing is lowered.
-  #scenePass = {changes: 0, pending: false, raise: null, raiseOnly: false, tries: 0}
+  // waiting: a try has failed, and the next is not due yet.
+  #scenePass = {changes: 0, pending: false, raise: null, raiseOnly: false, tries: 0, waiting: false}
+  #passing = null // the run of the pass under way: {again, done}
+  #touched = new Map() // input name -> levels asked for or heard of, to tell a read that is out of date
   faderNotice = null // what the last pass could not do, for the status box
   // A pass's silence that is not yet known to have missed Program: source name -> {from, sent}.
   #lowering = new Map()
@@ -617,7 +620,8 @@ module.exports.ObsManager = class {
   /** The level the source should play at without mute. A write still out counts: the source's level is older. */
   #baseOf(source) {
     const name = source.sourceName
-    return this.#faders.get(name)?.base ?? this.#raising.get(name) ?? (this.#silencing.has(name) ? SILENT_DB : source.dB)
+    const current = [...this.programSources, ...this.previewSources].find((s) => s.sourceName === name) ?? source
+    return this.#faders.get(name)?.base ?? this.#raising.get(name) ?? (this.#silencing.has(name) ? SILENT_DB : current.dB)
   }
 
   /** True while the faders are not known to be what the flag says. */
@@ -753,10 +757,18 @@ module.exports.ObsManager = class {
     fader.unread = false
   }
 
-  /** Write a held fader to what it should be. Throws if it is not known to be there. */
-  async #bring(source, fader) {
+  /**
+   * Write a held fader to what it should be. Throws if it is not known to be there. `base`: a new base level, taken
+   * only once OBS has the fader where it then belongs. While muted it does not decide what goes out, and is kept
+   * for mute off at once.
+   */
+  async #bring(source, fader, base = fader.base) {
     const name = source.sourceName
-    const wanted = this.#wanted(fader)
+    const before = fader.base
+    if (this.muteOn) fader.base = base
+    // Unless a person has moved the fader meanwhile.
+    const confirmed = () => { if (fader.base === before) fader.base = base }
+    const wanted = this.#wanted({...fader, base})
     if (fader.sent !== undefined || !sameLevel(fader.at, wanted)) {
       fader.sent = wanted
       this.#saveMuteState()
@@ -764,6 +776,7 @@ module.exports.ObsManager = class {
         // Not written: the mute came on. Its own settle takes it from here.
         if (!await this.#writeFader(name, wanted)) {
           fader.sent = undefined
+          confirmed()
           return
         }
         fader.at = wanted
@@ -778,6 +791,7 @@ module.exports.ObsManager = class {
         }
       }
     }
+    confirmed()
     source.dB = fader.at
     // Where it should be and nothing to hide: the fader speaks for itself again. Not while a silence without an
     // answer may still land on it.
@@ -787,38 +801,54 @@ module.exports.ObsManager = class {
 
   /**
    * Set the base level of a source, for a press or (`transition`) a transition step. While the mute is on a held
-   * source takes the level when the mute lets go. Resolves to the level the fader is at. `still` is asked right
-   * before the write: resolves to null, with nothing changed, if it says no.
+   * source takes the level when the mute lets go. Resolves to the level the fader is at. No level changes here before
+   * OBS has confirmed it.
+   *
+   * `still`, required: asked at the moment of sending, after every wait, whether the write is still the right one.
+   * If not, resolves to null with nothing written. `dB` may be a function of the level confirmed by then. `own`: the
+   * bot's upkeep, not a newer wish for this level. `lowers`: a pass's silence, which can be undone.
    */
-  #setLevel(source, dB, {transition = false, stillLower = null, still = null} = {}) {
+  #setLevel(source, dB, still, {transition = false, lowers = false, own = false} = {}) {
     const name = source.sourceName
+    if (typeof still !== 'function') throw new TypeError(`A level write for ${name} states no guard`)
     const connection = this.#connection.signal
     // A newer level wins over the one a pass's silence would be undone to.
-    if (!stillLower) this.#lowering.delete(name)
+    if (!own) {
+      this.#touch(name)
+      this.#lowering.delete(name)
+      this.#restoring.delete(name)
+    }
     // A silence never waits. The job below follows it up once the older one has ended. A pass's silence does: it
     // is decided again when it is sent.
-    if (!stillLower && dB <= SILENT_DB && this.#raising.has(name) && !this.#silencing.has(name)) {
+    if (!lowers && dB <= SILENT_DB && this.#raising.has(name) && !this.#silencing.has(name) && still()) {
       this.#track(name, this.#writeFader(name, SILENT_DB)).catch((err) => console.log(`Could not silence ${name}: ${err}`))
     }
     return this.#queue(name, async () => {
       connection.throwIfAborted()
       const fader = this.#faders.get(name) ?? (this.#holds(name) ? await this.#adopt(source) : null)
+      const from = lowers ? fader ? fader.base : await this.#readFader(name) : undefined
+      // No await from here to the write.
+      const current = [...this.programSources, ...this.previewSources].find((s) => s.sourceName === name) ?? source
+      const level = typeof dB === 'function' ? dB(fader ? fader.base : current.dB) : dB
       // Over a transition's own levels, a person's move wins.
-      if (transition && dB > SILENT_DB && (this.#transitionKept.has(name) || fader?.moved)) return fader?.at ?? source.dB
-      if (still && !still()) return null
+      if (transition && level > SILENT_DB && (this.#transitionKept.has(name) || fader?.moved)) return fader?.at ?? source.dB
+      if (!still()) return null
       let lowering = null
-      if (stillLower) {
-        const from = fader ? fader.base : await this.#readFader(name)
-        // No await from here to the write.
-        if (from <= SILENT_DB || !stillLower()) return null
+      if (lowers) {
+        if (from <= SILENT_DB) return null
         lowering = {from, sent: false}
         this.#lowering.set(name, lowering)
       }
       try {
-        if (!fader) return await this.#writeFader(name, dB) ? dB : source.dB
-        if (dB <= SILENT_DB) fader.moved = false
-        fader.base = dB
-        await this.#bring(source, fader)
+        if (!fader) {
+          if (!await this.#writeFader(name, level)) return source.dB
+          for (const s of [source, ...this.programSources, ...this.previewSources]) {
+            if (s.sourceName === name) s.dB = level
+          }
+          return level
+        }
+        if (level <= SILENT_DB) fader.moved = false
+        await this.#bring(source, fader, level)
         return fader.at
       } finally {
         if (lowering) {
@@ -830,9 +860,20 @@ module.exports.ObsManager = class {
     })
   }
 
+  /** A level was asked for or heard of: what a pass read before this is out of date. */
+  #touch(name) {
+    this.#touched.set(name, (this.#touched.get(name) ?? 0) + 1)
+  }
+
+  /** Test seam: the guard of a level write is not optional. */
+  setLevelForTest(...args) {
+    return this.#setLevel(...args)
+  }
+
   /** The program sources are known again: a silence that met one of them on its way in is undone. */
   #undoLowerings() {
-    for (const [name, {from, sent}] of this.#lowering) {
+    for (const [name, lowering] of this.#lowering) {
+      const {sent} = lowering
       const source = this.programSources.find((s) => s.sourceName === name) ??
         (this.#programNested.has(name) ? {sourceName: name} : null)
       if (!source) {
@@ -840,9 +881,11 @@ module.exports.ObsManager = class {
         continue
       }
       // Queued behind the silence.
-      const restored = this.#setLevel(source, from).then((dB) => { source.dB = dB })
-      restored.catch((err) => console.log(`Could not raise ${name} back: ${err}`))
-      this.#restoring.set(name, {from, restored})
+      const record = {lowering, restored: null}
+      this.#restoring.set(name, record) // first: the guard looks for it
+      record.restored = this.#setLevel(source, () => lowering.from,
+        () => this.#inProgram(name) && this.#restoring.get(name) === record, {own: true})
+      record.restored.catch((err) => console.log(`Could not raise ${name} back: ${err}`))
       this.#noteSceneChange() // a pass reports a failure
     }
   }
@@ -1035,11 +1078,13 @@ module.exports.ObsManager = class {
     pass.pending = true
     pass.raiseOnly = false
     pass.tries = 0
+    pass.waiting = false
     // The target from before the change: the preview it brings sets another.
     if (raise) pass.raise = {target: this.transitionTargetDB}
   }
 
   #dropScenePass() {
+    this.#scenePass.waiting = false
     this.#scenePass.raiseOnly = false
     this.#scenePass.pending = false
     this.#scenePass.raise = null
@@ -1048,10 +1093,35 @@ module.exports.ObsManager = class {
   /**
    * Run the pass if one is due. Resolves to false while it is due and cannot run yet: the program is not known, or a
    * transition is under way. A newer scene change ends it before its next write.
+   *
+   * One at a time: a call during a run has it look once more, and resolves with it.
    */
-  async #runScenePass() {
+  #runScenePass() {
+    if (this.#passing) {
+      this.#passing.again = true
+      return this.#passing.done
+    }
+    const passing = {again: false, done: null}
+    this.#passing = passing
+    passing.done = (async () => {
+      try {
+        let passed
+        do {
+          passing.again = false
+          passed = await this.#scenePassOnce()
+        } while (passing.again && this.#passing === passing)
+        return passed
+      } finally {
+        if (this.#passing === passing) this.#passing = null
+      }
+    })()
+    return passing.done
+  }
+
+  async #scenePassOnce() {
     const pass = this.#scenePass
-    if (!pass.pending) return true
+    // After a failed try the next one waits its turn, whoever asks.
+    if (!pass.pending || pass.waiting) return true
     const blocked = () => !this.isConnected || this.#closed || this.#notRead.program || this.#reading.program > 0 ||
       this.#transitionRunning || this.#transitionPending()
     // Before the preview is read, a source lowered here would set the target from -inf. Under mute the pass must
@@ -1093,14 +1163,14 @@ module.exports.ObsManager = class {
           // Refused before: again, if the source is still on air and silent.
           else if (inProgram(name) && await levelOf(name) <= SILENT_DB) {
             if (superseded()) return false
-            const source = sourceOf(name, SILENT_DB)
-            source.dB = await this.#setLevel(source, record.from)
+            await this.#setLevel(sourceOf(name, SILENT_DB), () => record.lowering.from,
+              () => !superseded() && inProgram(name) && this.#restoring.get(name) === record, {own: true})
           }
           if (this.#restoring.get(name) === record) this.#restoring.delete(name)
         } catch (err) {
           console.log(`Could not raise ${name} back: ${err}`)
           record.restored = null
-          notes.push(`Could not raise ${name} back to ${record.from.toFixed(1)} dB. Check the level.`)
+          notes.push(`Could not raise ${name} back to ${record.lowering.from.toFixed(1)} dB. Check the level.`)
         }
       }
 
@@ -1110,9 +1180,15 @@ module.exports.ObsManager = class {
       // One whose old level is still to be restored waits for that, up to the last try.
       if (incoming && target > SILENT_DB && !(this.#restoring.has(incoming) && pass.tries < RTMP_RETRIES)) {
         try {
+          const since = this.#touched.get(incoming)
           if (await levelOf(incoming) <= SILENT_DB && !superseded()) {
-            const source = sourceOf(incoming)
-            source.dB = await this.#setLevel(source, target)
+            const at = await this.#setLevel(sourceOf(incoming), target,
+              () => !superseded() && inProgram(incoming) && this.#touched.get(incoming) === since, {own: true})
+            // Someone had a say meanwhile: look again.
+            if (at === null && !superseded()) {
+              this.#passing.again = true
+              return false
+            }
           }
           // Up: a later try of this pass leaves it to whoever moves it from here.
           if (!superseded()) pass.raise = null
@@ -1129,9 +1205,7 @@ module.exports.ObsManager = class {
           // Under mute the fader is at -inf while the level it comes back to is not.
           if (dB <= SILENT_DB && !(held?.base > SILENT_DB) && !this.#raising.has(name)) continue
           if (superseded()) return false
-          const source = sourceOf(name, dB)
-          const at = await this.#setLevel(source, SILENT_DB, {stillLower: () => !superseded() && !inProgram(name)})
-          if (at !== null) source.dB = at
+          await this.#setLevel(sourceOf(name, dB), SILENT_DB, () => !superseded() && !inProgram(name), {lowers: true, own: true})
         } catch (err) {
           if (err?.code === OBS_RESOURCE_NOT_FOUND) continue
           console.log(`Could not silence ${name}: ${err}`)
@@ -1145,8 +1219,12 @@ module.exports.ObsManager = class {
     if (superseded()) return false
     // A program source left at -inf by one refused request is silence on the stream: tried again.
     if ((notes.length > 0 || silenceFailed.length > 0) && pass.tries++ < RTMP_RETRIES) {
+      pass.waiting = true
       sleep(this.#rtmpRetryMs, connection).then(() => {
-        if (!connection.aborted && !this.#closed && pass.pending && change === pass.changes) return this.#applyMuteAuto()
+        if (!connection.aborted && !this.#closed && pass.pending && change === pass.changes) {
+          pass.waiting = false
+          return this.#applyMuteAuto()
+        }
       }).catch((err) => console.log('Mute scene check failed: '+err))
     } else this.#dropScenePass()
     if (silenceFailed.length > 0) notes.unshift(`Could not set to -inf: ${silenceFailed.join(', ')}. Check the level.`)
@@ -1388,9 +1466,9 @@ module.exports.ObsManager = class {
     let moved = audible && !stays
     if (moved) {
       try {
-        if (await this.#setLevel(source, dB, {still: () => this.#offAir(name)}) === null) {
+        if (await this.#setLevel(source, dB, () => this.#offAir(name) && !(dB > this.#baseOf(source))) === null) {
           moved = false
-          stays = 'program'
+          stays = this.#offAir(name) ? 'lower' : 'program'
         }
       } catch (err) {
         console.log('Preview volume change failed: '+err)
@@ -1474,12 +1552,10 @@ module.exports.ObsManager = class {
       }
       try {
         // Asked again when it is sent: the source may have come into Program.
-        const dB = await this.#setLevel(source, SILENT_DB, {still: () => !blocked() && !this.#inProgram(name)})
-        if (dB === null) {
+        if (await this.#setLevel(source, SILENT_DB, () => !blocked() && !this.#inProgram(name)) === null) {
           (this.#inProgram(name) ? result.shared : result.failed).push(name)
           continue
         }
-        source.dB = dB
         result.silenced.push(name)
       } catch (err) {
         console.log(`Could not silence ${name}: ${err}`)
@@ -1491,7 +1567,9 @@ module.exports.ObsManager = class {
 
   async unmutePreviewSource() {
     if (!this.isConnected) return null;
-    const refused = this.#previewBlocked()
+    // As for mute: during a transition the preview is what comes on air.
+    const blocked = () => this.#transitionRunning || this.#transitionPending() ? 'a transition is running' : this.#previewBlocked()
+    const refused = blocked()
     if (refused) return {refused}
     if (this.previewSources.length < 1) return null
 
@@ -1505,8 +1583,13 @@ module.exports.ObsManager = class {
     }
     let movedTo = null
     if (isAtFadeFloor({dB: this.#baseOf(source)})) {
-      source.dB = await this.#setLevel(source, this.transitionTargetDB)
-      movedTo = this.transitionTargetDB
+      const name = source.sourceName
+      const target = this.transitionTargetDB
+      const at = await this.#setLevel(source, target,
+        () => !blocked() && this.#offAir(name) && isAtFadeFloor({dB: this.#baseOf(source)}))
+      if (at !== null) movedTo = target
+      else if (this.#inProgram(name)) return {sourceName: name, shared: true}
+      else if (blocked()) return {refused: blocked()}
     }
     return { sourceName: source.sourceName, movedTo, currentDB: this.#baseOf(source), muteCleared }
   }
@@ -1621,6 +1704,8 @@ module.exports.ObsManager = class {
       deadline: Date.now() + STOP_DEADLINE_MS,
       fadeMs: this.transitionCrossfadeDurationSecs * 1000,
       visualDelayMs: this.transitionVisualDelaySecs * 1000,
+      // A cut just before the press may not have its source brought up yet: {target}.
+      raiseDue: this.#scenePass.pending ? this.#scenePass.raise : null,
     }
 
     // With one scene on both sides the crossfade would take the source on air down.
@@ -1650,6 +1735,28 @@ module.exports.ObsManager = class {
         if (err?.unanswered) run.unanswered++
         throw err
       }),
+      triggerSent: false,
+    }
+    // Why the transition was stopped; the first reason counts. `lower`: the pair's program scene is known to be
+    // on air, so the levels can be put back. Otherwise nothing is lowered (#30).
+    let stopped = null
+    let movesAtStop = 0
+    let note = null
+    const stopFades = (why, {lower = false, byScene = false} = {}) => {
+      if (!stopped) {
+        stopped = {why, lower, byScene}
+        movesAtStop = this.#programMoves
+      }
+      stop.abort()
+    }
+    const halted = new Promise((resolve) => run.signal.addEventListener('abort', resolve, {once: true}))
+    // Listening from before the first wait. Until the incoming scene has been on program, only a third scene is
+    // one too many; after that, or once the trigger is out, anything but the incoming scene is.
+    let incomingSeen = false
+    press.onProgram = (scene) => {
+      if (scene === press.previewScene) incomingSeen = true
+      else if (incomingSeen || run.triggerSent) stopFades('the program is not on the incoming scene.', {byScene: true})
+      else if (scene !== press.programScene) stopFades('the program scene changed before the switch.', {byScene: true})
     }
     this.#transitionNames = new Set([...press.programSources, ...press.previewSources].map((s) => s.sourceName))
 
@@ -1664,42 +1771,29 @@ module.exports.ObsManager = class {
 
     const crossfade = this.#crossfadeTransitionToTarget(press, run);
 
-    // Why the transition was stopped; the first reason counts. `lower`: the pair's program scene is known to be
-    // on air, so the levels can be put back. Otherwise nothing is lowered (#30).
-    let stopped = null
-    let note = null
-    const stopFades = (why, {lower = false} = {}) => {
-      stopped ??= {why, lower}
-      stop.abort()
-    }
-
     // Delay by the visual delay before triggering OBS transition
-    const trigger = sleep(press.visualDelayMs, connection)
+    const trigger = sleep(press.visualDelayMs, run.signal)
       .then(() => this.#triggerPair(press, run, connection, stopFades))
-      .then((said) => {
-        note = said
-        // From here a program scene other than the incoming one ends the fades: they would go on taking down what
-        // may be on air again.
-        press.onProgram = (scene) => { if (scene !== press.previewScene) stopFades('the program is not on the incoming scene.') }
-      })
+      .then((said) => { note = said })
 
     // However the fade ends, the next press is allowed again. Only the trigger step stops a transition: a stop is
     // acted on without waiting for the fades, which may have writes still out; the deadline bounds that wait.
+    const faded = Promise.allSettled([crossfade])
     const rest = Promise.allSettled([crossfade, trigger]).then((results) => {
       for (const r of results) {
         if (r.status === 'rejected' && !stopped) console.log('Transition: crossfade failed: '+r.reason)
       }
     })
-    const failure = trigger.catch(() => {}).then(async () => {
+    const failure = Promise.race([trigger.catch(() => {}), halted]).then(async () => {
       let notice = null
       try {
-        if (!stopped) {
-          await rest
+        if (!stopped) await Promise.race([rest, halted])
+        if (!stopped && !connection.aborted) {
           const missed = await this.#lookAtProgram(press, connection)
-          stopped ??= missed
+          if (missed) stopFades(missed.why)
         }
         if (stopped && !connection.aborted) {
-          notice = `Transition stopped: ${stopped.why} ${await this.#settleLevels(stopped, press, run, rest, connection)}`
+          notice = `Transition stopped: ${stopped.why} ${await this.#settleLevels(stopped, press, run, faded, connection)}`
         } else {
           notice = [note, this.#refusedNotice(run.refused)].filter(Boolean).join(' ') || null
         }
@@ -1716,10 +1810,17 @@ module.exports.ObsManager = class {
         }
         // A stopped transition leaves the levels as it says (#30), whatever scene changes came while it ran.
         if (stopped) {
-          this.#dropScenePass()
-          // A third scene is on program: nothing has brought its source up. That is done now, and nothing else.
-          if (![press.programScene, press.previewScene].includes(this.programSceneName)) {
-            Object.assign(this.#scenePass, {pending: true, raise: {target: press.targetDB}, raiseOnly: true, tries: 0})
+          const again = {pending: true, raise: {target: press.targetDB}, tries: 0, waiting: false}
+          // Stopped by what came on program, and program has changed again since: the pass puts the levels right.
+          if (stopped.byScene && movesAtStop !== this.#programMoves) Object.assign(this.#scenePass, again, {raiseOnly: false})
+          else {
+            this.#dropScenePass()
+            // A third scene is on program, or the program scene's source was still to be brought up at the press:
+            // nothing has done it. That is done now, and nothing else.
+            const due = this.programSceneName === press.programScene && press.raiseDue
+            if (due || ![press.programScene, press.previewScene].includes(this.programSceneName)) {
+              Object.assign(this.#scenePass, again, {raiseOnly: true}, due && {raise: press.raiseDue})
+            }
           }
         }
         await this.#applyMuteAuto().catch((err) => console.log('Mute scene check failed: '+err))
@@ -1758,15 +1859,17 @@ module.exports.ObsManager = class {
    * Returns a note for the presser, or null.
    */
   async #triggerPair(press, run, connection, stopFades) {
+    // run.signal: the transition is stopped, or the connection has closed.
+    if (run.signal.aborted) return null
     // Muted: what is about to go on air is silenced first, also a source that was refused before.
     if (this.muteOn) await this.#settleFaders()
-    if (connection.aborted) return null
+    if (run.signal.aborted) return null
     // Ask OBS: a scene event may still be on its way.
     const [program, preview] = await Promise.allSettled([
       run.noted(this.#call('GetCurrentProgramScene')),
       run.noted(this.#call('GetCurrentPreviewScene')),
     ])
-    if (connection.aborted) return null
+    if (run.signal.aborted) return null
     // No await from here to the trigger.
     const asked = program.value?.currentProgramSceneName
     const pairDiffers = press.previewScene !== press.programScene
@@ -1788,6 +1891,7 @@ module.exports.ObsManager = class {
       try {
         // Again: an unrelated transition may have ended since the press.
         this.#botAwaitingEnd = true
+        run.triggerSent = true
         await run.noted(this.#call('TriggerStudioModeTransition'));
         if (this.#transitionAdvanceEnabled) {
           this.ttAdvance();
@@ -1850,9 +1954,12 @@ module.exports.ObsManager = class {
       asked.set(name, dB)
       failed.set(name, 'no answer from OBS')
       try {
-        source.dB = await run.noted(this.#setLevel(source, dB, {transition: true}))
+        // Down only while the pair's program scene is on air: what this lowers is then the incoming source.
+        const at = await run.noted(this.#setLevel(source, dB,
+          () => !connection.aborted && (dB >= this.#baseOf(source) || this.programSceneName === programScene),
+          {transition: true}))
         failed.delete(name)
-        return true
+        return at !== null
       } catch (err) {
         console.log(`Transition: could not set the level of ${name}: ${err}`)
         failed.set(name, err?.message ?? err)
@@ -2014,8 +2121,6 @@ module.exports.ObsManager = class {
     const source = this.previewSources[0]
     const audible = !!source && !isAtFadeFloor({dB: this.#baseOf(source)})
     const moved = audible && this.#offAir(source.sourceName)
-    // Both read before the write: the next press counts from this one.
-    const level = moved ? this.#baseOf(source) + deltaDB : null
     const write = !source || moved ? this.#changeDeltaPreviewDB(deltaDB) : null
     this.transitionTargetDB += deltaDB
     const targetDB = this.transitionTargetDB
@@ -2028,7 +2133,7 @@ module.exports.ObsManager = class {
     }
     const noSource = !source && !this.#notRead.preview
     const written = moved && sent !== false
-    return {dB: written ? level : targetDB, moved: written, targetDB, reading: !source && !noSource, noSource, ...(audible && !written && {stays: 'program'})}
+    return {dB: written ? sent : targetDB, moved: written, targetDB, reading: !source && !noSource, noSource, ...(audible && !written && {stays: 'program'})}
   }
 
   async #togglePlayPause(sourceName) {
@@ -2096,17 +2201,19 @@ module.exports.ObsManager = class {
       console.log(`Crossfade: source ${previewSource.sourceName} is at or above ${targetDB}`)
     }
 
+    // The guard of every write of the fades: the transition has not been stopped.
+    const running = () => !run.signal.aborted
     // A fade with an unanswered write sends no more steps, only its final write: a silent OBS costs few time
     // limits (#25). An unanswered play request counts for the incoming fade: it has spent one already.
     let previewStalled = !!playUnanswered
     // Muted: the incoming source is held before the picture can switch, also when it has no fade.
     if (this.#holds(previewSource.sourceName)) {
       await this.#transitionWrite(previewSource, run,
-        async () => { previewSource.dB = await this.#setLevel(previewSource, previewDB, {transition: true}) }, {silencing: true})
+        () => this.#setLevel(previewSource, previewDB, running, {transition: true}), {silencing: true})
     }
     if (liftPreview && !previewStalled) {
       const lift = await this.#transitionWrite(previewSource, run,
-        async () => { previewSource.dB = await this.#setLevel(previewSource, MUTE_DB, {transition: true}) })
+        () => this.#setLevel(previewSource, MUTE_DB, running, {transition: true}))
       previewStalled = lift === 'unanswered'
     }
     const fadePreview = async () => {
@@ -2115,7 +2222,7 @@ module.exports.ObsManager = class {
         await this.#fadeSource(previewSource, previewStartDB, targetDB, fadeMs, run)
       if (!stalled) return
       await this.#transitionWrite(previewSource, run,
-        async () => { previewSource.dB = await this.#setLevel(previewSource, targetDB, {transition: true}) })
+        () => this.#setLevel(previewSource, targetDB, running, {transition: true}))
     }
     const fadeProgram = async () => {
       if (programSteps === 0) return
@@ -2129,7 +2236,7 @@ module.exports.ObsManager = class {
     // the incoming source is up, this one is what the stream hears.
     if (stays) return
     await this.#transitionWrite(programSource, run,
-      async () => { programSource.dB = await this.#setLevel(programSource, SILENT_DB, {transition: true}) }, {silencing: true})
+      () => this.#setLevel(programSource, SILENT_DB, running, {transition: true}), {silencing: true})
   }
 
   // One fade step per tick, and the next tick waits for OBS to answer. A tick that comes due while OBS is
@@ -2146,7 +2253,7 @@ module.exports.ObsManager = class {
       const nextDB = startDB + step * stepDB
       const valueDB = stepDB > 0 ? Math.min(nextDB, targetDB) : Math.max(nextDB, targetDB)
       const outcome = await this.#transitionWrite(source, run,
-        async () => { source.dB = await this.#setLevel(source, valueDB, {transition: true}) })
+        () => this.#setLevel(source, valueDB, () => !run.signal.aborted, {transition: true}))
       if (outcome === 'unanswered') return step < steps
       const remainingMs = intervalMs - (Date.now() - tickStart)
       if (remainingMs > 0) await sleep(remainingMs, run.signal)
@@ -2172,19 +2279,20 @@ module.exports.ObsManager = class {
   }
   
   // obs-websocket takes nothing below -100 dB (#7). A program source at -inf cannot go softer; one that
-  // would pass the floor goes to -inf. The stored level only moves once OBS has accepted the write.
+  // would pass the floor goes to -inf. The step is taken from the level confirmed when it is sent, so presses
+  // add up and a refused one counts for nothing.
   async #changeDeltaProgramDB(deltaDB) {
     if (this.programSources.length < 1) return null;
-    let source = this.programSources[0];
-    const from = this.#baseOf(source)
-    if (deltaDB < 0 && from <= SILENT_DB) return 'Program source is already at -inf.'
-    const nextDB = Math.max(from + deltaDB, SILENT_DB);
-    // A held source: the next press counts from this one, also before the write's turn has come.
-    const fader = this.#faders.get(source.sourceName)
-    if (fader) fader.base = nextDB
+    const source = this.programSources[0];
+    const name = source.sourceName
+    if (deltaDB < 0 && this.#baseOf(source) <= SILENT_DB) return 'Program source is already at -inf.'
+    // Softer can do no harm anywhere. Louder only while the source is still the one on program.
+    const still = () => deltaDB < 0 || (this.#reading.program === 0 && this.#inProgram(name))
 
     try {
-      source.dB = await this.#setLevel(source, nextDB)
+      if (await this.#setLevel(source, (from) => Math.max(from + deltaDB, SILENT_DB), still) === null) {
+        return 'The program scene has just changed, so nothing was written. Press again.'
+      }
     } catch (err) {
       console.log('Program volume change failed: '+err)
       return `OBS rejected the program volume change: ${err?.message ?? err}`
@@ -2192,20 +2300,14 @@ module.exports.ObsManager = class {
     return this.muteOn ? MUTED_PRESS : null
   }
 
+  // Resolves to the level set, or false: not sent, the source has come into Program.
   async #changeDeltaPreviewDB(deltaDB) {
     if (this.previewSources.length < 1) return;
-    let source = this.previewSources[0];
-    const nextDB = this.#baseOf(source) + deltaDB
-    const fader = this.#faders.get(source.sourceName)
-    const before = fader ? fader.base : source.dB
-    if (fader) fader.base = nextDB
-    else if (!this.muteOn) source.dB = nextDB
-
-    if (await this.#setLevel(source, nextDB, {still: () => this.#offAir(source.sourceName)}) !== null) return true
-    // Not sent: the source has come into Program.
-    if (fader) fader.base = before
-    else if (!this.muteOn) source.dB = before
-    return false
+    const source = this.previewSources[0];
+    let level
+    const at = await this.#setLevel(source, (from) => (level = Math.max(from + deltaDB, SILENT_DB)),
+      () => this.#offAir(source.sourceName))
+    return at === null ? false : level
   }
 
   async #playSource(sourceName) {
@@ -2292,15 +2394,25 @@ module.exports.ObsManager = class {
       this.#noteDuringRead(data.inputName, {dB: data.inputVolumeDb})
       if (data.inputVolumeDb > SILENT_DB) {
         this.#silenced.delete(data.inputName)
-        this.#restoring.delete(data.inputName)
-        // Raised since the silence, by a person: that level wins over the one from before it.
-        this.#lowering.delete(data.inputName)
+        this.#touch(data.inputName)
+        const lowering = this.#lowering.get(data.inputName) ?? this.#restoring.get(data.inputName)?.lowering
+        // Its silence is still on the way: this is the newest level from before it.
+        if (lowering && !lowering.sent) lowering.from = data.inputVolumeDb
+        else {
+          // Raised since the silence, by a person: that level wins over the one from before it.
+          this.#lowering.delete(data.inputName)
+          this.#restoring.delete(data.inputName)
+        }
       }
       // A held fader that moved with nothing of ours on the way: look at it now, not at the next retry.
       const fader = this.#faders.get(data.inputName)
       if (fader && !sameLevel(data.inputVolumeDb, fader.at) && !sameLevel(data.inputVolumeDb, fader.sent)) {
         fader.unread = true
         this.#settleFaders()
+      }
+      // A running transition keeps the sources of its press, which a newer scene may not have been read over yet.
+      for (const source of [...this.#press?.programSources ?? [], ...this.#press?.previewSources ?? []]) {
+        if (source.sourceName === data.inputName) source.dB = data.inputVolumeDb
       }
       let changed = false
       for (const sources of [this.previewSources, this.programSources]) {
@@ -2821,7 +2933,8 @@ module.exports.ObsManager = class {
     this.#managesRtmpAll = false
     this.#noPreview = false
     this.#followsScenes = false
-    this.#scenePass = {changes: 0, pending: false, raise: null, raiseOnly: false, tries: 0}
+    this.#scenePass = {changes: 0, pending: false, raise: null, raiseOnly: false, tries: 0, waiting: false}
+    this.#passing = null
     this.faderNotice = null
     this.#lowering.clear()
     this.#restoring.clear()

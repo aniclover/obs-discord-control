@@ -387,3 +387,248 @@ test('a nudge that is not sent because its source has come into Program leaves t
   assert.deepEqual([result.moved, result.stays], [false, 'program'])
   assert.equal(source.dB, s.level('RTMP 2'))
 })
+
+// ---- State read before a wait and used after it ----
+
+const trigger = (req) => req === 'TriggerStudioModeTransition'
+const sent = (s) => s.fake.log.filter(([r]) => trigger(r)).length
+
+test('a level write that states no guard throws, and nothing is written', async (t) => {
+  const s = await studio(t)
+  const from = s.fake.log.length
+  assert.throws(() => s.m.setLevelForTest({ sourceName: 'RTMP 1', dB: -6 }, -20), TypeError)
+  await s.idle()
+  assert.deepEqual(s.written('RTMP 1', from), [])
+})
+
+test('the old scene put back while the trigger is unanswered ends the fades there and then', async (t) => {
+  const s = await studio(t)
+  s.setHook(async (req, data, call) => {
+    if (!trigger(req)) return call(req, data)
+    s.show('program', 'Scene B')
+    await sleep(20)
+    s.show('program', 'Scene A')
+    await sleep(250)
+    return {}
+  })
+  const from = s.fake.log.length
+  const { failure } = await s.m.transition()
+  assert.match(await failure, /^Transition stopped: the program is not on the incoming scene\./)
+  await s.idle()
+  assert.ok(s.written('RTMP 1', from).every((dB) => dB > -40), String(s.written('RTMP 1', from)))
+  assert.equal(s.level('RTMP 1'), -6)
+})
+
+test('a third scene during the visual delay stops the transition at once: no trigger, and it comes up', async (t) => {
+  const s = await studio(t)
+  s.m.transitionVisualDelaySecs = 5
+  const { failure } = await s.m.transition()
+  await sleep(20)
+  s.show('program', 'Scene C')
+  const notice = await Promise.race([failure, sleep(1000).then(() => 'still waiting')])
+  assert.match(notice, /^Transition stopped: the program scene changed before the switch\./)
+  await s.idle()
+  assert.equal(s.level('REC 1'), TARGET)
+  assert.equal(sent(s), 0)
+})
+
+test('the old scene back during the visual delay, after OBS had the incoming one, stops the transition', async (t) => {
+  const s = await studio(t)
+  s.m.transitionVisualDelaySecs = 5
+  const { failure } = await s.m.transition()
+  await sleep(20)
+  s.show('program', 'Scene B')
+  await sleep(20)
+  s.show('program', 'Scene A')
+  const notice = await Promise.race([failure, sleep(1000).then(() => 'still waiting')])
+  assert.match(notice, /^Transition stopped/)
+  await s.idle()
+  assert.deepEqual([s.level('RTMP 1'), sent(s)], [-6, 0])
+})
+
+test('a stop does not wait for a trigger that OBS has not answered', async (t) => {
+  const s = await studio(t)
+  let release
+  s.setHook((req, data, call) => trigger(req) ? new Promise((resolve) => { release = () => resolve({}) }) : call(req, data))
+  const { failure } = await s.m.transition()
+  while (!release) await sleep(5)
+  s.show('program', 'Scene C')
+  const notice = await Promise.race([failure, sleep(2000).then(() => 'still waiting')])
+  assert.match(notice, /^Transition stopped/)
+  release()
+  await s.idle()
+  assert.equal(s.level('REC 1'), TARGET)
+})
+
+test('OBS switching after all, while a stopped transition puts the levels back, is followed by the pass', async (t) => {
+  const s = await studio(t)
+  let switched = false
+  s.setHook((req, data, call) => {
+    if (trigger(req)) {
+      s.show('program', 'Scene C')
+      return {}
+    }
+    if (!switched && s.fake.program === 'Scene C' && volume('RTMP 1')(req, data)) {
+      switched = true
+      s.show('program', 'Scene B')
+    }
+    return call(req, data)
+  })
+  const { failure } = await s.m.transition()
+  assert.match(await failure, /^Transition stopped/)
+  await s.idle()
+  assert.equal(switched, true)
+  assert.ok(s.level('RTMP 2') > OFF, String(s.level('RTMP 2')))
+  assert.deepEqual([s.level('RTMP 1'), s.level('REC 1')], [OFF, OFF])
+})
+
+test('a short refusal after a cut, with other checks coming in, does not use up the tries', async (t) => {
+  const s = await studio(t)
+  const until = Date.now() + 80
+  s.setHook((req, data, call) => volume('RTMP 2')(req, data) && Date.now() < until ? Promise.reject(refusal()) : call(req, data))
+  s.show('program', 'Scene B')
+  for (let i = 0; i < 6; i++) {
+    await sleep(8)
+    s.fake.emit('SceneTransitionEnded', {})
+  }
+  await sleep(400)
+  await s.idle()
+  assert.equal(s.level('RTMP 2'), TARGET)
+  assert.equal(s.m.faderNotice, null)
+})
+
+test('a level heard of while a silence is on its way is the one that is put back', async (t) => {
+  const s = await studio(t)
+  s.fake.scenes.Two = [SRC('RTMP 2'), { ...SRC('REC 1'), sceneItemId: 2 }]
+  s.show('preview', 'Scene C')
+  await s.idle()
+  s.fake.inputs['REC 1'].volumeDb = -3
+  const silence = holdFirst(s, volume('REC 1'))
+  s.show('preview', 'Scene B')
+  while (!silence.held()) await sleep(5)
+  s.fake.emit('InputVolumeChanged', { inputName: 'REC 1', inputVolumeDb: -5.5 })
+  s.show('program', 'Two')
+  await s.idle()
+  silence.release()
+  await s.idle()
+  assert.equal(s.level('REC 1'), -5.5)
+})
+
+test('preview unmute, waiting behind another write, does not move a source that has come on air', async (t) => {
+  const s = await studio(t)
+  const silence = holdFirst(s, volume('RTMP 2'))
+  const muted = s.m.mutePreviewSource()
+  while (!silence.held()) await sleep(5)
+  const unmuted = s.m.unmutePreviewSource()
+  await sleep(10)
+  s.m.transitionTargetDB = -20 // what the cut brings it up to, to tell the two writes apart
+  s.show('program', 'Scene B')
+  await sleep(50)
+  const from = s.fake.log.length
+  silence.release()
+  await Promise.all([muted, unmuted])
+  await s.idle()
+  assert.ok(!s.written('RTMP 2', from).includes(TARGET), String(s.written('RTMP 2', from)))
+  assert.equal(s.level('RTMP 2'), -20)
+})
+
+test('a refused preview nudge changes no level, and the next one counts from where the fader is', async (t) => {
+  const s = await studio(t)
+  move(s, 'RTMP 2', -12)
+  let refuse = true
+  s.setHook((req, data, call) => refuse && volume('RTMP 2')(req, data) ? Promise.reject(refusal()) : call(req, data))
+  assert.equal((await s.m.nudgePreviewSofter()).failed, 'refused')
+  assert.equal(s.m.previewSources[0].dB, -12)
+  refuse = false
+  assert.equal((await s.m.nudgePreviewSofter()).dB, -12.5)
+  assert.equal(s.level('RTMP 2'), -12.5)
+})
+
+test('program nudges pressed in a row add up, and a refused one under mute leaves the base alone', async (t) => {
+  const s = await studio(t)
+  await Promise.all([s.m.nudgeProgramSofter(), s.m.nudgeProgramSofter()])
+  assert.equal(s.level('RTMP 1'), -7)
+  await s.m.setMute(true)
+  await s.m.setMute(false)
+  s.setHook((req, data, call) => volume('RTMP 1')(req, data) ? Promise.reject(refusal()) : call(req, data))
+  await s.m.nudgeProgramLouder()
+  s.setHook(null)
+  await s.m.nudgeProgramLouder()
+  assert.equal(s.level('RTMP 1'), -6.5)
+})
+
+test('a second preview pick, waiting behind a lower one, does not raise the source again', async (t) => {
+  const s = await studio(t)
+  move(s, 'RTMP 2', -6)
+  const first = holdFirst(s, volume('RTMP 2'))
+  const low = s.m.setPreviewSourceVolume(-30)
+  while (!first.held()) await sleep(5)
+  const higher = s.m.setPreviewSourceVolume(-10)
+  first.release()
+  await Promise.all([low, higher])
+  await s.idle()
+  assert.equal(s.level('RTMP 2'), -30)
+})
+
+test('a program nudge up, waiting while the program moves on, raises nothing off air', async (t) => {
+  const s = await studio(t)
+  const first = holdFirst(s, volume('RTMP 1'))
+  const one = s.m.nudgeProgramSofter()
+  while (!first.held()) await sleep(5)
+  const two = s.m.nudgeProgramLouder()
+  s.show('program', 'Scene C')
+  await sleep(100)
+  first.release()
+  await one
+  assert.match(await two, /program scene has just changed/)
+  await s.idle()
+  assert.equal(s.level('RTMP 1'), OFF)
+})
+
+test('a Transition pressed before a cut was followed up, then stopped, still brings the source on air up', async (t) => {
+  const s = await studio(t)
+  // The pass for the cut is still asking OBS when Transition is pressed.
+  const pass = holdFirst(s, (req) => req === 'GetCurrentSceneTransitionCursor')
+  s.show('program', 'Scene C')
+  while (!pass.held()) await sleep(5)
+  s.show('preview', 'Scene B')
+  await sleep(30)
+  s.m.transitionVisualDelaySecs = 0.2
+  const { failure } = await s.m.transition()
+  pass.release()
+  await sleep(30)
+  s.show('preview', 'Pair')
+  assert.match(await failure, /^Transition stopped: the preview scene changed/)
+  await s.idle()
+  assert.equal(s.level('REC 1'), TARGET)
+})
+
+test('a stopped Transition does not write over a level set by hand while the new scene is still being read', async (t) => {
+  const s = await studio(t)
+  let read
+  const reading = new Promise((resolve) => { read = resolve })
+  s.m.transitionVisualDelaySecs = 0.6
+  s.show('preview', 'Scene C')
+  await s.idle()
+  s.m.transitionTargetDB = -40
+  const { failure } = await s.m.transition()
+  await sleep(30)
+  s.show('preview', 'Scene B') // REC 1 is now in neither scene the bot has read
+  await sleep(60)
+  // A step of the other fade is still out, so the stop's level writes have to wait for its answer.
+  let answer
+  s.setHook(async (req, data, call) => {
+    if (req === 'GetSceneItemList' && data.sceneName === 'Pair') await reading
+    else if (!answer && volume('RTMP 1')(req, data)) await new Promise((resolve) => { answer = resolve })
+    return call(req, data)
+  })
+  while (!answer) await sleep(5)
+  s.show('program', 'Pair')
+  await sleep(20)
+  move(s, 'REC 1', -11)
+  answer()
+  await failure
+  read()
+  await s.idle()
+  assert.equal(s.level('REC 1'), -11)
+})

@@ -428,7 +428,7 @@ test('unmute preview during a muted transition does not raise the held incoming 
   await waitFor(() => fake.inputs['RTMP 2'].volumeDb === -100, { message: 'incoming source held at -inf' })
   const result = await m.unmutePreviewSource()
   assert.equal(fake.inputs['RTMP 2'].volumeDb, -100)
-  assert.equal(result.movedTo, null)
+  assert.equal(result.refused, 'a transition is running')
   await m.setMute(false)
   await failure
 })
