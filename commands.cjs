@@ -1,6 +1,6 @@
 
 const { ObsManager } = require('./obs.cjs');
-const { REST, Routes, Interaction, Channel, Message, EmbedBuilder, ActionRowBuilder, ButtonBuilder, StringSelectMenuBuilder, StringSelectMenuInteraction, SlashCommandBuilder, escapeMarkdown } = require('discord.js');
+const { REST, Routes, Interaction, Channel, Message, EmbedBuilder, ActionRowBuilder, ButtonBuilder, StringSelectMenuBuilder, StringSelectMenuInteraction, SlashCommandBuilder, escapeMarkdown, MessageFlags, RESTJSONErrorCodes } = require('discord.js');
 
 const commands = [
   new SlashCommandBuilder()
@@ -63,8 +63,13 @@ const commands = [
 ];
 
 const STATUSBOX_UPDATE_INTERVAL_MS = 10000;
-const STATUSBOX_TTL_MS = 24*60*60*1000;
+// Discord takes half a minute for an edit of a message that is over an hour old.
+const STATUSBOX_TTL_MS = 50*60*1000;
 const STATUSBOX_EDIT_TIMEOUT_MS = 15000;
+const STATUSBOX_EDIT_RETRY_MS = 2000;
+const STATUSBOX_EDIT_FAILURES = 3; // in a row, then a new box
+const STATUSBOX_SEND_RETRY_MS = 60000;
+const STATUSBOX_OLD_MS = 2*60*1000; // how long a replaced box stays
 
 const statusEmbed = new EmbedBuilder()
   .setColor('#0099ff')
@@ -245,44 +250,56 @@ module.exports.CommandManager = class {
   #replacing = false;
   #presses = 0;
   #lastPress = null; // {n, line, target?}: the newest press shown in the box
-  #editing = false; // an edit of the box is on its way to Discord
+  #editing = null; // the edit of the current box that is on its way to Discord
   #editAgain = false; // and the box has changed since
+  #editFailures = 0; // in a row
+  #sendAfter = 0; // no new box before this time, after one that could not be sent
+  #timers = new Set();
   
   async #updateStatusTick() {
-    if (this.#ready && this.message && this.message.editable) {
-      let age = Date.now() - this.message.createdAt;
-      if (age > STATUSBOX_TTL_MS) {
-        this.#replaceStatusBox();
-        return;
-      }
-  
-      // Every edit of the box goes through here, one at a time: the client sends queued edits one by one, so the box
-      // would fall minutes behind.
-      if (this.#editing) {
-        this.#editAgain = true;
-        return;
-      }
-      this.#editing = true;
-      const message = this.message;
-      try {
-        // await this.message.edit(msgTemplateFn(this.#timestamp(), this.obs))
-        this.#updateEmbed();
-        // No answer in time: the next edit goes, with the state of that moment.
-        if (await this.#editBox(message)) this.#editAgain = true
-      } catch(err) {
-        console.log("Error when updating status: "+err)
-        // A box that has been replaced since needs no other.
-        if (message === this.message) this.#replaceStatusBox();
-      } finally {
-        this.#editing = false;
-      }
-      if (this.#editAgain) {
-        this.#editAgain = false;
-        this.#updateStatusTick();
-      }
+    if (!this.#ready) return;
+    if (!this.message) return this.#replaceStatusBox();
+    if (!this.message.editable) return;
+    // The old box is edited until the new one is there.
+    if (Date.now() - this.message.createdAt > STATUSBOX_TTL_MS) this.#replaceStatusBox();
+
+    // Every edit of the box goes through here, one at a time: the client sends queued edits one by one, so the box
+    // would fall minutes behind.
+    if (this.#editing) {
+      this.#editAgain = true;
+      return;
     }
+    const edit = this.#editing = {};
+    const message = this.message;
+    let failure = null;
+    let late = false;
+    try {
+      // await this.message.edit(msgTemplateFn(this.#timestamp(), this.obs))
+      this.#updateEmbed();
+      late = await this.#editBox(message);
+    } catch (err) {
+      failure = err;
+    }
+    // The box has been replaced meanwhile: what became of this edit changes nothing.
+    if (edit !== this.#editing) return;
+    this.#editing = null;
+    const again = this.#editAgain;
+    this.#editAgain = false;
+    if (!failure && !late) {
+      this.#editFailures = 0;
+      if (again) this.#updateStatusTick();
+      return;
+    }
+    console.log('Error when updating status: ' + (failure ?? 'no answer from Discord'));
+    this.#editFailures++;
+    if (failure?.code === RESTJSONErrorCodes.UnknownMessage || this.#editFailures >= STATUSBOX_EDIT_FAILURES) {
+      this.#replaceStatusBox();
+    }
+    // With the state of that moment. An edit that got no answer has had its wait.
+    if (late) this.#updateStatusTick();
+    else this.#later(STATUSBOX_EDIT_RETRY_MS, () => this.#updateStatusTick());
   }
-  
+
   /** Resolves to true if Discord has not answered in time; what it answers later changes nothing. Rejects if it fails. */
   async #editBox(message) {
     let timer
@@ -294,13 +311,25 @@ module.exports.CommandManager = class {
     }
   }
 
-  /** One new box however many edits of the old one failed. A box that could not be sent is tried at the next update. */
-  async #replaceStatusBox() {
-    if (this.#replacing) return
+  #later(ms, work) {
+    const timer = setTimeout(() => {
+      this.#timers.delete(timer)
+      work()
+    }, ms)
+    this.#timers.add(timer)
+  }
+
+  /**
+   * One new box however many edits of the old one failed. A box that could not be sent is tried again a minute
+   * later, or at once for /obs status (`asked`).
+   */
+  async #replaceStatusBox({asked = false} = {}) {
+    if (this.#replacing || (!asked && Date.now() < this.#sendAfter)) return
     this.#replacing = true
     try {
       await this.#newStatusBox()
     } catch (err) {
+      this.#sendAfter = Date.now() + STATUSBOX_SEND_RETRY_MS
       console.log('Error when sending a new status box: '+err)
     } finally {
       this.#replacing = false
@@ -309,9 +338,32 @@ module.exports.CommandManager = class {
 
   async #newStatusBox() {
     this.#updateEmbed();
-    this.message = await this.channel.send({embeds: [statusEmbed],
-      components: [sceneButtonActionRow, previewDBSelectRow, previewButtonActionRow, blurMuteButtonActionRow, programButtonActionRow]});
-    await this.#updateStatusTick()
+    const message = await this.channel.send({embeds: [statusEmbed],
+      components: [sceneButtonActionRow, previewDBSelectRow, previewButtonActionRow, blurMuteButtonActionRow, programButtonActionRow],
+      // A box that takes another's place makes no sound.
+      ...(this.message && {flags: MessageFlags.SuppressNotifications})});
+    const old = this.message;
+    this.message = message;
+    // An edit of the old box that is still out holds nothing up.
+    this.#editing = null;
+    this.#editAgain = false;
+    this.#editFailures = 0;
+    if (old) this.#later(STATUSBOX_OLD_MS, () => this.#removeBox(old));
+    this.#updateStatusTick();
+  }
+
+  /** A replaced box, sent by this process: delete it, or else take its buttons off. */
+  async #removeBox(message) {
+    try {
+      await message.delete()
+    } catch (err) {
+      if (err?.code === RESTJSONErrorCodes.UnknownMessage) return
+      try {
+        await message.edit({components: []})
+      } catch (second) {
+        console.log(`Could not delete the old status box (${err}) or take its buttons off (${second})`)
+      }
+    }
   }
 
   #updateEmbed() {
@@ -676,7 +728,7 @@ module.exports.CommandManager = class {
         default:
           interaction.reply("Creating new status box...");
           this.obs.refreshTimetable?.();
-          this.#newStatusBox();  
+          this.#replaceStatusBox({asked: true});
       }
     }  
   }
@@ -704,7 +756,7 @@ module.exports.CommandManager = class {
   ready(channel) {
     this.channel = channel;
     this.#ready = true;
-    this.#newStatusBox();
+    this.#replaceStatusBox();
   }
 
   /** Post a line in the control channel (for the cover watcher). */
@@ -760,6 +812,7 @@ module.exports.CommandManager = class {
   /** Stops the status refresh timer. Used by tests; the bot itself never calls it. */
   close() {
     clearInterval(this.#statusInterval)
+    for (const timer of this.#timers) clearTimeout(timer)
   }
   
 }

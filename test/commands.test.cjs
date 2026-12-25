@@ -179,16 +179,26 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.equal(fields['Program Scene'], 'RTMP All\n`N/A`')
     })
 
-    it('posts a fresh status box when editing the old one fails', async () => {
-      await readyManager()
+    /** Two failed edits in a row, so the next one brings a new box. */
+    async function failTwice() {
       channel.lastMessage.failEdits = true
+      for (let n = 0; n < 2; n++) {
+        manager.priorityUpdate()
+        await settle()
+      }
+    }
+
+    it('posts a fresh status box when editing the old one fails 3 times in a row', async () => {
+      await readyManager()
+      await failTwice()
+      assert.equal(channel.of('send').length, 1)
       manager.priorityUpdate()
       await waitFor(() => channel.of('send').length === 2, { message: 'replacement status box' })
     })
 
     it('posts one fresh status box when several edits of the old one fail together', async () => {
       await readyManager()
-      channel.lastMessage.failEdits = true
+      await failTwice()
       manager.priorityUpdate()
       manager.priorityUpdate()
       await settle()
@@ -197,13 +207,14 @@ describe('CommandManager with discord.js stubbed', () => {
 
     it('a fresh status box that cannot be sent is tried again, and the press is kept', async () => {
       await readyManager()
-      channel.lastMessage.failEdits = true
+      await failTwice()
       const send = channel.send
       channel.send = async () => { throw new Error('synthetic: rate limited') }
       manager.interact(buttonInteraction('blur'))
       await settle()
       channel.send = send
-      manager.priorityUpdate()
+      // Tried again a minute later, or at once when asked.
+      manager.interact(slashInteraction('status'))
       await waitFor(() => channel.messages.length === 2, { message: 'replacement status box' })
       await settle()
       assert.match(channel.lastMessage.of('edit').at(-1).args[0].embeds[0].data.fields[1].value, /Last press: Blur on by Synthetic User/)

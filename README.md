@@ -9,6 +9,8 @@ Copy `config.yaml.template` to `config.yaml` and fill it in. `config.yaml` holds
 
 The "Preview dB" menu, `/obs preview_volume` and the preview volume buttons set the level of the preview source. A source whose fader is at -inf stays there, so nothing is heard early: only the transition target changes, and the transition fades it up to that level. Each press is shown in the status box's `Last press` line. A menu pick is also answered privately; a volume button only when it could not do what was asked, or while mute is on.
 
+The bot replaces the status box every 50 minutes, because Discord takes half a minute to edit an older message. The new box is sent without a notification sound; the old one keeps working for 2 more minutes and is then deleted (or loses its buttons). One edit of the box is out at a time, for 15 s at most; a new box also comes when Discord says the old one is gone, or after 3 failed edits in a row.
+
 The status box also shows the preview source's peak before the fader, held over the last 10 seconds, and what that peak becomes at the transition target:
 
 `Preview peak: -7.5 dB, at the target of -12.5 dB: -20.0 dB`

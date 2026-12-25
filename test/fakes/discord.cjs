@@ -17,10 +17,18 @@ class FakeMessage extends Recorder {
   editable = true
   createdAt = new Date()
   failEdits = false
+  failDelete = false
+  deleted = false
 
   constructor(payload) {
     super()
     this.payload = payload
+  }
+
+  async delete() {
+    this.record('delete', [])
+    if (this.failDelete) throw new Error('synthetic: missing permissions')
+    this.deleted = true
   }
 
   async edit(payload) {
