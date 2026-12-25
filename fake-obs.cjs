@@ -117,7 +117,10 @@ class FakeObs extends EventEmitter {
         if (!items) throw this.#notFound(`group ${data.sceneName}`)
         return { sceneItems: structuredClone(items) }
       }
-      case 'GetSceneList': return { scenes: Object.keys(this.scenes).map(sceneName => ({ sceneName })) }
+      case 'GetSceneList': return {
+        scenes: Object.keys(this.scenes).map(sceneName => ({ sceneName })),
+        currentProgramSceneName: this.program, currentPreviewSceneName: this.studioMode ? this.preview : null,
+      }
       case 'GetStudioModeEnabled': return { studioModeEnabled: this.studioMode }
       case 'GetInputList': return {
         inputs: Object.keys(this.inputs).map((inputName) => ({

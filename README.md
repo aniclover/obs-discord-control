@@ -18,6 +18,8 @@ After the program or preview scene changes, every media source the bot handles (
 
 `/obs mute_preview muted:True` sets every media source of the preview scene to -inf, except those also in Program, and says so. The blue 🔇 button after 🔊 in the preview row does the same and tells only the presser what it did not silence. Neither changes the Transition Target Volume. The preview row is play/pause, reload, softer, louder, mute; the picture button (🖼️) is on the Blur/Mute row.
 
+Transition is refused while Preview and Program show the same scene: there is nothing to transition to. A source that the incoming scene shows too is never faded down: first in both scenes, it goes from its level straight to the Transition Target Volume; otherwise it keeps its level.
+
 ## RTMP All
 
 The `RTMP All` scene carries the audio meters and audio path of the media sources. The bot keeps the items of the program and preview sources switched on there and all others off. After a scene change it reads the item list, sets every item (also one added since it connected, and every item of a source), then reads the list back once and corrects a difference. A program or preview scene that could not be read is read again, 3 times, 2 s apart; until it is read, nothing is switched off. With Studio Mode off there is no preview, and only the program items are on. A failed request does not stop the others; the sync is tried again 3 times, 2 s apart, and then logged with the source's name. A source in Program that could still not be switched on is also named in the status box, to be switched on by hand in OBS; the line goes away when a later sync succeeds. There is no polling: a change made by hand in `RTMP All` is corrected at the next scene change.

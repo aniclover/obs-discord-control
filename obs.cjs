@@ -26,6 +26,8 @@ const METER_GRACE_MS = 1000
 // A sync of "RTMP All" with a failed request, and a program or preview scene that could not be read, are tried
 // again this many times, this far apart.
 const RTMP_RETRIES = 3
+// The check before a Transition. Discord takes an answer to a click for 3 s.
+const PRESS_CHECK_MS = 2000
 const RTMP_RETRY_MS = 2000
 
 // Who holds the blur, and with it what the picture should be. 'auto': the copyright watch. 'button': on until the
@@ -272,12 +274,12 @@ module.exports.ObsManager = class {
    * Every request to OBS goes through here, so none stays pending: it is rejected when the connection closes
    * or when no answer comes in time.
    */
-  #call(request, data) {
+  #call(request, data, timeoutMs = this.#requestTimeoutMs) {
     let fail, timer
     return new Promise((resolve, reject) => {
       fail = (why) => reject(Object.assign(new Error(`${why} to ${request}`), {unanswered: true}))
       this.#pendingRequests.add(fail)
-      timer = setTimeout(() => fail(`no answer from OBS`), this.#requestTimeoutMs)
+      timer = setTimeout(() => fail(`no answer from OBS`), timeoutMs)
       this.obs.call(request, data).then(resolve, reject)
     }).finally(() => {
       clearTimeout(timer)
@@ -323,11 +325,15 @@ module.exports.ObsManager = class {
   #levelsToSave(name, {base, moved}) {
     const press = this.#press
     if (!press || moved) return {base}
-    const {programSource, previewSource, programDB, previewDB, targetDB} = press
+    const {programSource, previewSource, previewSources, programDB, previewDB, targetDB} = press
     if (name === previewSource?.sourceName) {
+      // First in both scenes: it goes straight to the target, also downwards.
+      if (name === programSource?.sourceName) return {base: previewDB, after: targetDB}
       return {base: previewDB, after: targetDB > MUTE_DB ? Math.max(previewDB, targetDB) : previewDB}
     }
-    if (name === programSource?.sourceName) return {base: programDB, after: SILENT_DB}
+    if (name === programSource?.sourceName) {
+      return previewSources.some((s) => s.sourceName === name) ? {base: programDB} : {base: programDB, after: SILENT_DB}
+    }
     return {base}
   }
 
@@ -1533,10 +1539,11 @@ module.exports.ObsManager = class {
   #transitionRunning = false
   // The sources of the bot's transition while it is running: the mute holds them too.
   #transitionNames = new Set()
+  #transitionAsking = false // a press is asking OBS which scenes are up
 
   async transition() {
     if (!this.isConnected) return;
-    if (this.#transitionRunning) {
+    if (this.#transitionRunning || this.#transitionAsking) {
       return { ignored: true, notice: 'A transition is already running.' }
     }
     const notRead = ['preview', 'program'].filter((side) => this.#notRead[side])
@@ -1544,9 +1551,6 @@ module.exports.ObsManager = class {
       for (const side of notRead) this.#logFailure(this.#readAgain(side))
       return { ignored: true, notice: `The bot has not read the ${notRead.join(' and ')} scene from OBS yet. Reading it again: press Transition again in a few seconds.` }
     }
-    this.#transitionRunning = true
-    this.#botAwaitingEnd = true
-    this.#botTransitions++
     // Nothing of this transition is sent once this connection has closed.
     const connection = this.#connection.signal
 
@@ -1567,6 +1571,20 @@ module.exports.ObsManager = class {
       fadeMs: this.transitionCrossfadeDurationSecs * 1000,
       visualDelayMs: this.transitionVisualDelaySecs * 1000,
     }
+
+    // With one scene on both sides the crossfade would take the source on air down.
+    this.#transitionAsking = true
+    try {
+      const refusal = await this.#sameScene(press)
+      if (refusal) return { ignored: true, notice: refusal }
+    } finally {
+      this.#transitionAsking = false
+    }
+    if (connection.aborted) return
+
+    this.#transitionRunning = true
+    this.#botAwaitingEnd = true
+    this.#botTransitions++
 
     // Crossfade audio in NUDGE_DB increments to the target over the fade time. Refused volume writes end up
     // in `refused`, by source name; `written` holds the sources a write was sent for. Every request of the
@@ -1648,6 +1666,24 @@ module.exports.ObsManager = class {
     })
     // failure resolves once the transition is over: null, or the one message for the operator.
     return { ignored: false, failure }
+  }
+
+  /**
+   * Why the press is refused, or null. By the cached names, or by what OBS answers now: an event may still be on its
+   * way. Without an answer nothing is sent.
+   */
+  async #sameScene(press) {
+    const same = 'Preview and Program show the same scene: there is nothing to transition to.'
+    if (press.programScene === press.previewScene) return same
+    try {
+      // One request for both, so they are of one moment.
+      const {currentProgramSceneName, currentPreviewSceneName} =
+        await this.#call('GetSceneList', undefined, Math.min(PRESS_CHECK_MS, this.#requestTimeoutMs))
+      return currentProgramSceneName === currentPreviewSceneName ? same : null
+    } catch (err) {
+      console.log('Transition: could not ask OBS which scenes are up: '+err)
+      return 'OBS did not say which scenes are up, so nothing was sent. Press Transition again.'
+    }
   }
 
   /**
@@ -1958,7 +1994,7 @@ module.exports.ObsManager = class {
     }
   }
 
-  async #crossfadeTransitionToTarget({ programSource, previewSource, targetDB, fadeMs, playUnanswered }, run) {
+  async #crossfadeTransitionToTarget({ programSource, previewSource, previewSources, targetDB, fadeMs, playUnanswered }, run) {
     if (!this.isConnected || !programSource || !previewSource) return;
 
     // OBS mute silences nothing on the stream (#4) and only hides the meter: clear one someone set.
@@ -1977,10 +2013,14 @@ module.exports.ObsManager = class {
     const liftPreview = previewAtFloor && targetDB > MUTE_DB
     // The fade goes up from the floor, also after a refused lift.
     const previewStartDB = liftPreview ? MUTE_DB : previewDB
+    // A source the incoming scene shows too stays on the air. First in both scenes, it is one fader: it goes from
+    // where it is to the target, by the incoming fade alone.
+    const same = programSource.sourceName === previewSource.sourceName
+    const stays = previewSources.some((s) => s.sourceName === programSource.sourceName)
     // The preview only moves up: one already at or above the target is left alone, as before #4.
-    const previewFades = (!previewAtFloor || liftPreview) && previewStartDB < targetDB
+    const previewFades = (!previewAtFloor || liftPreview) && (same ? previewStartDB !== targetDB : previewStartDB < targetDB)
     // The program only moves down: one already at or below the floor gets the -inf write and no fade.
-    const programFades = programDB > MUTE_DB
+    const programFades = !stays && programDB > MUTE_DB
     const previewSteps = previewFades ? fadeSteps(previewStartDB, targetDB) : 0
     const programSteps = programFades ? fadeSteps(programDB, MUTE_DB) : 0
     console.log(`Crossfade: ${previewSteps} nudges of ${previewSource.sourceName}, ${programSteps} of ${programSource.sourceName}`)
@@ -2019,6 +2059,7 @@ module.exports.ObsManager = class {
     // The old program ends at -inf and stays there: muted at 0 dB it would still be heard (#4). A fader
     // between the floor and -inf is not silent either, so it is silenced here too. Only after both fades: until
     // the incoming source is up, this one is what the stream hears.
+    if (stays) return
     await this.#transitionWrite(programSource, run,
       async () => { programSource.dB = await this.#setLevel(programSource, SILENT_DB, {transition: true}) }, {silencing: true})
   }

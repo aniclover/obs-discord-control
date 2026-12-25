@@ -300,7 +300,7 @@ const rows = {
   'finding 3, OBS stops answering from the play request on: nothing lowered, the guard is free at 21 s': async (s) => {
     s.preview('Scene C')
     await s.advance(10)
-    s.lose(() => true)
+    s.lose((req) => req !== 'GetSceneList') // the check before the press is answered
     const pressed = s.press() // waits on the play request
     await s.advance(6000)
     s.preview('Scene B')

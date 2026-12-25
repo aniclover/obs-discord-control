@@ -309,7 +309,10 @@ test('#22 a preview event during the lift does not redirect the running fade', a
   const { m, show, fake, lastWrite } = await studio(t, { swapOnTrigger: false })
   m.transitionTargetDB = -12.5
   fake.delayMs = 50
-  await m.transition()
+  const pressed = m.transition()
+  await advance(t, 50) // the check before the press
+  await advance(t, 50) // the play request
+  await pressed
   await advance(t, 60) // the play request is done, the lift is in flight
   show('Scene A', 'Scene B')
   await advance(t, 30000)
@@ -544,7 +547,7 @@ test('#25 nothing is answered, with a local clip coming in: the guard still clea
   fake.inputs['REC 1'].volumeDb = -100
   show('Scene A', 'Scene C')
   await advance(t, 10)
-  unanswered(fake, () => true)
+  unanswered(fake, (req) => req !== 'GetSceneList') // the check before the press is answered
   let cleared = false
   m.transition().then(({ failure }) => failure.then(() => { cleared = true }))
   await advance(t, 21000)
