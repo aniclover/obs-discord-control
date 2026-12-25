@@ -7,8 +7,11 @@ function manager(program, preview) {
   const m = new ObsManager({ get: () => undefined }, null)
   const calls = []
   m.obs.connect = async () => { throw new Error('no OBS in tests') }
-  m.obs.call = async (name, args) => { calls.push({ name, ...args }); return pair(m, name) }
+  m.obs.call = async (name, args) => { calls.push({ name, ...args }); if (name === 'TriggerStudioModeTransition') m.programSceneName = m.previewSceneName // OBS takes the incoming scene
+    return pair(m, name) }
   m.isConnected = true
+  m.programSceneName = 'Scene A'
+  m.previewSceneName = 'Scene B'
   m.programSources = program ? [program] : []
   m.previewSources = preview ? [preview] : []
   m.transitionCrossfadeDurationSecs = 0.2
@@ -17,7 +20,8 @@ function manager(program, preview) {
 }
 // What a stubbed client answers to the scene-name reads: the pair the manager already has.
 const pair = (m, name) => ({ GetCurrentProgramScene: { currentProgramSceneName: m.programSceneName },
-  GetCurrentPreviewScene: { currentPreviewSceneName: m.previewSceneName } })[name]
+  GetCurrentPreviewScene: { currentPreviewSceneName: m.previewSceneName },
+  GetSceneList: { currentProgramSceneName: m.programSceneName, currentPreviewSceneName: m.previewSceneName } })[name]
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const volumes = (calls, inputName) => calls.filter((c) => c.name === 'SetInputVolume' && c.inputName === inputName)
 
@@ -79,10 +83,10 @@ test('setting or nudging the volume of a preview source at -inf changes the targ
   assert.deepStrictEqual(calls, [])
 })
 
-test('an audible preview source still follows the volume setting', async () => {
+test('an audible preview source still follows the volume setting down', async () => {
   const { m, calls } = manager(null, { sourceName: 'REC 2', dB: -20, muted: false })
-  await m.setPreviewSourceVolume(-12.5)
-  assert.deepStrictEqual(calls, [{ name: 'SetInputVolume', inputName: 'REC 2', inputVolumeDb: -12.5 }])
+  await m.setPreviewSourceVolume(-22.5)
+  assert.deepStrictEqual(calls, [{ name: 'SetInputVolume', inputName: 'REC 2', inputVolumeDb: -22.5 }])
 })
 
 test('mute_preview sends the fader to -inf; unmute brings it to the target', async () => {
@@ -101,7 +105,11 @@ test('a slow OBS never overlaps two fade ticks or takes a fader past the target'
   const maxInFlight = new Map()
   m.obs.call = async (name, args) => {
     calls.push({ name, ...args })
-    if (name !== 'SetInputVolume') return pair(m, name)
+    if (name !== 'SetInputVolume') {
+      // OBS takes the incoming scene and, as Studio Mode does, puts the old one in preview
+      if (name === 'TriggerStudioModeTransition') [m.programSceneName, m.previewSceneName] = [m.previewSceneName, m.programSceneName]
+      return pair(m, name)
+    }
     const current = (inFlight.get(args.inputName) ?? 0) + 1
     inFlight.set(args.inputName, current)
     maxInFlight.set(args.inputName, Math.max(maxInFlight.get(args.inputName) ?? 0, current))
@@ -132,6 +140,8 @@ for (const programDB of [-79, -100, -Infinity]) {
     m.obs.call = async (name, args) => {
       calls.push({ name, ...args })
       if (name === 'SetInputVolume') await new Promise((resolve) => setTimeout(resolve, 40))
+      // OBS takes the incoming scene and, as Studio Mode does, puts the old one in preview
+      if (name === 'TriggerStudioModeTransition') [m.programSceneName, m.previewSceneName] = [m.previewSceneName, m.programSceneName]
       return pair(m, name)
     }
     m.transitionTargetDB = -12.5
@@ -173,6 +183,8 @@ test('fade writes are paced one per tick at the crossfade duration', async () =>
   m.obs.call = async (name, args) => {
     calls.push({ name, ...args })
     if (name === 'SetInputVolume' && args.inputName === 'REC 2') stamps.push(Date.now())
+    // OBS takes the incoming scene and, as Studio Mode does, puts the old one in preview
+    if (name === 'TriggerStudioModeTransition') [m.programSceneName, m.previewSceneName] = [m.previewSceneName, m.programSceneName]
     return pair(m, name)
   }
   m.transitionTargetDB = -78

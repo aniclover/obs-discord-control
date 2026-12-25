@@ -5,6 +5,40 @@ Discord bot for controlling OBS hubs for multi-performer festivals
 
 Copy `config.yaml.template` to `config.yaml` and fill it in. `config.yaml` holds the Discord token and is never committed.
 
+## Faders after a scene change
+
+After the program or preview scene changes, every media source the bot handles (in program, in preview or in `RTMP All`) that is not in Program is set to -inf. Microphones, desktop audio and other inputs are not touched.
+
+- A source in Program is never lowered. After a change the bot's crossfade did not make (a cut, or a change in OBS), the first media source of the program scene is raised to the Transition Target Volume if it is at -inf; one above -inf keeps its level.
+- The bot waits while a transition runs and while the program scene is not read; a newer scene change replaces the older pass.
+- A stopped transition leaves the levels as its message says; the next scene change lowers as usual. If a third scene is on program then, its first source is brought up at once, and the transition's two sources, where that scene does not show them, go to -inf: without waiting if the transition was never triggered in OBS, else once OBS has no transition running.
+- While mute is on nothing is raised, and mute off does not bring back a source that has left Program.
+- A source that Program shows through a nested scene or a group is in Program too: it is never lowered, not by the crossfade either when the incoming scene shows it that way. The bot does not raise it either; one it had lowered is named in the status box.
+- A pass with a refused request is tried again 3 times, 2 s apart. What OBS refused is named in the status box until a later pass succeeds.
+- Connecting or reconnecting moves no fader.
+
+`/obs mute_preview muted:True` sets every media source of the preview scene to -inf, except those also in Program, and says so. The blue 🔇 button after 🔊 in the preview row does the same and tells only the presser what it did not silence. During a transition both are refused, and so is `muted:False`. Neither changes the Transition Target Volume. The preview row is play/pause, reload, softer, louder, mute; the picture button (🖼️) is on the Blur/Mute row.
+
+Transition is refused while Preview and Program show the same scene: there is nothing to transition to. From a scene without a media source, the Transition fades the incoming source up. A source that the incoming scene shows too is never faded down: first in both scenes, it goes up from its level to the Transition Target Volume, and stays where it is if that is lower; otherwise it keeps its level. The press is also refused when OBS shows other scenes than the bot had at the press.
+
+## RTMP All
+
+The `RTMP All` scene carries the audio meters and audio path of the media sources. The bot keeps the items of the program and preview sources switched on there and all others off. After a scene change it reads the item list, sets every item (also one added since it connected, and every item of a source), then reads the list back once and corrects a difference. A program or preview scene that could not be read is read again, 3 times, 2 s apart; until it is read, nothing is switched off. With Studio Mode off there is no preview, and only the program items are on. A failed request does not stop the others; the sync is tried again 3 times, 2 s apart, and then logged with the source's name. A source in Program that could still not be switched on is also named in the status box, to be switched on by hand in OBS; the line goes away when a later sync succeeds. There is no polling: a change made by hand in `RTMP All` is corrected at the next scene change.
+
+## Preview dB
+
+The "Preview dB" menu, `/obs preview_volume` and the preview volume buttons set the level of the preview source. A source whose fader is at -inf stays there, so nothing is heard early: only the transition target changes, and the transition fades it up to that level. A pick never raises the preview: one that is already audible follows it down, not up. Neither a pick nor a volume button moves a source that is also in Program. Each press is shown in the status box's `Last press` line. A menu pick is also answered privately; a volume button only when it could not do what was asked, or while mute is on.
+
+The bot replaces the status box every 50 minutes, because Discord takes half a minute to edit an older message. The new box is sent without a notification sound; the old one keeps working for 2 more minutes and is then deleted (or loses its buttons). One edit of the box is out at a time, for 15 s at most; a new box also comes when Discord says the old one is gone, or after 3 failed edits in a row.
+
+The status box also shows the preview source's peak before the fader, held over the last 10 seconds, and what that peak becomes at the transition target:
+
+`Preview peak: -7.5 dB, at the target of -12.5 dB: -20.0 dB`
+
+Pick the "Preview dB" that brings the last number to about -20. The fader is not touched to measure this. Without a number the line says why: `no sound yet (is it playing?)`, `OBS sends no level for this source` (OBS meters only active sources), `waiting for the level from OBS`, `no preview source` or `OBS is not connected`. The number follows a new target at once, and new sound at the next status refresh.
+
+When another source at -inf comes into preview, the target goes back to `obs.defaultTargetDb` (0 dB without it, see `config.yaml.template`).
+
 ## Timetable row
 
 With `tt_row_scene`, `tt_row_item`, `tt_row_first_offset` and `tt_row_height` set (see `config.yaml.template`), the status box shows where the timetable stands. The bot reads the item's vertical position (`positionY`) over obs-websocket. The row is 1 + (position − first offset) ÷ row height.
@@ -38,7 +72,7 @@ OBS_HUB_WS_ADDRESS=ws://<obs-host>:4455 OBS_HUB_WS_PASSWORD=... node hub-check.c
 
 OBS must be in Studio Mode with a media source in both program and preview, and program and preview must be different scenes: with the same scene on both sides the check refuses (`FAIL  precondition: ...`, exit `1`) before changing anything. The check plays media, moves faders and clears OBS mute. It records every fader, mute, media state, `Blur` filter state and "RTMP All" scene item before touching it and restores them all on every exit — normal end, a failed step, Ctrl-C (`SIGINT`), `SIGTERM`, or a lost obs-websocket connection (it reconnects once) — one source at a time, keeping going when one restore fails. It uses temporary blur and mute state files, so the bot's own `blur-state.json` and `mute-state.json` are never overwritten. It never starts a stream and needs no Discord token.
 
-Meters: it reads the `InputVolumeMeters` event and takes index 1 of each channel's `[magnitude, peak, inputPeak]` — the peak after the fader, which is what monitoring follows. Index 2 is measured before the fader. A meter counts as a level above -70 dBFS; below that is silence. A -80 dB fader measured about -62 dBFS in the mix (#4), so that leak fails the silence steps.
+Meters: it reads the `InputVolumeMeters` event and takes index 1 of each channel's `[magnitude, peak, inputPeak]` — the peak after the fader, which is what monitoring follows. Index 2 is measured before the fader, and only the preview-peak step uses it. A meter counts as a level above -70 dBFS; below that is silence. A -80 dB fader measured about -62 dBFS in the mix (#4), so that leak fails the silence steps.
 
 It prints one `PASS`/`FAIL` line per step and exits `1` if any step fails:
 
@@ -49,12 +83,13 @@ It prints one `PASS`/`FAIL` line per step and exits `1` if any step fails:
 5. a full transition (the `transition` button) swaps program and preview;
 6. the outgoing source's fader is -inf (obs-websocket reports -100 dB) and its OBS mute is off;
 7. the new program source is heard and `Master` carries no other media source;
-8. silencing the new program source takes `Master` to -inf;
-9. the original program and preview scenes are restored by name after OBS's transition-ended event and transition cursor reaches 1.0 (the restore never triggers a studio transition); if the wait runs out, the step fails and names the scenes to set by hand;
-10. the `Blur` filters the manager switched off are restored to the step 1 state;
-11. every fader and mute the check touched is restored;
-12. media playback is restored;
-13. the "RTMP All" scene items are restored to the step 1 snapshot.
+8. the old program source, now in preview at -inf, reports an input peak before the fader above -70 dBFS. The step name says whether it is a `live source` or a `recording` (run the check once with each in program to cover both);
+9. silencing the new program source takes `Master` to -inf;
+10. the original program and preview scenes are restored by name after OBS's transition-ended event and transition cursor reaches 1.0 (the restore never triggers a studio transition); if the wait runs out, the step fails and names the scenes to set by hand;
+11. the `Blur` filters the manager switched off are restored to the step 1 state;
+12. every fader and mute the check touched is restored;
+13. media playback is restored;
+14. the "RTMP All" scene items are restored to the step 1 snapshot.
 
 A restore that fails is printed as `FAIL` and the run exits `1`. The restore reads OBS back after writing: every `Blur` filter, "RTMP All" item and fader still changed is named in the `FAIL` detail and again under `still changed in OBS`. The scene restore waits for any running transition (its transition-ended event, then the cursor; a scene override does not follow the selected transition's cursor), sets the program only when it differs, waits for that transition, then sets the preview and reads both back; if a wait runs out it prints the program and preview to set by hand. If the connection dropped while a transition was running and its end event was missed, the restore gives the cursor 20 s and then decides from the cursor instead of failing the scenes as still running. Ctrl-C and `SIGTERM` print `stopping and restoring OBS, please wait`, then restore before exiting. The restore code is shared with the blur and cover checks (`hub-check-restore.cjs`).
 
@@ -92,7 +127,9 @@ While mute is on, these hold:
 - A fader a person moves is left where they put it, a transition included, until the next `/obs mute state:on` or `Mute` press that turns mute on. A level the bot sent and got no answer for is never taken for a person's move.
 - The volume buttons, preview `Unmute` and preview volume change only the base level, and say that it takes effect when mute goes off.
 
-Mute off puts every held source at its base level: a source found at -inf stays there, one that left the program by a cut made in OBS gets its level back, the source a transition brought in goes to the target and the one it faded out stays at -inf. A person's level wins over the target.
+After a scene change under a mute the watch does not turn mute off before the faders have been seen to: while the bot waits to try a refused request again, mute stays on, for at most three more tries, 2 s apart. It never stays on because those failed. A mute that goes off before this is done, or after it was given up, raises only sources that are in Program; with the program scene not read, the status box names the sources to check.
+
+Mute off puts every held source at its base level: a source found at -inf stays there, one that left the program by a cut made in OBS stays at -inf (see [Faders after a scene change](#faders-after-a-scene-change)), the source a transition brought in goes to the target and the one it faded out stays at -inf. A person's level wins over the target.
 
 The status box shows `Mute: on (manual)` only once every held source and every media source of the program and preview scenes reads -inf; until then it shows `Mute: NOT CONFIRMED, sound may be on`. A write OBS refuses or does not answer is checked by reading the fader back, and tried again every 2 s. A mute fails, says so and leaves a running transition alone only when OBS refuses to silence a source of the program, or one a running transition brings in, or when the program sources cannot be read. A refusal on any other held source leaves mute on, not confirmed and retried, and it is silenced again before a transition switches. The flag and the base levels are saved in `mute_state_file` (default `mute-state.json` next to `blur_state_file`) before each write; during a transition both the level from before the press and the one for after it are saved, and a restart picks by the scene in program. A saved manual mute stays on after a restart. A saved `source: auto` mute from an older version is cleared on restart and the sound comes back at its base levels, also when the watch is unreachable. When OBS cannot be reached while a step is due, the step is done after the reconnect. The blur step is logged with its time (`Cover: blur on after ... ms`).
 

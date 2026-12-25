@@ -1,6 +1,6 @@
 
 const { ObsManager } = require('./obs.cjs');
-const { REST, Routes, Interaction, Channel, Message, EmbedBuilder, ActionRowBuilder, ButtonBuilder, StringSelectMenuBuilder, StringSelectMenuInteraction, SlashCommandBuilder, escapeMarkdown } = require('discord.js');
+const { REST, Routes, Interaction, Channel, Message, EmbedBuilder, ActionRowBuilder, ButtonBuilder, StringSelectMenuBuilder, StringSelectMenuInteraction, SlashCommandBuilder, escapeMarkdown, MessageFlags, RESTJSONErrorCodes } = require('discord.js');
 
 const commands = [
   new SlashCommandBuilder()
@@ -63,7 +63,15 @@ const commands = [
 ];
 
 const STATUSBOX_UPDATE_INTERVAL_MS = 10000;
-const STATUSBOX_TTL_MS = 24*60*60*1000;
+// Discord takes half a minute for an edit of a message that is over an hour old.
+const STATUSBOX_TTL_MS = 50*60*1000;
+const STATUSBOX_EDIT_TIMEOUT_MS = 15000;
+const STATUSBOX_EDIT_RETRY_MS = 2000;
+const STATUSBOX_EDIT_FAILURES = 3; // in a row, then a new box
+const STATUSBOX_SEND_RETRY_MS = 60000;
+const STATUSBOX_OLD_MS = 2*60*1000; // how long a replaced box stays
+
+const STATUSBOX_FIELD_MAX = 1024; // Discord refuses a longer field, and with it the whole box
 
 const statusEmbed = new EmbedBuilder()
   .setColor('#0099ff')
@@ -105,16 +113,16 @@ const previewButtonActionRow = new ActionRowBuilder()
       .setEmoji('🔃')
       .setStyle('Primary'),
     new ButtonBuilder()
-      .setCustomId('prevRetransform')
-      .setEmoji('🖼️')
-      .setStyle('Primary'),
-    new ButtonBuilder()
       .setCustomId('prevSofter')
       .setEmoji('🔈')
       .setStyle('Primary'),
     new ButtonBuilder()
       .setCustomId('prevLouder')
       .setEmoji('🔊')
+      .setStyle('Primary'),
+    new ButtonBuilder()
+      .setCustomId('prevMute')
+      .setEmoji('🔇')
       .setStyle('Primary')
   )
 
@@ -173,7 +181,11 @@ const blurMuteButtonActionRow = new ActionRowBuilder()
     new ButtonBuilder()
       .setCustomId('mute')
       .setLabel('Mute')
-      .setStyle('Secondary')
+      .setStyle('Secondary'),
+    new ButtonBuilder()
+      .setCustomId('prevRetransform')
+      .setEmoji('🖼️')
+      .setStyle('Primary')
   )
 
 
@@ -188,6 +200,54 @@ const BUTTON_NAMES = {
   progReload: 'Program reload (🔃)',
   ttAdvance: 'Timetable advance (➡️)',
   ttRetract: 'Timetable retract (⬅️)'
+}
+
+const PREVIEW_FAILED = {
+  disconnected: 'nothing changed, OBS is not connected.',
+  'no-source': 'nothing changed, there is no preview media source.',
+  refused: 'nothing changed, OBS refused the volume write.',
+  unanswered: 'OBS did not answer. The change may have worked; check the status box.'
+}
+
+const leftAlone = (names) => `Left alone, also in Program: ${names.join(', ')}`
+
+/** What silencing the preview did, from ObsManager's answer: the button and /obs mute_preview. */
+function describePreviewMute(result) {
+  if (!result) return 'No preview source'
+  if (result.refused) return `Nothing changed: ${result.refused}.`
+  return [
+    result.silenced.length > 0 ? `Preview set to -inf: ${result.silenced.join(', ')}` : 'Nothing changed',
+    result.failed.length > 0 ? `Could not set: ${result.failed.join(', ')}` : null,
+    result.shared.length > 0 ? leftAlone(result.shared) : null
+  ].filter(Boolean).join('. ')
+}
+
+/** What a preview level press did, from ObsManager's answer: the menu, /obs preview_volume and the nudge buttons. */
+function describePreviewLevel({failed, targetDB, dB, moved, reading, noSource, stays}, muted) {
+  const db = (value) => `${Number(value.toFixed(1))} dB`
+  if (failed) {
+    // A nudge moves the target even when the fader could not be written.
+    if (targetDB === undefined) return `Preview dB: ${PREVIEW_FAILED[failed]}`
+    const what = failed === 'refused' ? 'OBS refused the volume write.' : 'OBS did not answer the volume write.'
+    return `Preview dB: ${what} The transition target is now ${db(targetDB)}.`
+  }
+  let text
+  if (noSource) text = `there is no preview media source; the transition target is now ${db(dB)}`
+  else if (reading) text = `the next transition fades up to ${db(dB)} (the preview scene is still being read, no fader moved)`
+  else if (stays === 'program') text = `the transition target is now ${db(dB)}; no fader moved, the source is on air or Program is being read`
+  else if (stays === 'lower') text = `the next transition fades up to ${db(dB)} (a pick does not raise the preview: it stays at its lower level until then)`
+  else if (!moved) text = `the next transition fades up to ${db(dB)} (the preview stays silent until then)`
+  else text = muted ? `preview level set to ${db(dB)}` : `preview now at ${db(dB)}`
+  return `Preview dB: ${text}${muted ? `. ${MUTED_PRESS}` : ''}`
+}
+
+// Why the box has no preview peak.
+const NO_PEAK = {
+  disconnected: 'OBS is not connected',
+  'no-source': 'no preview source',
+  waiting: 'waiting for the level from OBS',
+  silent: 'no sound yet (is it playing?)',
+  'no-level': 'OBS sends no level for this source'
 }
 
 // An OBS request can fail where nobody waits for the outcome: log it, do not crash.
@@ -210,34 +270,95 @@ module.exports.CommandManager = class {
   #statusInterval = null;
   #replacing = false;
   #presses = 0;
-  #lastPress = null; // {n, line}: the newest Blur or Mute button press that did something
+  #lastPress = null; // {n, line, target?}: the newest press shown in the box
+  #editing = null; // the edit of the current box that is on its way to Discord
+  #editAgain = false; // and the box has changed since
+  #editFailures = 0; // in a row
+  #retrying = false; // a failed edit is waiting to be tried again
+  #sendAfter = 0; // no new box before this time, after one that could not be sent
+  #timers = new Set();
   
   async #updateStatusTick() {
-    if (this.#ready && this.message && this.message.editable) {
-      let age = Date.now() - this.message.createdAt;
-      if (age > STATUSBOX_TTL_MS) {
-        this.#replaceStatusBox();
-        return;
-      }
-  
-      try {
-        // await this.message.edit(msgTemplateFn(this.#timestamp(), this.obs))
-        this.#updateEmbed();
-        await this.message.edit({embeds: [statusEmbed]})
-      } catch(err) {
-        console.log("Error when updating status: "+err)
-        this.#replaceStatusBox();
-      }
+    if (!this.#ready) return;
+    if (!this.message) return this.#replaceStatusBox();
+    if (!this.message.editable) return;
+    // The old box is edited until the new one is there.
+    if (Date.now() - this.message.createdAt > STATUSBOX_TTL_MS) this.#replaceStatusBox();
+
+    // Every edit of the box goes through here, one at a time: the client sends queued edits one by one, so the box
+    // would fall minutes behind.
+    if (this.#editing) {
+      this.#editAgain = true;
+      return;
+    }
+    const edit = this.#editing = {};
+    const message = this.message;
+    let failure = null;
+    let late = false;
+    try {
+      // await this.message.edit(msgTemplateFn(this.#timestamp(), this.obs))
+      this.#updateEmbed();
+      late = await this.#editBox(message);
+    } catch (err) {
+      failure = err;
+    }
+    // The box has been replaced meanwhile: what became of this edit changes nothing.
+    if (edit !== this.#editing) return;
+    this.#editing = null;
+    const again = this.#editAgain;
+    this.#editAgain = false;
+    if (!failure && !late) {
+      this.#editFailures = 0;
+      if (again) this.#updateStatusTick();
+      return;
+    }
+    console.log('Error when updating status: ' + (failure ?? 'no answer from Discord'));
+    this.#editFailures++;
+    if (failure?.code === RESTJSONErrorCodes.UnknownMessage || this.#editFailures >= STATUSBOX_EDIT_FAILURES) {
+      this.#replaceStatusBox({failed: true});
+    }
+    // With the state of that moment. An edit that got no answer has had its wait.
+    if (late) this.#updateStatusTick();
+    else if (!this.#retrying) {
+      this.#retrying = true;
+      this.#later(STATUSBOX_EDIT_RETRY_MS, () => {
+        this.#retrying = false;
+        this.#updateStatusTick();
+      });
     }
   }
-  
-  /** One new box however many edits of the old one failed. A box that could not be sent is tried at the next update. */
-  async #replaceStatusBox() {
-    if (this.#replacing) return
+
+  /** Resolves to true if Discord has not answered in time; what it answers later changes nothing. Rejects if it fails. */
+  async #editBox(message) {
+    let timer
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, STATUSBOX_EDIT_TIMEOUT_MS, true) })
+    try {
+      return await Promise.race([message.edit({embeds: [statusEmbed]}).then(() => false), late])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  #later(ms, work) {
+    const timer = setTimeout(() => {
+      this.#timers.delete(timer)
+      work()
+    }, ms)
+    this.#timers.add(timer)
+  }
+
+  /**
+   * One new box however many edits of the old one failed. A box that could not be sent is tried again a minute
+   * later, or at once for /obs status (`asked`). So is one that replaced a failing box (`failed`) and fails too.
+   */
+  async #replaceStatusBox({asked = false, failed = false} = {}) {
+    if (this.#replacing || (!asked && Date.now() < this.#sendAfter)) return
     this.#replacing = true
     try {
       await this.#newStatusBox()
+      if (failed) this.#sendAfter = Date.now() + STATUSBOX_SEND_RETRY_MS
     } catch (err) {
+      this.#sendAfter = Date.now() + STATUSBOX_SEND_RETRY_MS
       console.log('Error when sending a new status box: '+err)
     } finally {
       this.#replacing = false
@@ -245,10 +366,33 @@ module.exports.CommandManager = class {
   }
 
   async #newStatusBox() {
-    this.message = await this.channel.send({embeds: [statusEmbed],
-      components: [sceneButtonActionRow, previewDBSelectRow, previewButtonActionRow, blurMuteButtonActionRow, programButtonActionRow]});
     this.#updateEmbed();
-    await this.message.edit({embeds: [statusEmbed]})
+    const message = await this.channel.send({embeds: [statusEmbed],
+      components: [sceneButtonActionRow, previewDBSelectRow, previewButtonActionRow, blurMuteButtonActionRow, programButtonActionRow],
+      // A box that takes another's place makes no sound.
+      ...(this.message && {flags: MessageFlags.SuppressNotifications})});
+    const old = this.message;
+    this.message = message;
+    // An edit of the old box that is still out holds nothing up.
+    this.#editing = null;
+    this.#editAgain = false;
+    this.#editFailures = 0;
+    if (old) this.#later(STATUSBOX_OLD_MS, () => this.#removeBox(old));
+    this.#updateStatusTick();
+  }
+
+  /** A replaced box, sent by this process: delete it, or else take its buttons off. */
+  async #removeBox(message) {
+    try {
+      await message.delete()
+    } catch (err) {
+      if (err?.code === RESTJSONErrorCodes.UnknownMessage) return
+      try {
+        await message.edit({components: []})
+      } catch (second) {
+        console.log(`Could not delete the old status box (${err}) or take its buttons off (${second})`)
+      }
+    }
   }
 
   #updateEmbed() {
@@ -271,12 +415,42 @@ module.exports.CommandManager = class {
       // { name: '\u200B', value: '\u200B' },
       { name: 'RTMP Server', value: this.srs.streamListMsg },
       // { name: '\u200B', value: '\u200B' },
-      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.#lastPress ? `\nLast press: ${this.#lastPress.line}` : ''}${timetableLine}` },
+      { name: 'OBS Hub', value: `Connected: \`${this.obs.isConnected}\`\nTransition Target Volume: \`${this.obs.transitionTargetDB} dB\`${this.#previewPeakLine()}\nTransition Crossfade: \`${this.obs.transitionCrossfadeDurationSecs} sec\`\nTransition Visual Delay: \`${this.obs.transitionVisualDelaySecs} sec\`\nBlur: ${this.#blurStatus()}\nMute: \`${this.#muteStatus()}\`${this.obs.faderNotice ? `\n⚠️ ${this.obs.faderNotice}` : ''}${this.#silentLine()}${this.#rtmpLine()}${this.#lastPressLine()}${timetableLine}`.slice(0, STATUSBOX_FIELD_MAX) },
       { name: 'Preview Scene', value: `${this.obs.previewSceneName}\n\`${previewSourcesString}\``, inline: true },
       { name: 'Program Scene', value: `${this.obs.programSceneName}\n\`${programSourcesString}\``, inline: true }
     )
   }
   
+  // The preview's peak before the fader, and what it is at the target: how the operator picks a "Preview dB".
+  #previewPeakLine() {
+    const peak = this.obs.previewPeak
+    if (!peak) return ''
+    if (peak.state !== 'level') return `\nPreview peak: ${NO_PEAK[peak.state]}`
+    // Added up from the rounded number, so the line adds up as read.
+    const before = Math.round(peak.dB * 10) / 10
+    const target = this.obs.transitionTargetDB
+    return `\nPreview peak: ${before.toFixed(1)} dB, at the target of ${target.toFixed(1)} dB: ${(before + target).toFixed(1)} dB`
+  }
+
+  // A preview level line says what a transition will do: once the target has moved on, it says that too.
+  #silentLine() {
+    return (this.obs.silentInProgram ?? []).map((name) =>
+      `\n⚠️ \`${name}\` is in Program at -inf: the bot lowered it while it was off air. Raise its fader in OBS to hear it`).join('')
+  }
+
+  #rtmpLine() {
+    return (this.obs.rtmpNotOn ?? []).map((name) =>
+      `\n⚠️ \`${name}\` is in Program but could not be switched on in "RTMP All": switch it on by hand in OBS`).join('')
+  }
+
+  #lastPressLine() {
+    if (!this.#lastPress) return ''
+    const {line, target} = this.#lastPress
+    const now = this.obs.transitionTargetDB
+    const replaced = target !== undefined && target !== now ? `; since replaced, the target is now ${now} dB` : ''
+    return `\nLast press: ${line}${replaced}`
+  }
+
   #blurStatus() {
     const {blurOn, blurSource} = this.obs
     const state = blurOn ? 'on' : 'off'
@@ -300,20 +474,34 @@ module.exports.CommandManager = class {
    * @param {StringSelectMenuInteraction} interaction
    */
   async #select(interaction) {
-    switch (interaction.customId) {
-      case "selectPreviewDB":
-        this.obs.setPreviewSourceVolume(parseFloat(interaction.values[0]))?.catch(logFailure);
-        break;
-      default:
-        console.log("Select menu id: "+interaction.customId+" value: "+interaction.values[0])
-    }
+    const pick = interaction.customId === 'selectPreviewDB'
+    const done = pick
+      ? this.#previewLevel(this.#startPress(interaction), this.obs.setPreviewSourceVolume(parseFloat(interaction.values[0]))) : null
+    if (!pick) console.log("Select menu id: "+interaction.customId+" value: "+interaction.values[0])
     try {
       // await interaction.reply({content: null, ephemeral: true});
       await interaction.deferUpdate();
     } catch (err) {
       // Expect an error because content is null, so do nothing
     }
-    if (interaction.customId === 'selectPreviewDB' && this.obs.muteOn) await this.#notify(interaction, MUTED_PRESS)
+    if (pick) await this.#notify(interaction, (await done)?.text)
+  }
+
+  /** Show in the box what a preview level press did. Resolves to {result, text}. */
+  async #previewLevel(press, pending) {
+    const result = await pending
+    if (!result) return null
+    const text = describePreviewLevel(result, this.obs.muteOn)
+    this.#showPress(press, text, result.failed ? undefined : result.targetDB)
+    return {result, text}
+  }
+
+  // A nudge is pressed again and again: the presser is only told what the box's fader and target do not show.
+  async #nudgePreview(interaction, pending) {
+    const done = await this.#previewLevel(this.#startPress(interaction), pending)
+    if (!done) return null
+    const {result, text} = done
+    return result.failed || result.noSource || this.obs.muteOn ? text : null
   }
 
   /** What a volume reply adds while the mute is on. */
@@ -337,9 +525,9 @@ module.exports.CommandManager = class {
   }
 
   /** A press posts nothing: a new message would move the buttons away from the next press. */
-  #showPress(press, what) {
+  #showPress(press, what, target) {
     if (this.#lastPress?.n > press.n) return
-    this.#lastPress = {n: press.n, line: `${what} ${press.by}`}
+    this.#lastPress = {n: press.n, line: `${what} ${press.by}`, target}
     this.#updateStatusTick()
   }
 
@@ -434,12 +622,13 @@ module.exports.CommandManager = class {
         notice = await this.obs.nudgeProgramSofter();
         break;
       case "prevLouder":
-        this.obs.nudgePreviewLouder();
-        if (this.obs.muteOn) notice = MUTED_PRESS;
+        failure = this.#nudgePreview(interaction, this.obs.nudgePreviewLouder());
         break;
       case "prevSofter":
-        this.obs.nudgePreviewSofter();
-        if (this.obs.muteOn) notice = MUTED_PRESS;
+        failure = this.#nudgePreview(interaction, this.obs.nudgePreviewSofter());
+        break;
+      case "prevMute":
+        failure = this.#mutePreview();
         break;
       case "prevPlayPause":
         failure = this.#named(interaction, this.obs.playPausePreviewSource());
@@ -481,6 +670,13 @@ module.exports.CommandManager = class {
 
     await this.#notify(interaction, notice)
     if (failure) await this.#notify(interaction, await failure)
+  }
+
+  // The presser is only told what was not silenced.
+  async #mutePreview() {
+    const result = await this.obs.mutePreviewSource()
+    if (result && !result.refused && result.failed.length === 0 && result.shared.length === 0) return null
+    return `Preview mute (🔇): ${describePreviewMute(result)}`
   }
 
   // Not awaited before the click is acknowledged: OBS may take longer than Discord waits.
@@ -541,6 +737,7 @@ module.exports.CommandManager = class {
           } else {
             this.obs.transitionTargetDB = db_target;
             interaction.reply(`Transition target volume set to ${db_target} dB`)
+            this.#updateStatusTick()
           }
           break;
           case "preview_volume":
@@ -548,25 +745,29 @@ module.exports.CommandManager = class {
             if (db_prev > 0) {
               interaction.reply("Requested target greater than 0 dB. Ignoring...");
             } else {
-              this.obs.setPreviewSourceVolume(db_prev)?.catch(logFailure)
-              interaction.reply(`Preview volume ${db_prev} dB (a preview source at -inf stays there until the transition)${this.#mutedNote()}`)
+              // Sent before Discord is answered: it is for the source in preview now. The write may take longer than
+              // Discord waits for a reply.
+              const done = this.#previewLevel(this.#startPress(interaction), this.obs.setPreviewSourceVolume(db_prev))
+              await interaction.deferReply()
+              await interaction.editReply({content: (await done).text})
             }
             break;
           case "mute_preview": {
             const muted = interaction.options.getBoolean('muted')
-            if (muted) {
-              const result = await this.obs.mutePreviewSource()
-              interaction.reply(result ? `Preview source ${result.sourceName} set to -inf${this.#mutedNote()}` : 'No preview source')
+            const result = muted ? await this.obs.mutePreviewSource() : await this.obs.unmutePreviewSource()
+            if (!result) {
+              interaction.reply('No preview source')
+            } else if (result.refused) {
+              interaction.reply(`Nothing changed: ${result.refused}.`)
+            } else if (result.shared === true) {
+              interaction.reply(`Nothing changed. ${leftAlone([result.sourceName])}`)
+            } else if (muted) {
+              interaction.reply(describePreviewMute(result) + (result.silenced.length > 0 ? this.#mutedNote() : ''))
             } else {
-              const result = await this.obs.unmutePreviewSource()
-              if (!result) {
-                interaction.reply('No preview source')
-              } else {
-                const mute = result.muteCleared ? ' (OBS mute cleared)' : ''
-                interaction.reply((result.movedTo === null
-                  ? `Preview source ${result.sourceName} already at ${result.currentDB.toFixed(1)} dB${mute}`
-                  : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`) + this.#mutedNote())
-              }
+              const mute = result.muteCleared ? ' (OBS mute cleared)' : ''
+              interaction.reply((result.movedTo === null
+                ? `Preview source ${result.sourceName} already at ${result.currentDB.toFixed(1)} dB${mute}`
+                : `Preview source ${result.sourceName} set to ${result.movedTo} dB${mute}`) + this.#mutedNote())
             }
             break
           };
@@ -577,7 +778,7 @@ module.exports.CommandManager = class {
         default:
           interaction.reply("Creating new status box...");
           this.obs.refreshTimetable?.();
-          this.#newStatusBox();  
+          this.#replaceStatusBox({asked: true});
       }
     }  
   }
@@ -605,7 +806,7 @@ module.exports.CommandManager = class {
   ready(channel) {
     this.channel = channel;
     this.#ready = true;
-    this.#newStatusBox();
+    this.#replaceStatusBox();
   }
 
   /** Post a line in the control channel (for the cover watcher). */
@@ -661,6 +862,7 @@ module.exports.CommandManager = class {
   /** Stops the status refresh timer. Used by tests; the bot itself never calls it. */
   close() {
     clearInterval(this.#statusInterval)
+    for (const timer of this.#timers) clearTimeout(timer)
   }
   
 }

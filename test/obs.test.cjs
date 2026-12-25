@@ -104,23 +104,20 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       assert.equal(manager.transitionTargetDB, -12)
     })
 
-    it('hides all RTMP All items on connect, then enables only those in program/preview', async () => {
+    it('has only the RTMP All items of program and preview on after connect', async () => {
       newManager()
       await connected()
       const rtmp = fake.obs.scenes['RTMP All']
       const enabled = () => Object.fromEntries(rtmp.map((i) => [i.sourceName, i.sceneItemEnabled]))
-      // Wait for the end state (the hide pass, then the program and preview syncs), not for a request count
+      // Wait for the end state (the syncs that follow the program and preview reads), not for a request count
       await waitFor(() => {
         const e = enabled()
         return e['RTMP 1'] && e['RTMP 2'] && !e['REC 1']
       }, { message: 'RTMP All end state' })
       await quiet()
 
-      assert.deepEqual(manager.rtmpAllSources.map((s) => s.sourceName), ['RTMP 1', 'RTMP 2', 'REC 1'])
       assert.deepEqual(enabled(), { 'RTMP 1': true, 'RTMP 2': true, 'REC 1': false })
       assert.ok(fake.requestsOf('SetSceneItemEnabled').every((r) => r.requestData.sceneName === 'RTMP All'))
-      // The hide pass came first: the first three writes disable every item
-      assert.deepEqual(fake.requestsOf('SetSceneItemEnabled').slice(0, 3).map((r) => r.requestData.sceneItemEnabled), [false, false, false])
     })
 
     it('turns every Blur filter off on connect and records that in the blur state file', async () => {
@@ -231,7 +228,8 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       await manager.prevPreviewScene()
       await waitFor(() => manager.previewSceneName === 'Scene B', { message: 'preview -> Scene B' })
       assert.equal(manager.previewSceneIndex, 2)
-      assert.equal(manager.previewSources[0].sourceName, 'RTMP 2')
+      // The sources are read after the name.
+      await waitFor(() => manager.previewSources[0]?.sourceName === 'RTMP 2', { message: 'sources of Scene B' })
     })
 
     it('does not run past either end of the scene list', async () => {
@@ -252,9 +250,9 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
     it('follows program scene changes made in OBS, including the RTMP All sync', async () => {
       await startConnected()
       fake.emitEvent('CurrentProgramSceneChanged', { sceneName: 'Scene C' })
-      await waitFor(() => manager.programSceneName === 'Scene C', { message: 'program change' })
+      await waitFor(() => manager.programSources[0]?.sourceName === 'REC 1', { message: 'program change' })
+      assert.equal(manager.programSceneName, 'Scene C')
       assert.equal(manager.programSceneIndex, 3)
-      assert.equal(manager.programSources[0].sourceName, 'REC 1')
 
       await waitFor(() => fake.obs.scenes['RTMP All'].find((i) => i.sourceName === 'REC 1').sceneItemEnabled, { message: 'REC 1 enabled in RTMP All' })
       await waitFor(() => !fake.obs.scenes['RTMP All'].find((i) => i.sourceName === 'RTMP 1').sceneItemEnabled, { message: 'RTMP 1 disabled in RTMP All' })
@@ -325,7 +323,7 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
 
     it('mutePreviewSource puts the preview fader at -inf (never OBS mute)', async () => {
       await startConnected()
-      assert.deepEqual(await manager.mutePreviewSource(), { sourceName: 'RTMP 2' })
+      assert.deepEqual(await manager.mutePreviewSource(), { silenced: ['RTMP 2'], shared: [], failed: [] })
       assert.deepEqual(fake.requestsOf('SetInputVolume').map((r) => r.requestData), [{ inputName: 'RTMP 2', inputVolumeMul: 0 }])
       assert.equal(fake.requestsOf('SetInputMute').length, 0)
       assert.equal(fake.obs.inputs['RTMP 2'].volumeDb, -100)
@@ -599,6 +597,10 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       await waitFor(() => fake.requestsOf('TriggerHotkeyByKeySequence').length === 1)
       await new Promise((r) => setTimeout(r, 50)) // let the running flag clear
       assert.equal(fake.requestsOf('TriggerStudioModeTransition').length, 1)
+      // This fake's Transition leaves the preview where it was: choose another scene, as Studio Mode's swap would.
+      await fake.obs.call('SetCurrentPreviewScene', { sceneName: 'Scene A' })
+      fake.emitEvent('CurrentPreviewSceneChanged', { sceneName: 'Scene A' })
+      await waitFor(() => manager.previewSceneName === 'Scene A' && manager.previewSources.length === 1, { message: 'the new preview' })
       assert.equal((await manager.transition()).ignored, false)
       await waitFor(() => fake.requestsOf('TriggerStudioModeTransition').length === 2)
       await new Promise((r) => setTimeout(r, 100))
@@ -892,15 +894,14 @@ describe('ObsManager against a fake obs-websocket v5 server', () => {
       assert.equal(level('RTMP 1'), -100)
     })
 
-    it('a program change to another scene before the trigger: nothing is lowered', async () => {
+    it('a program change to another scene before the trigger: neither source of the pair stays up', async () => {
       const { failure } = await press()
       await fading()
       changeProgram('Scene C')
       const notice = await failure
       assert.equal(triggers(), 0)
-      assert.equal(level('RTMP 1'), -6)
-      assert.equal(level('RTMP 2'), -10)
-      assert.match(notice, /program scene changed.*RTMP 1 and RTMP 2 are both up/)
+      assert.match(notice, /program scene changed.*RTMP 1 and RTMP 2 are not on program/)
+      await waitFor(() => level('RTMP 1') === -100 && level('RTMP 2') === -100, { message: 'both at -inf' })
     })
 
     it('OBS switching to the incoming scene by itself: no trigger, and the crossfade finishes', async () => {

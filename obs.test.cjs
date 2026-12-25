@@ -288,7 +288,7 @@ test('#22 an operator volume set while OBS is still answering for the preview wi
   await m.transition()
   await advance(t, 4900)
   fake.delayMs = 100
-  await advance(t, 200)
+  await advance(t, 300)
   const set = m.setPreviewSourceVolume(-12.5)
   await advance(t, 1000)
   await set
@@ -309,7 +309,10 @@ test('#22 a preview event during the lift does not redirect the running fade', a
   const { m, show, fake, lastWrite } = await studio(t, { swapOnTrigger: false })
   m.transitionTargetDB = -12.5
   fake.delayMs = 50
-  await m.transition()
+  const pressed = m.transition()
+  await advance(t, 50) // the check before the press
+  await advance(t, 50) // the play request
+  await pressed
   await advance(t, 60) // the play request is done, the lift is in flight
   show('Scene A', 'Scene B')
   await advance(t, 30000)
@@ -353,14 +356,15 @@ for (const [changed, during, check] of [
       assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeMul: 0 })
       assert.equal(lastWrite('RTMP 2'), undefined)
     }],
-  ['the program source', ({ fake }) => fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' }),
+  ['the program source', ({ fake }) => { fake.program = 'Scene B'; fake.emit('CurrentProgramSceneChanged', { sceneName: 'Scene B' }) },
     async ({ t, fake, lastWrite }) => {
       await advance(t, 14000)
       assert.equal(triggers(fake), 0)
-      // Program is another scene: nothing is lowered, both of the press's sources are up.
-      assert.deepEqual(lastWrite('RTMP 1'), { inputName: 'RTMP 1', inputVolumeDb: -6 })
-      assert.deepEqual(lastWrite('REC 1'), { inputName: 'REC 1', inputVolumeDb: -12.5 })
-      assert.equal(lastWrite('RTMP 2'), undefined)
+      // Program is a third scene: neither of the press's sources stays up (#62), its own comes up.
+      await advance(t, 14000)
+      assert.deepEqual(lastWrite('RTMP 1'), { inputName: 'RTMP 1', inputVolumeMul: 0 })
+      assert.ok(!(lastWrite('REC 1')?.inputVolumeDb > -100), JSON.stringify(lastWrite('REC 1')))
+      assert.deepEqual(lastWrite('RTMP 2'), { inputName: 'RTMP 2', inputVolumeDb: -12.5 }) // the third scene's own
     }],
   ['the fade time', ({ m }) => { m.transitionCrossfadeDurationSecs = 1 },
     async ({ t, lastWrite }) => {
@@ -392,6 +396,7 @@ for (const [changed, during, check] of [
       return call(req, data)
     }
     const pressed = m.transition()
+    await advance(t, 1) // the check before the press is answered
     during({ t, ...studioState })
     await advance(t, 10) // the event's sources are fetched while the clip is still starting
     release()
@@ -544,7 +549,7 @@ test('#25 nothing is answered, with a local clip coming in: the guard still clea
   fake.inputs['REC 1'].volumeDb = -100
   show('Scene A', 'Scene C')
   await advance(t, 10)
-  unanswered(fake, () => true)
+  unanswered(fake, (req) => req !== 'GetSceneList') // the check before the press is answered
   let cleared = false
   m.transition().then(({ failure }) => failure.then(() => { cleared = true }))
   await advance(t, 21000)

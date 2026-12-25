@@ -40,7 +40,7 @@ function stubObs() {
     muteOn: false,
     muteSource: 'auto',
     programMuteResult: { on: true },
-    muteResult: { sourceName: 'RTMP 2' },
+    muteResult: { silenced: ['RTMP 2'], shared: [], failed: [] },
     unmuteResult: { sourceName: 'RTMP 2', movedTo: -12.5, currentDB: -12.5, muteCleared: false },
     scenesToReturn: [{ sceneName: 'Scene A' }, { sceneName: 'Scene B' }],
     async fetchSceneList() {
@@ -57,6 +57,9 @@ function stubObs() {
   obs.unmutePreviewSource = async () => { calls.push(['unmutePreviewSource']); return obs.unmuteResult }
   obs.transition = async () => { calls.push(['transition']); return obs.transitionResult ?? { ignored: false } }
   for (const name of OBS_METHODS) obs[name] = (...args) => { calls.push([name, ...args]); return obs.notices?.[name] }
+  for (const name of ['setPreviewSourceVolume', 'nudgePreviewLouder', 'nudgePreviewSofter']) {
+    obs[name] = async (...args) => { calls.push([name, ...args]); return { dB: args[0] ?? obs.transitionTargetDB, moved: true } }
+  }
   return obs
 }
 
@@ -133,8 +136,8 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.deepEqual(rows.map((row) => componentIds({ components: [row] })), [
         ['upScene', 'downScene', 'ttRetract', 'ttAdvance'],
         ['selectPreviewDB'],
-        ['prevPlayPause', 'prevReload', 'prevRetransform', 'prevSofter', 'prevLouder'],
-        ['blur', 'mute'],
+        ['prevPlayPause', 'prevReload', 'prevSofter', 'prevLouder', 'prevMute'],
+        ['blur', 'mute', 'prevRetransform'],
         ['progPlayPause', 'progReload', 'transition', 'progSofter', 'progLouder'],
       ])
       const embed = channel.lastMessage.of('edit')[0].args[0].embeds[0]
@@ -176,16 +179,26 @@ describe('CommandManager with discord.js stubbed', () => {
       assert.equal(fields['Program Scene'], 'RTMP All\n`N/A`')
     })
 
-    it('posts a fresh status box when editing the old one fails', async () => {
-      await readyManager()
+    /** Two failed edits in a row, so the next one brings a new box. */
+    async function failTwice() {
       channel.lastMessage.failEdits = true
+      for (let n = 0; n < 2; n++) {
+        manager.priorityUpdate()
+        await settle()
+      }
+    }
+
+    it('posts a fresh status box when editing the old one fails 3 times in a row', async () => {
+      await readyManager()
+      await failTwice()
+      assert.equal(channel.of('send').length, 1)
       manager.priorityUpdate()
       await waitFor(() => channel.of('send').length === 2, { message: 'replacement status box' })
     })
 
     it('posts one fresh status box when several edits of the old one fail together', async () => {
       await readyManager()
-      channel.lastMessage.failEdits = true
+      await failTwice()
       manager.priorityUpdate()
       manager.priorityUpdate()
       await settle()
@@ -194,13 +207,14 @@ describe('CommandManager with discord.js stubbed', () => {
 
     it('a fresh status box that cannot be sent is tried again, and the press is kept', async () => {
       await readyManager()
-      channel.lastMessage.failEdits = true
+      await failTwice()
       const send = channel.send
       channel.send = async () => { throw new Error('synthetic: rate limited') }
       manager.interact(buttonInteraction('blur'))
       await settle()
       channel.send = send
-      manager.priorityUpdate()
+      // Tried again a minute later, or at once when asked.
+      manager.interact(slashInteraction('status'))
       await waitFor(() => channel.messages.length === 2, { message: 'replacement status box' })
       await settle()
       assert.match(channel.lastMessage.of('edit').at(-1).args[0].embeds[0].data.fields[1].value, /Last press: Blur on by Synthetic User/)
@@ -233,6 +247,7 @@ describe('CommandManager with discord.js stubbed', () => {
       prevRetransform: 'retransformPreviewSource',
       prevSofter: 'nudgePreviewSofter',
       prevLouder: 'nudgePreviewLouder',
+      prevMute: 'mutePreviewSource',
       progPlayPause: 'playPauseProgramSource',
       progReload: 'reloadProgramSource',
       transition: 'transition',
@@ -428,7 +443,7 @@ describe('CommandManager with discord.js stubbed', () => {
       manager.interact(press)
       await waitFor(() => press.of('followUp').length === 1, { message: 'button note' })
       assert.match(press.of('followUp')[0].args[0].content, /takes effect when mute goes off/)
-      assert.match(JSON.stringify(cmd.of('reply')[0].args[0]), /takes effect when mute goes off/)
+      assert.match(cmd.of('editReply')[0].args[0].content, /takes effect when mute goes off/)
     })
 
     it('preview_volume sets the preview source volume', async () => {
@@ -437,7 +452,7 @@ describe('CommandManager with discord.js stubbed', () => {
       manager.interact(cmd)
       await settle()
       assert.deepEqual(obs.calls, [['setPreviewSourceVolume', -7.5]])
-      assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Preview volume -7.5 dB (a preview source at -inf stays there until the transition)'])
+      assert.deepEqual(cmd.of('editReply').map((c) => c.args[0].content), ['Preview dB: preview now at -7.5 dB'])
     })
 
     it('preview_volume above 0 dB is refused', async () => {
@@ -455,7 +470,7 @@ describe('CommandManager with discord.js stubbed', () => {
       manager.interact(cmd)
       await settle()
       assert.deepEqual(obs.calls, [['mutePreviewSource']])
-      assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Preview source RTMP 2 set to -inf'])
+      assert.deepEqual(cmd.of('reply').map((c) => c.args[0]), ['Preview set to -inf: RTMP 2'])
     })
 
     it('mute_preview false brings the preview source to the target and says where it went', async () => {
@@ -595,7 +610,8 @@ describe('CommandManager with discord.js stubbed', () => {
         manager.interact(buttonInteraction('downScene'))
         manager.interact(buttonInteraction('blur'))
         await waitFor(() => fakeObs.requestsOf('SetCurrentPreviewScene').length === 1
-          && fakeObs.requestsOf('SetInputVolume').length === 1
+          // The nudge; then RTMP 2, leaving the preview, and REC 1 going to -inf (#62).
+          && fakeObs.requestsOf('SetInputVolume').length === 3
           && fakeObs.requestsOf('SetSourceFilterEnabled').length >= 3, { message: 'requests' })
 
         assert.deepEqual(fakeObs.requestsOf('SetInputVolume')[0].requestData, { inputName: 'RTMP 2', inputVolumeDb: -12.5 })

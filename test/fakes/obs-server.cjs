@@ -7,6 +7,9 @@ const { WebSocketServer } = require('ws')
 const { encode, decode } = require('@msgpack/msgpack')
 const { FakeObs } = require('../../fake-obs.cjs')
 
+// Outside: a high-volume event goes only to a client that asked for it by its bit (obs-websocket protocol.md).
+const HIGH_VOLUME = { InputVolumeMeters: 1 << 16 }
+
 const OP = { Hello: 0, Identify: 1, Identified: 2, Event: 5, Request: 6, RequestResponse: 7 }
 
 function send(ws, message) {
@@ -27,6 +30,9 @@ class FakeObsServer {
   noReidentify = false
   onReid = null
   #wss = null
+  /** eventSubscriptions of every Identify, in order (undefined when the client named none). */
+  identifySubscriptions = []
+  #subscriptions = new WeakMap()
   #clients = new Set()
   #failures = new Map()
 
@@ -91,7 +97,11 @@ class FakeObsServer {
 
   /** Push an event (op 5) to every identified client. */
   emitEvent(eventType, eventData = {}) {
-    for (const ws of this.#clients) send(ws, { op: OP.Event, d: { eventType, eventIntent: 1, eventData } })
+    const bit = HIGH_VOLUME[eventType]
+    for (const ws of this.#clients) {
+      if (bit && !(this.#subscriptions.get(ws) & bit)) continue
+      send(ws, { op: OP.Event, d: { eventType, eventIntent: bit ?? 1, eventData } })
+    }
   }
 
   #onConnection(ws) {
@@ -115,8 +125,11 @@ class FakeObsServer {
       if (msg.op === OP.Identify) {
         this.#clients.add(ws)
         this.identifyCount++
+        this.identifySubscriptions.push(msg.d.eventSubscriptions)
+        this.#subscriptions.set(ws, msg.d.eventSubscriptions)
         send(ws, { op: OP.Identified, d: { negotiatedRpcVersion: 1 } })
       } else if (msg.op === 3) {
+        this.#subscriptions.set(ws, msg.d.eventSubscriptions)
         if (this.noReidentify) this.onReid?.()
         else send(ws, { op: OP.Identified, d: { negotiatedRpcVersion: 1 } })
       } else if (msg.op === OP.Request) {

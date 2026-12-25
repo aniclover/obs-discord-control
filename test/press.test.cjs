@@ -141,8 +141,8 @@ describe('#23 media and timetable presses', () => {
 
   it('each button says so when there is nothing to act on', async () => {
     await start()
-    obs.previewSources = []
-    obs.programSources = []
+    // Not a plain assignment: a read of the scenes still under way would fill them again.
+    for (const list of ['previewSources', 'programSources']) Object.defineProperty(obs, list, { get: () => [], set() {} })
     for (const [customId, { name }] of Object.entries(MEDIA_BUTTONS)) {
       const notice = await noticeOf(await press(customId))
       assert.ok(notice.startsWith(name) && /no (preview|program) media source/.test(notice), notice)
@@ -349,6 +349,9 @@ describe('#23 media and timetable presses', () => {
       const held = hold('GetSceneItemTransform')
       await press('transition')
       await waitFor(() => fake.requestsOf('TriggerStudioModeTransition').length === 1 && held.length === 1, { message: 'held read' })
+      // This fake's Transition leaves the preview where it was: choose another scene, as Studio Mode's swap would.
+      await fake.obs.call('SetCurrentPreviewScene', { sceneName: 'Scene A' })
+      fake.emitEvent('CurrentPreviewSceneChanged', { sceneName: 'Scene A' })
       await waitFor(async () => !(await obs.transition()).ignored, { message: 'transition over, the read still held' })
       const release = setInterval(() => held.forEach((r) => r()), 20)
       try {

@@ -25,7 +25,7 @@ main({
 })
 `
 
-async function startFake({ transitionMs = 0, cursorAlwaysOne = false } = {}) {
+async function startFake({ transitionMs = 0, cursorAlwaysOne = false, inputPeak = 0.5, unlistSilent = false } = {}) {
   const server = new FakeObsServer()
   const obs = server.obs
   obs.inputs.Master = {
@@ -75,10 +75,14 @@ async function startFake({ transitionMs = 0, cursorAlwaysOne = false } = {}) {
       const audible = input.mediaState.endsWith('PLAYING') && !input.muted && input.volumeDb > -100
       return audible ? 10 ** (input.volumeDb / 20) * 0.5 : 0
     }
-    const inputs = ['RTMP 1', 'RTMP 2', 'REC 1'].map((name) => [name, level(name)])
-    inputs.push(['Master', Math.max(...inputs.map(([, value]) => value))])
+    // Index 2, before the fader: whatever plays has it, at any fader level.
+    const before = (name) => obs.inputs[name].mediaState.endsWith('PLAYING') ? inputPeak : 0
+    const inputs = ['RTMP 1', 'RTMP 2', 'REC 1'].map((name) => [name, level(name), before(name)])
+      .filter(([name]) => !(unlistSilent && obs.inputs[name].volumeDb <= -100))
+    const master = Math.max(0, ...inputs.map(([, value]) => value))
+    inputs.push(['Master', master, master])
     server.emitEvent('InputVolumeMeters', {
-      inputs: inputs.map(([inputName, value]) => ({ inputName, inputLevelsMul: [[value, value, value]] }))
+      inputs: inputs.map(([inputName, value, pre]) => ({ inputName, inputLevelsMul: [[value, value, pre]] }))
     })
   }, 20)
   await server.start()
@@ -441,3 +445,23 @@ test('a real manager leaves the bot state files alone and restores the Blur filt
     assert.deepEqual(fs.readdirSync(cwd).sort(), ['blur-state.json', 'mute-state.json'])
   })
 })
+
+const STEP = 'preview source at -inf reports an input peak before the fader'
+
+for (const [name, options, local, passes, line] of [
+  ['a live source', {}, false, true, `PASS  ${STEP} \\(live source\\)`],
+  ['a recording', {}, true, true, `PASS  ${STEP} \\(recording\\)`],
+  ['a source with no input peak', { inputPeak: 0 }, false, false, `FAIL  ${STEP} \\(live source\\).*input peak -inf dBFS`],
+  ['a source OBS does not list', { unlistSilent: true }, false, false, `FAIL  ${STEP} \\(live source\\).*OBS sends no level for this source`],
+]) {
+  test(`#60 the hub check reads the input peak of ${name} at -inf`, { timeout: 60000 }, async () => {
+    await withRun(options, async ({ server, cwd, snapshot }) => {
+      server.obs.inputs['RTMP 1'].settings.is_local_file = local
+      const before = snapshot()
+      const { code, out } = await runChild(server, { cwd, env: { CHECK_XF: '0.5', CHECK_VD: '0.2' } })
+      assert.match(out, new RegExp(line))
+      assert.equal(code, passes ? 0 : 1, out)
+      assert.deepEqual(snapshot(), before)
+    })
+  })
+}

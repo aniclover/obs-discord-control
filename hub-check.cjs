@@ -52,11 +52,19 @@ async function waitFor(predicate, ms, stepMs = 100, signal) {
   return false
 }
 
-// Peak of every input over one window of the InputVolumeMeters event.
-async function meterWindow(obs, ms, signal) {
+// Index 2, before the fader: what the status box's "Preview peak" reads (#60).
+const INPUT_PEAK_INDEX = 2
+
+// Peak of every input over one window of the InputVolumeMeters event. `inputPeaks`, when given, also takes the
+// peak before the fader of every input an event listed.
+async function meterWindow(obs, ms, signal, inputPeaks) {
   const peaks = new Map()
   const listener = (data) => {
     for (const input of data.inputs ?? []) {
+      if (inputPeaks) {
+        const before = (input.inputLevelsMul ?? []).map((channel) => channel?.[INPUT_PEAK_INDEX] ?? 0)
+        inputPeaks.set(input.inputName, Math.max(inputPeaks.get(input.inputName) ?? 0, ...before))
+      }
       const levels = (input.inputLevelsMul ?? [])
         .map((channel) => (Array.isArray(channel) ? channel[METER_INDEX] : undefined))
         .filter((v) => typeof v === 'number')
@@ -360,7 +368,8 @@ async function main({
       previewSource: manager.previewSources[0].sourceName
     }
     const names = [...new Set([originals.programSource, originals.previewSource])]
-    levels = await snapshotLevels(conn, names)
+    // A scene change lowers every "RTMP All" source that is not in Program (#62): their faders are restored too.
+    levels = await snapshotLevels(conn, [...new Set([...names, ...sources])])
     media = await snapshotMedia(conn, names)
 
     // The pass value asks for a program source that is audible, which needs its media playing and a fader
@@ -408,7 +417,8 @@ async function main({
       .filter((input) => input.inputKind === 'ffmpeg_source')
       .map((input) => input.inputName)
       .filter((name) => name !== originals.previewSource && name !== MASTER_INPUT)
-    peaks = await meterWindow(manager.obs, meterWindowMs, signal)
+    const inputPeaks = new Map()
+    peaks = await meterWindow(manager.obs, meterWindowMs, signal, inputPeaks)
     const newProgramHeard = isLevel(peaks.get(originals.previewSource) ?? 0)
     const talking = mediaInputs.filter((name) => isLevel(peaks.get(name) ?? 0))
     check('new program source is heard', newProgramHeard,
@@ -417,6 +427,15 @@ async function main({
       talking.length > 0
         ? `also metered: ${talking.map((name) => `${name} ${dbLabel(peaks.get(name))}`).join(', ')}`
         : `${mediaInputs.length} other media sources silent`)
+
+    // Reads only. The outgoing source is now in preview, at -inf and still playing (#60). Live sources and
+    // recordings may be metered differently, so the step names which it saw.
+    const quiet = originals.programSource
+    const { inputSettings } = await bot.send('GetInputSettings', { inputName: quiet })
+    const { mediaState } = await bot.send('GetMediaInputStatus', { inputName: quiet })
+    check(`preview source at -inf reports an input peak before the fader (${inputSettings?.is_local_file ? 'recording' : 'live source'})`,
+      outgoingVolume.inputVolumeDb <= SILENT_DB && isLevel(inputPeaks.get(quiet) ?? 0),
+      `${quiet}: ${inputPeaks.has(quiet) ? `input peak ${dbLabel(inputPeaks.get(quiet))}` : 'OBS sends no level for this source'}, ${mediaState}`)
 
     await bot.send('SetInputVolume', { inputName: originals.previewSource, inputVolumeMul: 0 })
     await sleep(settleWaitMs, signal)

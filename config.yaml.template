@@ -11,6 +11,11 @@ tt_transition_direction: advance
 # Whether a transition also triggers the timetable advance (true | false). Defaults to true.
 transition_advance_enabled: true
 
+# Transition target (optional) for a preview source whose fader is at -inf: the level the transition fades it up to
+# until someone picks another "Preview dB". 0 or less. Defaults to 0 dB.
+# obs:
+#   defaultTargetDb: -12.5
+
 # Timetable row in the status box (optional). All of the first four are needed; without them no row is shown.
 # The scene and the source the timetable arrows move, the item's vertical position (positionY, in pixels) on
 # row 1, and the change in that position from one row to the next (negative when the item moves up).
