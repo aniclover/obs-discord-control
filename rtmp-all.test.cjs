@@ -6,6 +6,9 @@ const os = require('node:os')
 const path = require('node:path')
 const { ObsManager } = require('./obs.cjs')
 const { FakeObs, SRC } = require('./fake-obs.cjs')
+const { CommandManager } = require('./commands.cjs')
+const { FakeChannel } = require('./test/fakes/discord.cjs')
+const { waitFor } = require('./test/helpers.cjs')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const PROGRAM_A_PREVIEW_B = { 'RTMP 1': true, 'RTMP 2': true, 'REC 1': false }
@@ -453,4 +456,29 @@ test('#61 today: a hidden media item in preview keeps its source on in "RTMP All
   await s.m.setPreviewSourceVolume(-12.5)
   assert.deepEqual(s.fake.log.slice(from).filter(([r]) => r === 'SetInputVolume').map(([, d]) => d),
     [{ inputName: 'REC 1', inputVolumeDb: -12.5 }])
+})
+
+test('#61 a program item that cannot be switched on is named in the status box until a sync succeeds', async (t) => {
+  const s = await studio(t)
+  const commands = new CommandManager({ get: () => undefined }, s.m, { streamListMsg: '-' }, { statusIntervalMs: 20 })
+  t.after(() => commands.close())
+  const channel = new FakeChannel()
+  commands.ready(channel)
+  const box = () => channel.lastMessage?.of('edit').at(-1)?.args[0].embeds[0].data.fields
+    .find((f) => f.name === 'OBS Hub').value ?? ''
+  await waitFor(() => box(), { message: 'the status box' })
+  const line = /`REC 1` is in Program but could not be switched on in "RTMP All": switch it on by hand in OBS/
+
+  // REC 1 cannot be switched on, RTMP 2 cannot be switched off
+  s.setHook((req, data, call) => s.isWrite(req, data, 'REC 1') || (s.isWrite(req, data, 'RTMP 2') && !data.sceneItemEnabled)
+    ? Promise.reject(Object.assign(new Error('500 synthetic'), { code: 500 })) : call(req, data))
+  s.show('program', 'Scene C')
+  s.show('preview', 'Scene A')
+  await waitFor(() => line.test(box()), { message: 'the line' })
+  assert.doesNotMatch(box(), /RTMP 2.*switched/, 'a failed switch off stays in the log')
+
+  s.setHook(null)
+  s.show('preview', 'Scene B')
+  await waitFor(() => !/could not be switched on/.test(box()), { message: 'the line is gone' })
+  assert.equal(s.states()['REC 1'], true)
 })

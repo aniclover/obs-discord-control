@@ -204,6 +204,7 @@ module.exports.ObsManager = class {
   #rereading = {program: false, preview: false} // a failed read is being tried again
   // One sync at a time, per connection. changes counts the requests; pause ends the wait for a retry.
   #rtmp = {changes: 0, running: false, pause: null}
+  #rtmpNotOn = [] // sources that the last sync to give up could not switch on
   #rtmpRetryMs = RTMP_RETRY_MS
 
   // Blur: one switch for the program picture. blurOn is the committed state; blurSource is one of BLUR_HOLDERS.
@@ -2243,6 +2244,17 @@ module.exports.ObsManager = class {
     this.#requestRtmpSync()
   }
 
+  /** Sources in program that could not be switched on in "RTMP All", until a sync succeeds. For the operator. */
+  get rtmpNotOn() {
+    return this.#rtmpNotOn.filter((name) => this.programSources.some((s) => s.sourceName === name))
+  }
+
+  #setRtmpNotOn(names) {
+    if (names.length === 0 && this.#rtmpNotOn.length === 0) return
+    this.#rtmpNotOn = names
+    this.#priorityUpdate()
+  }
+
   /** A scene's sources changed: sync "RTMP All" now, or once more after the request that is out. */
   #requestRtmpSync() {
     const sync = this.#rtmp
@@ -2261,11 +2273,13 @@ module.exports.ObsManager = class {
         if (change !== sync.changes) failures = 0
         change = sync.changes
         const superseded = () => over() || change !== sync.changes
-        const failed = await this.#syncRtmpAll(superseded)
+        const notOn = new Set()
+        const failed = await this.#syncRtmpAll(superseded, notOn)
         if (superseded()) continue
-        if (failed.length === 0) return
+        if (failed.length === 0) return this.#setRtmpNotOn([])
         if (++failures > RTMP_RETRIES) {
           console.log(`RTMP All: gave up after ${failures} tries: ${failed.join(', ')}`)
+          this.#setRtmpNotOn([...notOn])
           return
         }
         sync.pause = new AbortController()
@@ -2278,9 +2292,10 @@ module.exports.ObsManager = class {
 
   /**
    * One run: switch on the items of the program and preview sources, then the others off, then read the items back
-   * and correct a difference. Stops before the next request once superseded. Returns what failed, by name.
+   * and correct a difference. Stops before the next request once superseded. Returns what failed, by name, and adds
+   * to notOn each source that was to be switched on and may still be off.
    */
-  async #syncRtmpAll(superseded) {
+  async #syncRtmpAll(superseded, notOn) {
     if (!this.#managesRtmpAll) return []
     // A side that is not read has an empty list: its items must not be switched off for that.
     const unread = () => this.#unread('program') || this.#unread('preview')
@@ -2290,7 +2305,7 @@ module.exports.ObsManager = class {
 
     const failed = []
     const write = async (items, on) => {
-      for (const {sourceName, sceneItemId} of items) {
+      for (const {sourceName, sceneItemId, sceneItemEnabled} of items) {
         if (superseded()) return
         // Looked at again before each switch off: a source may have come on program since the run started.
         if (!on && (unread() || current().has(sourceName))) continue
@@ -2299,11 +2314,14 @@ module.exports.ObsManager = class {
         } catch (err) {
           console.log(`RTMP All: could not switch ${sourceName} ${on ? 'on' : 'off'}: ${err}`)
           failed.push(sourceName)
+          if (on && !sceneItemEnabled) notOn.add(sourceName)
         }
       }
     }
+    let listed = false
     try {
       const items = await this.#listRtmpAllItems()
+      listed = true
       await write(items.filter((i) => wanted.has(i.sourceName)), true)
       await write(items.filter((i) => !wanted.has(i.sourceName)), false)
       if (failed.length > 0 || superseded() || unread()) return failed
@@ -2317,6 +2335,8 @@ module.exports.ObsManager = class {
       if (err?.code === OBS_RESOURCE_NOT_FOUND) return []
       console.log('RTMP All: could not read the items: '+err)
       failed.push('the item list')
+      // Not read at all: nothing was switched on.
+      if (!listed) for (const name of wanted) notOn.add(name)
     }
     return failed
   }
@@ -2443,6 +2463,7 @@ module.exports.ObsManager = class {
     this.#meter = null
     // The run on this connection ends by itself; a pending retry ends with the connection's signal.
     this.#rtmp = {changes: 0, running: false, pause: null}
+    this.#rtmpNotOn = []
     this.#managesRtmpAll = false
     this.#noPreview = false
     this.#ttStatus = null
