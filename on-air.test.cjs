@@ -997,3 +997,27 @@ test('Transition pressed while the bot is still connecting: a third scene stops 
   assert.deepEqual(s.written('RTMP 1', from).filter((dB) => dB < -6), [])
   assert.equal(s.level('RTMP 1'), -6)
 })
+
+test('a cut while the bot is still connecting: the levels heard meanwhile are kept', async (t) => {
+  const s = await studio(t)
+  s.fake.emit('ConnectionClosed')
+  let reads = 0
+  let own = null // the read of the connect itself, next to that of the scene event
+  s.setHook(async (req, data, call) => {
+    if (req === 'GetInputSettings' && data.inputName === 'RTMP 2' && reads === 0) {
+      reads = 1
+      s.show('program', 'Scene C')
+    } else if (req === 'GetSceneItemList' && data.sceneName === 'Scene C' && reads++ === 1) await sleep(60)
+    else if (req === 'GetInputVolume' && data.inputName === 'REC 1' && !own) {
+      own = await call(req, data)
+      move(s, 'REC 1', -9)
+      await sleep(120)
+      return own
+    }
+    return call(req, data)
+  })
+  await s.m.connectNow()
+  await s.idle()
+  assert.equal(own?.inputVolumeDb, OFF)
+  assert.deepEqual(s.m.programSources.map((x) => [x.sourceName, x.dB]), [['REC 1', -9]])
+})
