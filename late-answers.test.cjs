@@ -348,12 +348,19 @@ for (const [side, name, applied, send] of [
   }
 }
 
-for (const [how, settle] of [
-  ['answered', (held) => held.send()],
-  ['refused', (held) => held.reject(refusal())],
+// A cut in OBS while the fades have sent nothing: the silence, or the read after it, is still out. The stop does not
+// wait for either, and Program comes up. After the cut the only level above -inf is that of "Scene C", which is scene
+// clean-up: any other would be a fade write or a rollback. The notice follows the clean-up, which has to wait where it
+// writes to the source whose silence is still out.
+for (const [when, cutAt, noticeBy, then] of [
+  ['the silence', 2000, 7500, () => {}],
+  ['the fader read', 5500, 6000, () => {}],
+  ['the fader read, answered later', 5500, 6000, (held) => held.send()],
+  ['the fader read, refused later', 5500, 6000, (held) => held.reject(refusal())],
 ]) {
-  test(`#68 stopped during the fader read, the read then ${how}: no fade write follows`, async (t) => {
-    const s = await studio(t, { preview: -12, target: -3 })
+  test(`#68 a cut while OBS has not answered ${when}: Program comes up at once, no fade write`, async (t) => {
+    const s = await studio(t, { preview: -12, target: -3, connect: true })
+    events(s)
     let silenced = false
     let pressed = false
     let held
@@ -362,7 +369,7 @@ for (const [how, settle] of [
         silenced = true
         return never()
       }
-      if (req === 'GetInputVolume' && pressed && !held) {
+      if (req === 'GetInputVolume' && data.inputName === 'RTMP 2' && pressed && !held) {
         return new Promise((resolve, reject) => { held = { send: () => send().then(resolve, reject), reject } })
       }
     })
@@ -370,17 +377,16 @@ for (const [how, settle] of [
     await s.advance(10)
     pressed = true
     await s.press()
-    await s.until(5500)
-    assert.ok(held, 'the read is out')
-    s.show('program', 'DSK 1')
-    await s.until(6000)
-    const before = s.writes.length
-    settle(held)
+    await s.until(cutAt)
+    s.show('program', 'Scene C')
+    await s.until(cutAt + 500) // well before the time limit of what is out
+    assert.equal(s.level('REC 1'), -3)
+    await s.until(noticeBy)
+    assert.match(s.ended?.notice ?? '', /^Transition stopped/)
+    await s.until(Math.max(6500, noticeBy))
+    if (held) then(held)
     await s.until(30000)
-    assert.match(s.ended.notice, /^Transition stopped: the program is not on the incoming scene/)
-    assert.deepEqual(s.writes.slice(before).filter((w) => w.dB !== OFF), [])
-    assert.deepEqual(s.writes.filter((w) => w.at < 6000), [])
-    // The run ends at the read: it is not taken for a failed one and no crossfade is worked out from it.
-    assert.deepEqual(console.log.mock.calls.map((c) => String(c.arguments[0])).filter((line) => line.startsWith('Crossfade')), [])
+    assert.deepEqual(s.writes.filter((w) => w.name !== 'REC 1' && w.dB !== OFF), [])
+    assert.equal(s.level('REC 1'), -3)
   })
 }

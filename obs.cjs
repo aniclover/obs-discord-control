@@ -2101,8 +2101,9 @@ module.exports.ObsManager = class {
     }
 
     // Outside: obs-websocket handles each message on its own thread-pool thread (WebSocketServer::onMessage), so
-    // a fade write still out could run after a level write sent now. Wait for the fades' answers first.
-    await inTime(rest)
+    // a fade write still out could run after a level write sent now. Wait for the fades' answers first. Before their
+    // first write there is nothing to wait for: the crossfade sends none once the transition is stopped (#68).
+    if (run.written.size > 0) await inTime(rest)
 
     if (stopped.lower) {
       // The program first: it is the one that is on air.
