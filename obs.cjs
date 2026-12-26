@@ -2305,7 +2305,8 @@ module.exports.ObsManager = class {
     }
   }
 
-  async #crossfadeTransitionToTarget({ programSource, previewSource, previewSources, previewNested, targetDB, fadeMs, playUnanswered }, run) {
+  async #crossfadeTransitionToTarget(press, run) {
+    const { programSource, previewSource, previewSources, previewNested, targetDB, fadeMs, playUnanswered } = press
     // Without a media source on program there is only the incoming one to fade.
     if (!this.isConnected || !previewSource) return;
 
@@ -2314,6 +2315,14 @@ module.exports.ObsManager = class {
       run.signal.throwIfAborted()
       await run.noted(this.#setMute(previewSource.sourceName, false))
       previewSource.muted = false
+    }
+
+    // A silence still out does not say what the level is: OBS may refuse it. Its answer comes first (#68).
+    for (const [source, level] of [[programSource, 'programDB'], [previewSource, 'previewDB']]) {
+      const name = source?.sourceName
+      if (this.#faders.has(name) || !this.#silencing.has(name)) continue
+      await this.#writes.get(name)
+      press[level] = this.#baseOf(source)
     }
 
     // A preview source at -inf starts its fade at the floor, but only when the target is above the floor:
@@ -2338,8 +2347,8 @@ module.exports.ObsManager = class {
 
     // The guard of every write of the fades: the transition has not been stopped.
     const running = () => !run.signal.aborted
-    // A fade with an unanswered write sends no more steps, only its final write: a silent OBS costs few time
-    // limits (#25). An unanswered play request counts for the incoming fade: it has spent one already.
+    // A fade with an unanswered write sends no more steps, only its final write (see fadePreview for when): a silent
+    // OBS costs few time limits (#25). An unanswered play request counts for the incoming fade: it has spent one already.
     let previewStalled = !!playUnanswered
     // Muted: the incoming source is held before the picture can switch, also when it has no fade.
     if (this.#holds(previewSource.sourceName)) {
@@ -2358,6 +2367,9 @@ module.exports.ObsManager = class {
       const stalled = previewStalled || await this.#fadeSource(previewSource,
         {startDB: previewStartDB, rising: true, valueAt: (x) => fadeCurveDB(targetDB, x)}, clock, run)
       if (!stalled) return
+      // The final write waits for the end of the curve: sent now, it would jump while the program source is loud (#68).
+      const left = clock.durationMs - (this.#now() - clock.startedAt)
+      if (programFades && left > 0) await sleep(Math.ceil(left), run.signal)
       await this.#transitionWrite(previewSource, run,
         () => this.#setLevel(previewSource, targetDB, running, {transition: true}))
     }

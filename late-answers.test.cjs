@@ -1,0 +1,210 @@
+// #68: a request that OBS answers very late, or refuses, at the moment of a Transition. Mocked clock: t = 0 is the
+// press, the fade time is 10 s, OBS gets the time limit of 5 s.
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { ObsManager } = require('./obs.cjs')
+const { FakeObs, SRC } = require('./fake-obs.cjs')
+
+const OFF = -100
+
+// Program RTMP 1, preview RTMP 2 (or the local file REC 1 in "Scene C"). `hook(req, data, send)` takes a request
+// over; undefined leaves it to OBS. `connect` runs the connect setup, as the bot always does.
+async function studio(t, { program = -6, preview = OFF, target = -6, scene = 'Scene B', connect = false } = {}) {
+  t.mock.method(console, 'log', () => {})
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'late-answers-'))
+  const conf = { blur_state_file: path.join(dir, 'blur.json'), transition_advance_enabled: false, tt_transition_direction: 'none' }
+  const fake = new FakeObs()
+  fake.scenes['Scene C'] = [SRC('REC 1')]
+  Object.assign(fake.inputs['RTMP 1'], { volumeDb: program })
+  Object.assign(fake.inputs['RTMP 2'], { volumeDb: OFF })
+  Object.assign(fake.inputs['REC 1'], { volumeDb: OFF })
+  const incoming = scene === 'Scene C' ? 'REC 1' : 'RTMP 2'
+  fake.inputs[incoming].volumeDb = preview
+  const m = new ObsManager({ get: (key) => conf[key] }, null,
+    { client: fake, autoConnect: false, reconnectIntervalMs: 3600_000, now: () => Date.now() })
+  m.isConnected = true
+  t.after(() => {
+    m.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const writes = [] // {name, dB, at}: every volume write sent, -100 is -inf
+  let pressedAt = 0
+  let hook = () => undefined
+  const call = fake.call.bind(fake)
+  fake.call = (req, data = {}) => {
+    if (req === 'SetInputVolume') {
+      writes.push({ name: data.inputName, dB: data.inputVolumeMul === 0 ? OFF : data.inputVolumeDb, at: Date.now() - pressedAt })
+    }
+    return hook(req, data, () => call(req, data)) ?? call(req, data)
+  }
+  fake.on('obsEvent', (type, data) => { if (type === 'InputVolumeChanged') fake.emit(type, data) })
+  const s = {
+    m, fake, writes, ended: null,
+    hook: (h) => { hook = h },
+    level: (name) => fake.inputs[name].volumeDb,
+    of: (name) => writes.filter((w) => w.name === name),
+    advance: async (ms) => {
+      for (let i = 0; i < ms; i += 10) {
+        await new Promise(setImmediate)
+        t.mock.timers.tick(10)
+      }
+      await new Promise(setImmediate)
+    },
+    until: (ms) => s.advance(ms - (Date.now() - pressedAt)),
+    show: (side, sceneName) => {
+      fake[side] = sceneName
+      fake.emit(side === 'program' ? 'CurrentProgramSceneChanged' : 'CurrentPreviewSceneChanged', { sceneName })
+    },
+    press: async () => {
+      writes.length = 0
+      pressedAt = Date.now()
+      // Not awaited: a press with an unanswered play request resolves only once the clock has moved.
+      m.transition().then(({ failure }) => failure).then((notice) => { s.ended = { at: Date.now() - pressedAt, notice } })
+      await s.advance(10)
+    },
+  }
+  if (connect) {
+    await m.connectNow()
+    await s.advance(500)
+  }
+  s.show('program', 'Scene A')
+  s.show('preview', scene)
+  await s.advance(100)
+  m.transitionTargetDB = target
+  return s
+}
+
+const never = () => new Promise(() => {})
+const refusal = () => Object.assign(new Error('synthetic refusal'), { code: 500 })
+
+// Fault 1. The incoming fade has given up on an unanswered request and has only its final write left.
+for (const [what, incoming, lostAt, end, lose] of [
+  ['the lift', 'RTMP 2', 0, 15000, (w) => w.name === 'RTMP 2' && w.at === 0],
+  ['a step at 3 s', 'RTMP 2', 3000, 10000, (w) => w.name === 'RTMP 2' && w.at === 3000],
+  ['the play request of a file', 'REC 1', 0, 15000, null],
+]) {
+  test(`#68 no answer to ${what}: the incoming source goes to the target only at the end of the curve`, async (t) => {
+    const s = await studio(t, { scene: incoming === 'REC 1' ? 'Scene C' : 'Scene B' })
+    s.hook((req) => {
+      if (!lose) return req === 'TriggerMediaInputAction' ? never() : undefined
+      return req === 'SetInputVolume' && lose(s.writes.at(-1)) ? never() : undefined
+    })
+    await s.press()
+    await s.until(end - 100)
+    assert.deepEqual(s.of(incoming).filter((w) => w.at > lostAt), [], 'nothing more while the program source is loud')
+    assert.ok(s.level('RTMP 1') > -50, `the program source is still going down: ${s.level('RTMP 1')}`)
+    await s.until(end + 100)
+    assert.deepEqual(s.of(incoming).filter((w) => w.at > lostAt), [{ name: incoming, dB: -6, at: end }])
+    await s.until(end + 6000)
+    assert.equal(s.level('RTMP 1'), OFF)
+    assert.equal(s.level(incoming), -6)
+    assert.ok(s.ended, 'the transition has ended')
+  })
+}
+
+test('#68 no answer to the lift, preview changed: stopped, without waiting for the end of the curve', async (t) => {
+  const s = await studio(t)
+  s.hook((req) => req === 'SetInputVolume' && s.writes.length === 1 ? never() : undefined)
+  await s.press()
+  await s.until(2000)
+  s.show('preview', 'Scene C')
+  await s.until(6000)
+  assert.match(s.ended.notice, /preview scene changed/)
+})
+
+test('#68 no answer to the lift and no program source to fade: the target goes out at once', async (t) => {
+  const s = await studio(t, { program: OFF })
+  s.fake.scenes['Scene A'] = []
+  s.show('program', 'Scene A')
+  s.show('program', 'DSK 1')
+  await s.advance(100)
+  s.hook((req) => req === 'SetInputVolume' && s.writes.length === 1 ? never() : undefined)
+  await s.press()
+  await s.until(5100)
+  assert.deepEqual(s.of('RTMP 2').map((w) => [w.dB, w.at]), [[-80, 0], [-6, 5000]])
+  await s.until(16000)
+})
+
+// Fault 2. A silence of the source is out at the press; OBS refuses it 1 s later.
+for (const [side, name, send] of [
+  ['incoming', 'RTMP 2', (m) => m.mutePreviewSource()],
+  ['outgoing', 'RTMP 1', (m) => m.setLevelForTest(m.programSources[0], OFF, () => true).catch(() => {})],
+]) {
+  test(`#68 a refused silence of the ${side} source, out at the press: its fade starts at its real level`, async (t) => {
+    const s = await studio(t, { program: -6, preview: -12, target: -3 })
+    let refuse
+    s.hook((req, data) => {
+      if (req !== 'SetInputVolume' || data.inputName !== name) return
+      // The silence is held; the lift that used to follow it is refused too.
+      if (data.inputVolumeMul === 0 && !refuse) return new Promise((resolve, reject) => { refuse = () => reject(refusal()) })
+      if (data.inputVolumeDb === -80 && side === 'incoming') return Promise.reject(refusal())
+    })
+    send(s.m)
+    await s.advance(10)
+    await s.press()
+    await s.until(1000)
+    assert.deepEqual(s.writes, [], 'nothing until OBS has answered the silence')
+    refuse()
+    await s.until(12000)
+    const sent = s.of(name).map((w) => w.dB)
+    if (side === 'incoming') {
+      assert.ok(sent.every((dB) => dB > -12), `only up from -12 dB: ${sent[0]}`)
+      assert.equal(s.level('RTMP 2'), -3)
+    } else {
+      assert.ok(sent.length > 10, 'faded, not cut')
+      assert.ok(sent[0] <= -6 && sent[0] > -7, `down from -6 dB: ${sent[0]}`)
+    }
+    assert.equal(s.level('RTMP 1'), OFF)
+  })
+}
+
+test('#68 a refused silence out at the press, then a stop: the level before it is put back', async (t) => {
+  const s = await studio(t, { preview: -12, target: -3 })
+  let refuse
+  s.hook((req, data) => {
+    if (req === 'SetInputVolume' && data.inputVolumeMul === 0 && !refuse) {
+      return new Promise((resolve, reject) => { refuse = () => reject(refusal()) })
+    }
+  })
+  s.m.mutePreviewSource()
+  await s.advance(10)
+  await s.press()
+  refuse()
+  await s.until(3000)
+  s.show('preview', 'Scene C')
+  await s.until(8000)
+  assert.match(s.ended.notice, /back to what they were/)
+  assert.equal(s.level('RTMP 2'), -12)
+  assert.equal(s.level('RTMP 1'), -6)
+})
+
+// Fault 3 does not happen with the connect setup the bot always runs: the late scene event brings a fader pass. It
+// does on a manager without the setup, which moves no fader at a scene change.
+for (const eventAfter of [100, 3000, 30000]) {
+  test(`#68 a trigger that switches after the fades, the third scene's event ${eventAfter} ms later: both go to -inf`, async (t) => {
+    const s = await studio(t, { target: 0, connect: true })
+    const held = {}
+    let holding = true
+    s.hook((req, data, send) => {
+      if (!holding || held[req] || !['GetCurrentPreviewScene', 'TriggerStudioModeTransition'].includes(req)) return
+      return new Promise((resolve, reject) => { held[req] = () => send().then(resolve, reject) })
+    })
+    await s.press()
+    await s.until(8000)
+    await held.GetCurrentPreviewScene() // the trigger goes out 3 s late, within the time limit of its answer
+    await s.until(11000)
+    s.fake.preview = 'Scene C' // edited in OBS after the trigger was sent
+    holding = false
+    await held.TriggerStudioModeTransition()
+    await s.until(11000 + eventAfter)
+    assert.match(s.ended.notice, /not on the incoming scene/)
+    s.show('program', 'Scene C')
+    await s.until(11000 + eventAfter + 1000)
+    assert.equal(s.level('RTMP 1'), OFF)
+    assert.equal(s.level('RTMP 2'), OFF)
+  })
+}
