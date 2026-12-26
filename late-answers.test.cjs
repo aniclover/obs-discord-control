@@ -181,8 +181,8 @@ test('#68 a refused silence out at the press, then a stop: the level before it i
   assert.equal(s.level('RTMP 1'), -6)
 })
 
-// Fault 3 does not happen with the connect setup the bot always runs: the late scene event brings a fader pass. It
-// does on a manager without the setup, which moves no fader at a scene change.
+// Fault 3. With the connect setup the bot always runs, the late scene event brings a fader pass; after a reconnect
+// that has already read the third scene it is the unanswered trigger that asks for one.
 for (const eventAfter of [100, 3000, 30000]) {
   test(`#68 a trigger that switches after the fades, the third scene's event ${eventAfter} ms later: both go to -inf`, async (t) => {
     const s = await studio(t, { target: 0, connect: true })
@@ -221,7 +221,7 @@ const events = (s) => {
   })
 }
 
-test('lost silence response, no volume event, must read the fader', async (t) => {
+test('#68 no answer to a silence and no volume event: the fader is read, and the fade starts at its real level', async (t) => {
   const s = await studio(t, { preview: -12, target: -3 })
   let held = false
   s.hook((req, data) => {
@@ -239,7 +239,7 @@ test('lost silence response, no volume event, must read the fader', async (t) =>
   assert.ok(s.of('RTMP 2').some(w => w.dB === -80), 'fade did not read the actual silent level')
 })
 
-test('lost play reply but file plays and volume still answers', async (t) => {
+test('#68 no answer to the play request while volume writes are answered: the incoming source follows the curve', async (t) => {
   const s = await studio(t, { connect: true, scene: 'Scene C' })
   events(s)
   s.hook((req, _, send) => {
@@ -253,7 +253,7 @@ test('lost play reply but file plays and volume still answers', async (t) => {
   assert.ok(s.level('REC 1') > -10, 'at 75% of the fade the incoming should be about -8.5 dB')
 })
 
-test('stop deadline must cancel a rollback queued behind unanswered outgoing silence', async (t) => {
+test('#68 a level write still queued at the stop deadline is not sent after the notice', async (t) => {
   const s = await studio(t, { connect: true })
   s.fake.scenes['Scene N'] = [nesting('Scene A')]
   events(s)
@@ -275,7 +275,7 @@ test('stop deadline must cancel a rollback queued behind unanswered outgoing sil
 })
 
 for (const mode of ['before press', 'during fade before cut', 'during trigger across cut', 'while trigger pending across cut']) {
-  test('fault 3 with reconnect ' + mode, async (t) => {
+  test(`#68 a third scene after a reconnect ${mode}: both go to -inf`, async (t) => {
     const s = await studio(t, { connect: true, target: 0 })
     s.fake.scenes['Nested C'] = [SRC('REC 1')]
     s.fake.scenes['Scene C'] = [nesting('Nested C')]
@@ -309,5 +309,78 @@ for (const mode of ['before press', 'during fade before cut', 'during trigger ac
     s.show('program', 'Scene C')
     await s.until(52000)
     assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2')], [OFF, OFF])
+  })
+}
+
+// A silence that OBS never answers, then a read of that fader that fails too. The program source is silenced on the
+// same lines as the incoming one. OBS applied the silence of the incoming source, not that of the program source.
+for (const [side, name, applied, send] of [
+  ['incoming', 'RTMP 2', true, (m) => m.mutePreviewSource()],
+  ['outgoing', 'RTMP 1', false, (m) => m.setLevelForTest(m.programSources[0], OFF, () => true)],
+]) {
+  for (const [how, answer] of [['is refused', () => Promise.reject(refusal())], ['gets no answer', never]]) {
+    test(`#68 the ${side} fader read after an unanswered silence ${how}: the fade runs from the last known level`, async (t) => {
+      const s = await studio(t, { preview: -12, target: -3, connect: true })
+      events(s)
+      let silenced = false
+      let pressed = false
+      s.hook((req, data) => {
+        if (req === 'SetInputVolume' && data.inputName === name && data.inputVolumeMul === 0 && !silenced) {
+          silenced = true
+          if (applied) s.fake.inputs[name].volumeDb = OFF
+          return never()
+        }
+        if (req === 'GetInputVolume' && data.inputName === name && pressed) {
+          pressed = false
+          return answer()
+        }
+      })
+      send(s.m).catch(() => {})
+      await s.advance(10)
+      pressed = true
+      await s.press()
+      await s.until(30000)
+      assert.equal(pressed, false, 'the fader was read')
+      assert.ok(s.of(name).length > 10, 'the source was faded')
+      assert.equal(s.level('RTMP 1'), OFF)
+      assert.equal(s.level('RTMP 2'), -3)
+    })
+  }
+}
+
+for (const [how, settle] of [
+  ['answered', (held) => held.send()],
+  ['refused', (held) => held.reject(refusal())],
+]) {
+  test(`#68 stopped during the fader read, the read then ${how}: no fade write follows`, async (t) => {
+    const s = await studio(t, { preview: -12, target: -3 })
+    let silenced = false
+    let pressed = false
+    let held
+    s.hook((req, data, send) => {
+      if (req === 'SetInputVolume' && data.inputVolumeMul === 0 && !silenced) {
+        silenced = true
+        return never()
+      }
+      if (req === 'GetInputVolume' && pressed && !held) {
+        return new Promise((resolve, reject) => { held = { send: () => send().then(resolve, reject), reject } })
+      }
+    })
+    s.m.mutePreviewSource().catch(() => {})
+    await s.advance(10)
+    pressed = true
+    await s.press()
+    await s.until(5500)
+    assert.ok(held, 'the read is out')
+    s.show('program', 'DSK 1')
+    await s.until(6000)
+    const before = s.writes.length
+    settle(held)
+    await s.until(30000)
+    assert.match(s.ended.notice, /^Transition stopped: the program is not on the incoming scene/)
+    assert.deepEqual(s.writes.slice(before).filter((w) => w.dB !== OFF), [])
+    assert.deepEqual(s.writes.filter((w) => w.at < 6000), [])
+    // The run ends at the read: it is not taken for a failed one and no crossfade is worked out from it.
+    assert.deepEqual(console.log.mock.calls.map((c) => String(c.arguments[0])).filter((line) => line.startsWith('Crossfade')), [])
   })
 }

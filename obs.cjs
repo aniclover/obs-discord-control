@@ -2330,7 +2330,11 @@ module.exports.ObsManager = class {
       await this.#writes.get(name)
       run.signal.throwIfAborted()
       const dB = this.#lateSilence.get(name) > Date.now() && !this.#faders.has(name)
-        ? await run.noted(this.#readFader(name))
+        // A read that fails too leaves the last known level: without one there would be no crossfade at all.
+        ? await run.noted(this.#readFader(name)).catch((err) => {
+            console.log(`Transition: could not read the level of ${name}: ${err}`)
+            return this.#baseOf(source)
+          })
         : this.#baseOf(source)
       run.signal.throwIfAborted()
       levelsAfterSilence.set(name, dB)
