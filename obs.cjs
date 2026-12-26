@@ -284,6 +284,7 @@ module.exports.ObsManager = class {
   // it makes, also one OBS tells of late (`carry`, and `any` when OBS had left the pair at a stop without telling
   // yet). `names`: the sources of both scenes, `known` until one of them is edited.
   #pair = null
+  #unansweredTrigger = null
 
   /**
    * Every request to OBS goes through here, so none stays pending: it is rejected when the connection closes
@@ -1823,6 +1824,7 @@ module.exports.ObsManager = class {
     }
     if (connection.aborted) return
 
+    this.#unansweredTrigger = null
     this.#transitionRunning = true
     // A pass under way is over; one that is still due runs after the transition.
     this.#scenePass.changes++
@@ -2025,6 +2027,7 @@ module.exports.ObsManager = class {
         }
       } catch (err) {
         console.log('Transition: TriggerStudioModeTransition failed: '+err)
+        if (err?.unanswered && !switched()) this.#unansweredTrigger = {from: press.programScene, to: press.previewScene}
         if (connection.aborted || switched()) return null
         if (err?.unanswered) {
           // OBS may still run it later.
@@ -2081,12 +2084,14 @@ module.exports.ObsManager = class {
       const name = source.sourceName
       asked.set(name, dB)
       failed.set(name, 'no answer from OBS')
+      if (Date.now() >= deadline) return false
       try {
         // Down only while the pair's program scene is on air: what this lowers is then the incoming source.
         const at = await run.noted(this.#setLevel(source, dB,
-          () => !connection.aborted && (dB >= this.#baseOf(source) || this.programSceneName === programScene),
+          () => !connection.aborted && Date.now() < deadline &&
+            (dB >= this.#baseOf(source) || this.programSceneName === programScene),
           {transition: true}))
-        failed.delete(name)
+        if (at !== null) failed.delete(name)
         return at !== null
       } catch (err) {
         console.log(`Transition: could not set the level of ${name}: ${err}`)
@@ -2096,8 +2101,9 @@ module.exports.ObsManager = class {
     }
 
     // Outside: obs-websocket handles each message on its own thread-pool thread (WebSocketServer::onMessage), so
-    // a fade write still out could run after a level write sent now. Wait for the fades' answers first.
-    await inTime(rest)
+    // a fade write still out could run after a level write sent now. Wait for the fades' answers first. Before their
+    // first write there is nothing to wait for: the crossfade sends none once the transition is stopped (#68).
+    if (run.written.size > 0) await inTime(rest)
 
     if (stopped.lower) {
       // The program first: it is the one that is on air.
@@ -2305,7 +2311,8 @@ module.exports.ObsManager = class {
     }
   }
 
-  async #crossfadeTransitionToTarget({ programSource, previewSource, previewSources, previewNested, targetDB, fadeMs, playUnanswered }, run) {
+  async #crossfadeTransitionToTarget(press, run) {
+    const { programSource, previewSource, previewSources, previewNested, targetDB, fadeMs, playUnanswered } = press
     // Without a media source on program there is only the incoming one to fade.
     if (!this.isConnected || !previewSource) return;
 
@@ -2316,11 +2323,31 @@ module.exports.ObsManager = class {
       previewSource.muted = false
     }
 
+    const levelsAfterSilence = new Map()
+    const pendingSilences = [programSource, previewSource].filter((source) =>
+      source && !this.#faders.has(source.sourceName) && this.#silencing.has(source.sourceName))
+    if (pendingSilences.length > 0) await Promise.all(pendingSilences.map(async (source) => {
+      const name = source.sourceName
+      await this.#writes.get(name)
+      run.signal.throwIfAborted()
+      const dB = this.#lateSilence.get(name) > Date.now() && !this.#faders.has(name)
+        // A read that fails too leaves the last known level: without one there would be no crossfade at all.
+        ? await run.noted(this.#readFader(name)).catch((err) => {
+            console.log(`Transition: could not read the level of ${name}: ${err}`)
+            return this.#baseOf(source)
+          })
+        : this.#baseOf(source)
+      run.signal.throwIfAborted()
+      levelsAfterSilence.set(name, dB)
+    }))
+    if (levelsAfterSilence.has(programSource?.sourceName)) press.programDB = levelsAfterSilence.get(programSource.sourceName)
+    if (levelsAfterSilence.has(previewSource.sourceName)) press.previewDB = levelsAfterSilence.get(previewSource.sourceName)
+
     // A preview source at -inf starts its fade at the floor, but only when the target is above the floor:
     // lifting it otherwise would put it on the stream without a fade. The levels are the base levels: under mute
     // the fade goes on unheard, and is where it should be when the mute lets go.
-    const previewDB = this.#baseOf(previewSource)
-    const programDB = programSource ? this.#baseOf(programSource) : SILENT_DB
+    const previewDB = levelsAfterSilence.get(previewSource.sourceName) ?? this.#baseOf(previewSource)
+    const programDB = programSource ? levelsAfterSilence.get(programSource.sourceName) ?? this.#baseOf(programSource) : SILENT_DB
     const previewAtFloor = isAtFadeFloor({dB: previewDB})
     const liftPreview = previewAtFloor && targetDB > MUTE_DB
     // The fade goes up from the floor, also after a refused lift.
@@ -2338,15 +2365,13 @@ module.exports.ObsManager = class {
 
     // The guard of every write of the fades: the transition has not been stopped.
     const running = () => !run.signal.aborted
-    // A fade with an unanswered write sends no more steps, only its final write: a silent OBS costs few time
-    // limits (#25). An unanswered play request counts for the incoming fade: it has spent one already.
-    let previewStalled = !!playUnanswered
+    let previewStalled = false
     // Muted: the incoming source is held before the picture can switch, also when it has no fade.
     if (this.#holds(previewSource.sourceName)) {
       await this.#transitionWrite(previewSource, run,
         () => this.#setLevel(previewSource, previewDB, running, {transition: true}), {silencing: true})
     }
-    if (liftPreview && !previewStalled) {
+    if (liftPreview && !playUnanswered) {
       const lift = await this.#transitionWrite(previewSource, run,
         () => this.#setLevel(previewSource, MUTE_DB, running, {transition: true}))
       previewStalled = lift === 'unanswered'
@@ -2358,6 +2383,9 @@ module.exports.ObsManager = class {
       const stalled = previewStalled || await this.#fadeSource(previewSource,
         {startDB: previewStartDB, rising: true, valueAt: (x) => fadeCurveDB(targetDB, x)}, clock, run)
       if (!stalled) return
+      // The final write waits for the end of the curve: sent now, it would jump while the program source is loud (#68).
+      const left = clock.durationMs - (this.#now() - clock.startedAt)
+      if (programFades && left > 0) await sleep(Math.ceil(left), run.signal)
       await this.#transitionWrite(previewSource, run,
         () => this.#setLevel(previewSource, targetDB, running, {transition: true}))
     }
@@ -2515,6 +2543,11 @@ module.exports.ObsManager = class {
     // this.obs.on('ConnectionOpened', () => { this.#onOBSConnected() })
     this.obs.on('ConnectionClosed', () => { this.#onOBSDisconnected() })
     this.obs.on('CurrentProgramSceneChanged', async (data) => {
+      const uncertain = this.#unansweredTrigger
+      if (uncertain && data.sceneName !== uncertain.from && data.sceneName !== uncertain.to) {
+        this.#unansweredTrigger = null
+        if (data.sceneName === this.programSceneName) this.#noteSceneChange({raise: true})
+      }
       this.#onProgramScene(data.sceneName)
       const update = this.#updateProgramScene(data.sceneName).catch((err) => console.log('Program scene update failed: '+err))
       this.#followProgram()

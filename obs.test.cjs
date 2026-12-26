@@ -544,7 +544,7 @@ test('#25 an unanswered fade write is treated as refused and the transition fini
   await advance(t, 20000)
 })
 
-test('#25 nothing is answered, with a local clip coming in: the guard still clears within 21 s', async (t) => {
+test('#25 nothing is answered, with a local clip coming in: the guard still clears within 25 s', async (t) => {
   const { m, fake, show } = await studio(t, { swapOnTrigger: false })
   fake.scenes['Scene C'] = [SRC('REC 1')]
   fake.inputs['REC 1'].volumeDb = -100
@@ -553,7 +553,7 @@ test('#25 nothing is answered, with a local clip coming in: the guard still clea
   unanswered(fake, (req) => req !== 'GetSceneList') // the check before the press is answered
   let cleared = false
   m.transition().then(({ failure }) => failure.then(() => { cleared = true }))
-  await advance(t, 21000)
+  await advance(t, 25000)
   assert.equal(cleared, true)
 })
 
@@ -622,14 +622,14 @@ test('#25 SceneTransitionEnded moves the blur before the wait for an unknown dur
   await advance(t, 20000)
 })
 
-// Each request gets 5 s: the lift, then a step or final write on each fade, then the silencing write.
-test('#25 no volume write is answered: the guard clears within 16 s', async (t) => {
+// Each request gets 5 s: the lift, then the incoming final write at the end of the 10 s curve, then the silencing write.
+test('#25 no volume write is answered: the guard clears within 25 s', async (t) => {
   const { m, fake } = await studio(t)
   unanswered(fake, (req) => req === 'SetInputVolume')
   const { failure } = await m.transition()
   let cleared = false
   failure.then(() => { cleared = true })
-  await advance(t, 16000)
+  await advance(t, 25000)
   assert.equal(cleared, true)
   assert.match(await failure, /RTMP 2 .*no answer.* and RTMP 1 .*may still be audible|RTMP 1 .*may still be audible.* and RTMP 2 /)
   assert.equal((await m.transition()).ignored, false)
