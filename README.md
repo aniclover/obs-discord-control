@@ -33,7 +33,7 @@ The sound crosses over 10 s, and the picture is triggered 5 s in. The crossfade 
 | 7.5 s | 12 dB under | 2.5 dB under |
 | 10 s | -80 dB, then -inf | the target |
 
-Each fader gets about one write every 100 ms, never two at once, with the value for the moment it is sent: a slow or dropped write does not stretch the fade. An incoming source already above its curve waits until the curve passes it; one at or above the target is left alone. After a write OBS does not answer, that fader gets only its final write. For the incoming source, also after an unanswered play request, that write waits until the fade time is over while the program source is being faded down. A silence of either source that is still unanswered at the press is waited for before the fades start, so they start at the real levels.
+Each fader gets about one write every 100 ms, never two at once, with the value for the moment it is sent: a slow or dropped write does not stretch the fade. An incoming source already above its curve waits until the curve passes it; one at or above the target is left alone. After a write OBS does not answer, that fader gets only its final write. For the incoming source, that write waits until the fade time is over while the program source is being faded down. After an unanswered play request, the incoming fader tries its next curve step. A silence of either source that is still unanswered at the press is waited for before the fades start, so they start at the real levels.
 
 If the bot stops or loses OBS in the middle of a fade, the faders stay where they are, and connecting again moves none: halfway both sources are about 6 dB down and both audible, nearer either end one is close to full level and the other low. Set the two faders in OBS.
 

@@ -82,15 +82,14 @@ const never = () => new Promise(() => {})
 const refusal = () => Object.assign(new Error('synthetic refusal'), { code: 500 })
 
 // Fault 1. The incoming fade has given up on an unanswered request and has only its final write left.
-for (const [what, incoming, lostAt, end, lose] of [
-  ['the lift', 'RTMP 2', 0, 15000, (w) => w.name === 'RTMP 2' && w.at === 0],
-  ['a step at 3 s', 'RTMP 2', 3000, 10000, (w) => w.name === 'RTMP 2' && w.at === 3000],
-  ['the play request of a file', 'REC 1', 0, 15000, null],
+for (const [what, lostAt, end, lose] of [
+  ['the lift', 0, 15000, (w) => w.name === 'RTMP 2' && w.at === 0],
+  ['a step at 3 s', 3000, 10000, (w) => w.name === 'RTMP 2' && w.at === 3000],
 ]) {
   test(`#68 no answer to ${what}: the incoming source goes to the target only at the end of the curve`, async (t) => {
-    const s = await studio(t, { scene: incoming === 'REC 1' ? 'Scene C' : 'Scene B' })
+    const s = await studio(t)
+    const incoming = 'RTMP 2'
     s.hook((req) => {
-      if (!lose) return req === 'TriggerMediaInputAction' ? never() : undefined
       return req === 'SetInputVolume' && lose(s.writes.at(-1)) ? never() : undefined
     })
     await s.press()
@@ -206,5 +205,109 @@ for (const eventAfter of [100, 3000, 30000]) {
     await s.until(11000 + eventAfter + 1000)
     assert.equal(s.level('RTMP 1'), OFF)
     assert.equal(s.level('RTMP 2'), OFF)
+  })
+}
+
+const nesting = (name) => ({ sourceName: name, sourceType: 'OBS_SOURCE_TYPE_SCENE', inputKind: null, sceneItemId: 2, sceneItemEnabled: true })
+const reconnect = async (s) => {
+  s.fake.emit('ConnectionClosed')
+  await s.advance(20)
+  await s.m.connectNow()
+  await s.advance(50)
+}
+const events = (s) => {
+  s.fake.on('obsEvent', (type, data) => {
+    if (type !== 'InputVolumeChanged') s.fake.emit(type, data)
+  })
+}
+
+test('lost silence response, no volume event, must read the fader', async (t) => {
+  const s = await studio(t, { preview: -12, target: -3 })
+  let held = false
+  s.hook((req, data) => {
+    if (req !== 'SetInputVolume' || data.inputName !== 'RTMP 2') return
+    if (data.inputVolumeMul === 0 && !held) {
+      held = true
+      s.fake.inputs['RTMP 2'].volumeDb = OFF
+      return never()
+    }
+  })
+  void s.m.mutePreviewSource()
+  await s.advance(10)
+  await s.press()
+  await s.until(7200)
+  assert.ok(s.of('RTMP 2').some(w => w.dB === -80), 'fade did not read the actual silent level')
+})
+
+test('lost play reply but file plays and volume still answers', async (t) => {
+  const s = await studio(t, { connect: true, scene: 'Scene C' })
+  events(s)
+  s.hook((req, _, send) => {
+    if (req === 'TriggerMediaInputAction') {
+      void send()
+      return never()
+    }
+  })
+  await s.press()
+  await s.until(12500)
+  assert.ok(s.level('REC 1') > -10, 'at 75% of the fade the incoming should be about -8.5 dB')
+})
+
+test('stop deadline must cancel a rollback queued behind unanswered outgoing silence', async (t) => {
+  const s = await studio(t, { connect: true })
+  s.fake.scenes['Scene N'] = [nesting('Scene A')]
+  events(s)
+  s.hook((req, data) => {
+    if (req !== 'SetInputVolume') return
+    if (data.inputVolumeDb === -80 && data.inputName === 'RTMP 2') return never()
+    if (data.inputName === 'RTMP 2' && data.inputVolumeDb === -6) return never()
+    if (data.inputName === 'RTMP 1' && data.inputVolumeMul === 0) return never()
+  })
+  await s.press()
+  await s.until(20100)
+  s.show('program', 'Scene N')
+  await s.until(21100)
+  assert.ok(s.ended)
+  s.fake.inputs['RTMP 1'].volumeDb = -22
+  s.fake.emit('InputVolumeChanged', { inputName: 'RTMP 1', inputVolumeDb: -22, inputVolumeMul: Math.pow(10, -22/20) })
+  await s.until(26000)
+  assert.ok(!s.writes.some(w => w.at > s.ended.at && w.name === 'RTMP 1'))
+})
+
+for (const mode of ['before press', 'during fade before cut', 'during trigger across cut', 'while trigger pending across cut']) {
+  test('fault 3 with reconnect ' + mode, async (t) => {
+    const s = await studio(t, { connect: true, target: 0 })
+    s.fake.scenes['Nested C'] = [SRC('REC 1')]
+    s.fake.scenes['Scene C'] = [nesting('Nested C')]
+    if (mode === 'before press') await reconnect(s)
+    let late
+    s.hook((req, data, send) => {
+      if (req === 'TriggerStudioModeTransition' && !late) return new Promise(resolve => { late = () => send().then(resolve) })
+    })
+    await s.press()
+    if (mode === 'during fade before cut') {
+      await s.until(5500)
+      await reconnect(s)
+    } else if (mode === 'while trigger pending across cut') {
+      await s.until(5500)
+      assert.equal(s.ended, null)
+    } else {
+      await s.until(10500)
+      assert.ok(s.ended)
+      assert.ok(s.level('RTMP 1') > OFF && s.level('RTMP 2') > OFF)
+    }
+    assert.ok(late)
+    if (mode.endsWith('across cut')) {
+      s.fake.emit('ConnectionClosed')
+      await s.advance(20)
+    }
+    s.fake.preview = 'Scene C'
+    await late()
+    assert.equal(s.fake.program, 'Scene C')
+    if (mode.endsWith('across cut')) await s.m.connectNow()
+    await s.until(40000)
+    s.show('program', 'Scene C')
+    await s.until(52000)
+    assert.deepEqual([s.level('RTMP 1'), s.level('RTMP 2')], [OFF, OFF])
   })
 }
